@@ -1,10 +1,11 @@
 //! Behavior locked to `prometheus/prometheus/model/rulefmt`.
 //! `../go-harness` runs those Go tests against this same `testdata` directory.
 
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 
 use prometheus_rulefmt::{
-    Duration, NameValidation, ParseOptions, ParseResult, Parser, parse, parse_file,
+    MetricType, MetricTypeName, ParseOptions, ParseResult, Parser, Warning, parse, parse_file,
 };
 
 fn parser() -> Parser {
@@ -14,16 +15,6 @@ fn parser() -> Parser {
 fn parse_utf8(content: &[u8]) -> ParseResult {
     let parser = parser();
     parse(content, &ParseOptions::new(&parser))
-}
-
-fn parse_legacy(content: &[u8]) -> ParseResult {
-    let parser = parser();
-    let options = ParseOptions {
-        ignore_unknown_fields: false,
-        name_validation: NameValidation::Legacy,
-        parser: &parser,
-    };
-    parse(content, &options)
 }
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -76,7 +67,7 @@ fn test_yaml_round_trips() {
     assert_eq!(groups[0].interval.to_string(), "30s");
     assert_eq!(first.alert, "HighErrors");
     assert_eq!(first.expr, EXPR);
-    assert_eq!(first.for_duration.to_string(), "5m");
+    assert_eq!(first.for_duration.unwrap().to_string(), "5m");
     assert_eq!(
         first.labels.get("severity").map(String::as_str),
         Some("critical")
@@ -94,12 +85,12 @@ fn aliases_and_merge_keys_resolve() {
     assert!(result.errors.is_empty(), "{:?}", messages(&result));
     let groups = result.groups.expect("groups").groups;
     assert_eq!(groups[0].rules[0].alert, "HighAlert");
-    assert_eq!(groups[0].rules[0].for_duration.to_string(), "5m");
+    assert_eq!(groups[0].rules[0].for_duration.unwrap().to_string(), "5m");
     assert_eq!(groups[0].rules[0].expr, EXPR);
     assert_eq!(groups[0].rules[1].record, "new_metric");
     assert_eq!(groups[0].rules[1].expr, EXPR);
     assert_eq!(groups[0].rules[3].alert, "HighAlert2");
-    assert_eq!(groups[0].rules[3].for_duration.to_string(), "5m");
+    assert_eq!(groups[0].rules[3].for_duration.unwrap().to_string(), "5m");
     assert_eq!(
         groups[0].rules[3]
             .labels
@@ -116,9 +107,9 @@ fn aliases_and_merge_keys_resolve() {
     );
     let second = &groups[1].rules[2];
     assert_eq!(second.alert, "HighAlert");
-    assert_eq!(second.for_duration, Duration::parse("0").unwrap());
+    assert!(second.for_duration.is_none());
     assert_eq!(groups[1].rules[3].alert, "HighAlert2");
-    assert_eq!(groups[1].rules[3].for_duration.to_string(), "5m");
+    assert_eq!(groups[1].rules[3].for_duration.unwrap().to_string(), "5m");
 }
 
 #[test]
@@ -148,7 +139,6 @@ fn unknown_field_is_kept_when_asked() {
     let parser = parser();
     let options = ParseOptions {
         ignore_unknown_fields: true,
-        name_validation: NameValidation::Utf8,
         parser: &parser,
     };
     let result = parse(&fixture("bad_field.bad.yaml"), &options);
@@ -206,18 +196,16 @@ fn rule_errors_match_go() {
 }
 
 #[test]
-fn legacy_names_reject_a_hyphen_and_utf8_allows_it() {
-    let bad = parse_legacy(&fixture("legacy_validation_annotation.bad.yaml"));
-    assert_eq!(
-        messages(&bad),
-        ["group \"yolo\", rule 1, \"hola\": invalid annotation name: ins-tance"]
-    );
-    let good = parse_legacy(&fixture("legacy_validation_annotation.good.yaml"));
-    assert!(good.errors.is_empty(), "{:?}", messages(&good));
-    let utf8 = parse_utf8(&fixture("utf-8_annotation.good.yaml"));
-    assert!(utf8.errors.is_empty(), "{:?}", messages(&utf8));
-    let label = parse_utf8(&fixture("utf-8_lname.good.yaml"));
-    assert!(label.errors.is_empty(), "{:?}", messages(&label));
+fn utf8_names_allow_a_hyphen() {
+    for name in [
+        "legacy_validation_annotation.bad.yaml",
+        "legacy_validation_annotation.good.yaml",
+        "utf-8_annotation.good.yaml",
+        "utf-8_lname.good.yaml",
+    ] {
+        let result = parse_utf8(&fixture(name));
+        assert!(result.errors.is_empty(), "{name}: {:?}", messages(&result));
+    }
 }
 
 #[test]
@@ -243,8 +231,8 @@ fn duration_limit_and_offset_follow_go() {
         group.query_offset.map(|d| d.to_string()).as_deref(),
         Some("0s")
     );
-    assert_eq!(group.limit, 10);
-    assert_eq!(group.rules[0].for_duration.to_string(), "0s");
+    assert_eq!(group.limit, NonZero::new(10));
+    assert!(group.rules[0].for_duration.is_none());
 }
 
 #[test]
@@ -392,7 +380,10 @@ groups:
             .metadata
             .expect("metadata");
         assert_eq!(meta.help, "Per-job HTTP request rate over 5 minutes.");
-        assert_eq!(meta.metric_type, kind);
+        assert_eq!(
+            meta.metric_type,
+            Some(MetricTypeName::Known(MetricType::parse(kind).unwrap()))
+        );
         assert_eq!(meta.unit, "requests_per_second");
     }
 
@@ -462,11 +453,10 @@ groups:
     let result = parse_utf8(multi.as_bytes());
     assert!(result.errors.is_empty(), "{:?}", messages(&result));
     assert_eq!(result.groups.as_ref().expect("groups").groups.len(), 1);
+    assert_eq!(result.warnings, [Warning::MultipleDocuments]);
     assert_eq!(
-        result.warnings,
-        [
-            "Multiple document yaml rules files are not supported, only the first document is processed"
-        ]
+        result.warnings[0].to_string(),
+        "Multiple document yaml rules files are not supported, only the first document is processed"
     );
 
     let trailing = "

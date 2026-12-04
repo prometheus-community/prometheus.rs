@@ -13,7 +13,6 @@ use promql_parser::ast::{
 use promql_parser::token::ItemType;
 
 use crate::names::METRIC_NAME_LABEL;
-use crate::quote::go_quote;
 
 pub(crate) fn format_parse_error(input: &str, err: &ParseError) -> String {
     parse_error(input, err.range.start, &err.message)
@@ -65,8 +64,8 @@ fn check_aggregate(input: &str, agg: &AggregateExpr) -> Result<ValueType, String
             input,
             agg.pos_range.start,
             &format!(
-                "aggregation operator expected in aggregation expression but got {}",
-                go_quote(&agg.op.to_string())
+                "aggregation operator expected in aggregation expression but got {:?}",
+                agg.op.to_string()
             ),
         ));
     }
@@ -124,10 +123,7 @@ fn check_binary(input: &str, bin: &BinaryExpr) -> Result<ValueType, String> {
                 return Err(parse_error(
                     input,
                     op_at,
-                    &format!(
-                        "label {} must not occur in ON and GROUP clause at once",
-                        go_quote(label)
-                    ),
+                    &format!("label {label:?} must not occur in ON and GROUP clause at once"),
                 ));
             }
         }
@@ -138,8 +134,8 @@ fn check_binary(input: &str, bin: &BinaryExpr) -> Result<ValueType, String> {
             input,
             bin.lhs.position_range().start,
             &format!(
-                "binary expression does not support operator {}",
-                go_quote(&bin.op.to_string())
+                "binary expression does not support operator {:?}",
+                bin.op.to_string()
             ),
         ));
     }
@@ -183,8 +179,8 @@ fn check_binary(input: &str, bin: &BinaryExpr) -> Result<ValueType, String> {
             input,
             bin.lhs.position_range().start,
             &format!(
-                "set operator {} not allowed in binary scalar expression",
-                go_quote(&bin.op.to_string())
+                "set operator {:?} not allowed in binary scalar expression",
+                bin.op.to_string()
             ),
         ));
     }
@@ -205,10 +201,7 @@ fn check_set_op(input: &str, bin: &BinaryExpr, matching: &VectorMatching) -> Res
         return Err(parse_error(
             input,
             at,
-            &format!(
-                "no grouping allowed for {} operation",
-                go_quote(&bin.op.to_string())
-            ),
+            &format!("no grouping allowed for {:?} operation", bin.op.to_string()),
         ));
     }
     if matching.card != VectorMatchCardinality::ManyToMany {
@@ -234,7 +227,7 @@ fn check_call(input: &str, call: &Call) -> Result<ValueType, String> {
         return Err(parse_error(
             input,
             call.pos_range.start,
-            &format!("unknown function with name {}", go_quote(name)),
+            &format!("unknown function with name {name:?}"),
         ));
     };
 
@@ -294,9 +287,8 @@ fn check_call(input: &str, call: &Call) -> Result<ValueType, String> {
                 input,
                 arg.position_range().start,
                 &format!(
-                    "expected type {} in call to function {}, got {}",
+                    "expected type {} in call to function {name:?}, got {}",
                     documented(want),
-                    go_quote(name),
                     documented(got)
                 ),
             ));
@@ -313,9 +305,9 @@ fn check_info(input: &str, call: &Call) -> Result<(), String> {
             input,
             call.pos_range.start,
             &format!(
-                "expected type {} in call to function {}, got {}",
+                "expected type {} in call to function {:?}, got {}",
                 documented(ValueType::Vector),
-                go_quote("info"),
+                "info",
                 documented(got)
             ),
         ));
@@ -354,8 +346,8 @@ fn check_unary(input: &str, unary: &UnaryExpr) -> Result<ValueType, String> {
             input,
             unary.start_pos,
             &format!(
-                "unary expression only allowed on expressions of type scalar or instant vector, got {}",
-                go_quote(documented(got))
+                "unary expression only allowed on expressions of type scalar or instant vector, got {:?}",
+                documented(got)
             ),
         ));
     }
@@ -374,9 +366,8 @@ fn check_vector_selector(
                     input,
                     selector.pos_range.start,
                     &format!(
-                        "metric name must not be set twice: {} or {}",
-                        go_quote(&selector.name),
-                        go_quote(&matcher.value)
+                        "metric name must not be set twice: {:?} or {:?}",
+                        selector.name, matcher.value
                     ),
                 ));
             }
@@ -517,10 +508,7 @@ fn arity(input: &str, at: u32, qualifier: &str, want: usize, name: &str, got: us
     parse_error(
         input,
         at,
-        &format!(
-            "expected {qualifier}{want} argument(s) in call to {}, got {got}",
-            go_quote(name)
-        ),
+        &format!("expected {qualifier}{want} argument(s) in call to {name:?}, got {got}"),
     )
 }
 

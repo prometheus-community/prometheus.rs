@@ -9,9 +9,9 @@ use std::collections::BTreeSet;
 use promql_parser::Parser;
 
 use crate::check::{check_expr, format_parse_error};
-use crate::error::{ErrorLocation, RuleError, RulefmtError};
-use crate::names::{METRIC_NAME_LABEL, NameValidation};
-use crate::quote::go_quote;
+use crate::error::{ErrorLocation, RuleError, RuleFailure, RulefmtError, TemplateKind};
+use crate::metric::MetricTypeName;
+use crate::names::METRIC_NAME_LABEL;
 use crate::template;
 use crate::yaml::{Loaded, RuleSpans};
 use crate::{Position, Rule, RuleGroup};
@@ -22,53 +22,27 @@ const PRELUDE: &str = "\
 {{$externalURL := .ExternalURL}}\
 {{$value := .Value}}";
 
-const METRIC_TYPES: &[&str] = &[
-    "counter",
-    "gauge",
-    "histogram",
-    "gaugehistogram",
-    "summary",
-    "info",
-    "stateset",
-    "unknown",
-];
-
-pub(crate) fn validate(
-    loaded: &Loaded,
-    scheme: NameValidation,
-    parser: &Parser,
-) -> Vec<RulefmtError> {
+pub(crate) fn validate(loaded: &Loaded, parser: &Parser) -> Vec<RulefmtError> {
     let mut errors = Vec::new();
     let mut seen = BTreeSet::new();
     for (group, spans) in loaded.groups.groups.iter().zip(&loaded.spans) {
         if group.name.is_empty() {
-            errors.push(RulefmtError::Message(
-                "0:0: Groupname must not be empty".to_string(),
-            ));
+            errors.push(RulefmtError::EmptyGroupName);
         }
-        if !seen.insert(group.name.clone()) {
-            errors.push(RulefmtError::Message(format!(
-                "0:0: groupname: \"{}\" is repeated in the same file",
-                group.name
-            )));
+        if !seen.insert(group.name.as_str()) {
+            errors.push(RulefmtError::DuplicateGroup {
+                name: group.name.clone(),
+            });
         }
         for name in group.labels.keys() {
-            if !scheme.label_name(name) || name == METRIC_NAME_LABEL {
-                errors.push(RulefmtError::Message(format!("invalid label name: {name}")));
+            if name.is_empty() || name == METRIC_NAME_LABEL {
+                errors.push(RulefmtError::InvalidGroupLabel { name: name.clone() });
             }
         }
         for (index, rule) in group.rules.iter().enumerate() {
             let fallback = RuleSpans::empty();
             let spans = spans.rules.get(index).unwrap_or(&fallback);
-            check_rule(
-                group,
-                (index + 1) as u32,
-                rule,
-                spans,
-                scheme,
-                parser,
-                &mut errors,
-            );
+            check_rule(group, (index + 1) as u32, rule, spans, parser, &mut errors);
         }
     }
     errors
@@ -79,7 +53,6 @@ fn check_rule(
     index: u32,
     rule: &Rule,
     spans: &RuleSpans,
-    scheme: NameValidation,
     parser: &Parser,
     errors: &mut Vec<RulefmtError>,
 ) {
@@ -97,25 +70,22 @@ fn check_rule(
     if !rule.record.is_empty() && !rule.alert.is_empty() {
         out.push(
             ErrorLocation::Two(spans.record, spans.alert),
-            "only one of 'record' and 'alert' must be set",
+            RuleFailure::BothRecordAndAlert,
         );
     }
     if rule.record.is_empty() && rule.alert.is_empty() {
         out.push(
             ErrorLocation::Two(spans.record, spans.alert),
-            "one of 'record' or 'alert' must be set",
+            RuleFailure::NeitherRecordNorAlert,
         );
     }
 
     if rule.expr.is_empty() {
+        out.push(ErrorLocation::One(spans.expr), RuleFailure::MissingExpr);
+    } else if let Err(detail) = parse_expr(parser, &rule.expr) {
         out.push(
             ErrorLocation::One(spans.expr),
-            "field 'expr' must be set in rule",
-        );
-    } else if let Err(message) = parse_expr(parser, &rule.expr) {
-        out.push(
-            ErrorLocation::One(spans.expr),
-            format!("could not parse expression: {message}"),
+            RuleFailure::BadExpr { detail },
         );
     }
 
@@ -123,46 +93,37 @@ fn check_rule(
         if !rule.annotations.is_empty() {
             out.push(
                 ErrorLocation::One(spans.record),
-                "invalid field 'annotations' in recording rule",
+                RuleFailure::AnnotationsOnRecordingRule,
             );
         }
-        if rule.for_duration.as_nanos_i64() != 0 {
+        if rule.for_duration.is_some() {
             out.push(
                 ErrorLocation::One(spans.record),
-                "invalid field 'for' in recording rule",
+                RuleFailure::ForOnRecordingRule,
             );
         }
-        if rule.keep_firing_for.as_nanos_i64() != 0 {
+        if rule.keep_firing_for.is_some() {
             out.push(
                 ErrorLocation::One(spans.record),
-                "invalid field 'keep_firing_for' in recording rule",
-            );
-        }
-        if !scheme.metric_name(&rule.record) {
-            out.push(
-                ErrorLocation::One(spans.record),
-                format!("invalid recording rule name: {}", rule.record),
+                RuleFailure::KeepFiringForOnRecordingRule,
             );
         }
         if rule.record.contains('{') || rule.record.contains('}') {
             out.push(
                 ErrorLocation::One(spans.record),
-                format!(
-                    "braces present in the recording rule name; should it be in expr?: {}",
-                    rule.record
-                ),
+                RuleFailure::BracesInRecordingName {
+                    name: rule.record.clone(),
+                },
             );
         }
         if let Some(meta) = &rule.metadata
-            && !meta.metric_type.is_empty()
-            && !METRIC_TYPES.contains(&meta.metric_type.as_str())
+            && let Some(MetricTypeName::Unrecognized(metric_type)) = &meta.metric_type
         {
             out.push(
                 ErrorLocation::One(error_node(spans.meta_type, spans.record)),
-                format!(
-                    "invalid metric type {} in recording rule",
-                    go_quote(&meta.metric_type)
-                ),
+                RuleFailure::InvalidMetricType {
+                    metric_type: metric_type.clone(),
+                },
             );
         }
     }
@@ -170,27 +131,35 @@ fn check_rule(
     if !rule.alert.is_empty() && rule.metadata.is_some() {
         out.push(
             ErrorLocation::One(error_node(spans.metadata, spans.alert)),
-            "invalid field 'metadata' in alerting rule",
+            RuleFailure::MetadataOnAlert,
         );
     }
 
     for name in rule.labels.keys() {
-        if !scheme.label_name(name) || name == METRIC_NAME_LABEL {
-            out.push(ErrorLocation::None, format!("invalid label name: {name}"));
+        if name.is_empty() || name == METRIC_NAME_LABEL {
+            out.push(
+                ErrorLocation::None,
+                RuleFailure::InvalidLabel { name: name.clone() },
+            );
         }
     }
     for name in rule.annotations.keys() {
-        if !scheme.label_name(name) {
+        if name.is_empty() {
             out.push(
                 ErrorLocation::None,
-                format!("invalid annotation name: {name}"),
+                RuleFailure::InvalidAnnotation { name: name.clone() },
             );
         }
     }
     if !rule.alert.is_empty() {
         let tmpl_name = format!("__alert_{}", rule.alert);
-        check_templates(&mut out, "label", &rule.labels, &tmpl_name);
-        check_templates(&mut out, "annotation", &rule.annotations, &tmpl_name);
+        check_templates(&mut out, TemplateKind::Label, &rule.labels, &tmpl_name);
+        check_templates(
+            &mut out,
+            TemplateKind::Annotation,
+            &rule.annotations,
+            &tmpl_name,
+        );
     }
 }
 
@@ -206,16 +175,24 @@ fn parse_expr(parser: &Parser, input: &str) -> Result<(), String> {
 
 fn check_templates(
     out: &mut RuleOut<'_>,
-    kind: &str,
+    kind: TemplateKind,
     values: &std::collections::BTreeMap<String, String>,
     name: &str,
 ) {
     for (key, value) in values {
+        // Plain text cannot fail the template parser. Skip the prelude copy.
+        if !value.contains("{{") {
+            continue;
+        }
         let text = format!("{PRELUDE}{value}");
-        if let Err(err) = template::check(name, &text) {
+        if let Err(detail) = template::check(name, &text) {
             out.push(
                 ErrorLocation::None,
-                format!("{kind} {}: {err}", go_quote(key)),
+                RuleFailure::Template {
+                    kind,
+                    key: key.clone(),
+                    detail,
+                },
             );
         }
     }
@@ -233,13 +210,13 @@ struct RuleOut<'a> {
 }
 
 impl RuleOut<'_> {
-    fn push(&mut self, location: ErrorLocation, message: impl Into<String>) {
+    fn push(&mut self, location: ErrorLocation, failure: RuleFailure) {
         self.errors.push(RulefmtError::Rule(RuleError {
             group: self.group.to_string(),
             rule: self.index,
             rule_name: self.name.to_string(),
             location,
-            message: message.into(),
+            failure,
         }));
     }
 }

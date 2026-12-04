@@ -22,8 +22,8 @@ which holds `groups`, `errors`, and `warnings`.
 `groups` is `Some` when the YAML decoded, including when later checks failed.
 `groups` is `None` when the bytes are not UTF-8 or the YAML itself is invalid.
 Print an error for the Prometheus message. `Parser` is re-exported from
-`promql-parser`. `Parser::default` is stock Prometheus. `ParseOptions::new`
-rejects unknown fields and checks names as UTF-8.
+`promql-parser`. `Parser::default` is stock Prometheus. `ParseOptions::new` rejects unknown fields. Names are UTF-8: any non-empty
+name is accepted.
 
 ```rust
 use prometheus_rulefmt::{ParseOptions, Parser, parse};
@@ -67,15 +67,17 @@ if let Some(groups) = &result.groups {
 
 That file decodes to one group. `group.interval` displays as `30s`. The rule's
 `alert` is `InstanceDown`, `record` is empty, `expr` is `up == 0`, and
-`for_duration` displays as `5m`. `labels` and `annotations` are `BTreeMap`s
+`for_duration` is `Some` of `5m`. `labels` and `annotations` are `BTreeMap`s
 sorted by name.
 
 `for` is stored as `for_duration`, because `for` is a Rust keyword.
-`keep_firing_for` keeps its YAML name. Zero, including an explicit `0s`, means
-unset and displays as `0s`. `query_offset` is `None` when the file omits it, and `Some` when the
-file sets it, including `0s`. `limit` of `0` means the field was omitted.
-`metadata` is `None` when it is absent. `metadata: {}` is `Some` with empty
-`help`, `metric_type`, and `unit`. `metric_type` is the YAML `type` string.
+`keep_firing_for` keeps its YAML name. Omitted and zero, including `0s`, are
+`None`. `query_offset` is `None` when the file omits it, and `Some` when the
+file sets it, including `0s`. `limit` is `Option<NonZero<i64>>`. Omitted and
+`0` are `None`. `metadata` is `None` when it is absent. `metadata: {}` is
+`Some` with empty `help` and `unit`, and `metric_type` is `None`. A known type
+is `MetricTypeName::Known`. Any other non-empty text is
+`MetricTypeName::Unrecognized` and is reported.
 
 `RuleGroups`, `RuleGroup`, `Rule`, and `Metadata` implement serde
 `Serialize` and `Deserialize`.
@@ -95,19 +97,14 @@ let result = parse_file("rules.yaml", &ParseOptions::new(&parser));
 
 ### Options
 
-Set the fields on `ParseOptions` to keep unknown YAML keys, or to use the
-classic name scheme. `NameValidation::Legacy` accepts
-`[a-zA-Z_][a-zA-Z0-9_]*` for labels and annotations, and the same characters
-plus `:` for recording-rule names. `NameValidation::Utf8` accepts any
-non-empty name.
+Set `ignore_unknown_fields` to keep YAML keys this crate does not know.
 
 ```rust
-use prometheus_rulefmt::{NameValidation, ParseOptions, Parser, parse};
+use prometheus_rulefmt::{ParseOptions, Parser, parse};
 
 let parser = Parser::default();
 let options = ParseOptions {
     ignore_unknown_fields: true,
-    name_validation: NameValidation::Legacy,
     parser: &parser,
 };
 // `yaml` is the byte string from the example above.
@@ -116,9 +113,11 @@ let result = parse(yaml, &options);
 
 A rule error is `RulefmtError::Rule`. It carries the group name, the 1-based
 rule index, the rule name, a `location` (`None`, one YAML position, or two),
-and the message. `parse_file` wraps each error in `RulefmtError::InFile`.
-YAML failures and group-level failures are `RulefmtError::Message`, and the
-text is already complete.
+and a `RuleFailure`. `parse_file` wraps each error in `RulefmtError::InFile`.
+YAML failures are `RulefmtError::Yaml`. An empty group name, a repeated group
+name, and a bad group label are their own variants. Display still prints the
+Prometheus sentence. Names inside that sentence use Rust's string `Debug`
+format.
 
 ## Differences from the Go package
 
@@ -126,7 +125,10 @@ text is already complete.
   tree in the public types. Positions live on the errors that need them.
   Group-level errors stay `0:0`, because that is what the Go group node
   prints.
-- `NameValidation` is `Legacy` or `Utf8`. There is no unset variant.
+- Names are UTF-8 only. Any non-empty name is accepted. The classic
+  `[a-zA-Z_][a-zA-Z0-9_]*` scheme is not a mode of this crate. `__name__` is
+  still rejected as a label, and `{` or `}` in a recording-rule name is still
+  rejected. The Go harness still runs Prometheus's legacy checks.
 - An expression stays the string from the file. Parsing it is a check, not
   a change to the stored rule.
 - PromQL calls are type-checked here. `promql-parser` accepts a call before

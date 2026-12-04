@@ -6,8 +6,6 @@
 
 use std::collections::HashSet;
 
-use crate::quote::go_quote;
-
 const LEFT: &str = "{{";
 const RIGHT: &str = "}}";
 const MAX_STACK: i32 = 10_000;
@@ -628,12 +626,12 @@ impl<'a> Lexer<'a> {
     fn lex_number(&mut self) -> Mode {
         if !self.scan_number() {
             let bad = &self.input[self.start..self.pos];
-            return self.errorf(format!("bad number syntax: {}", go_quote(bad)));
+            return self.errorf(format!("bad number syntax: {bad:?}"));
         }
         if matches!(self.peek_char(), Some('+' | '-')) {
             if !self.scan_number() || self.input.as_bytes().get(self.pos - 1) != Some(&b'i') {
                 let bad = &self.input[self.start..self.pos];
-                return self.errorf(format!("bad number syntax: {}", go_quote(bad)));
+                return self.errorf(format!("bad number syntax: {bad:?}"));
             }
             self.item = self.this_item(Kind::Complex);
             return Mode::Stop;
@@ -953,8 +951,7 @@ impl<'a> Parser<'a> {
         }
         if !self.defined.insert(name.clone()) {
             return Err(self.fail(&format!(
-                "template: multiple definition of template {}",
-                go_quote(&name)
+                "template: multiple definition of template {name:?}"
             )));
         }
         Ok(())
@@ -1205,8 +1202,7 @@ impl<'a> Parser<'a> {
         }
         if !self.defined.insert(name.clone()) {
             return Err(self.fail(&format!(
-                "template: multiple definition of template {}",
-                go_quote(&name)
+                "template: multiple definition of template {name:?}"
             )));
         }
         Ok(())
@@ -1278,9 +1274,7 @@ impl<'a> Parser<'a> {
         match token.typ {
             Kind::Identifier => {
                 if !is_function(&token.val) {
-                    return Err(
-                        self.fail(&format!("function {} not defined", go_quote(&token.val)))
-                    );
+                    return Err(self.fail(&format!("function {:?} not defined", token.val)));
                 }
                 Ok(Some(TermKind::Other))
             }
@@ -1319,7 +1313,7 @@ impl<'a> Parser<'a> {
         if self.vars.iter().any(|var| var == root) {
             Ok(())
         } else {
-            Err(self.fail(&format!("undefined variable {}", go_quote(root))))
+            Err(self.fail(&format!("undefined variable {root:?}")))
         }
     }
 }
