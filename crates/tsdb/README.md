@@ -2,8 +2,8 @@
 
 Prometheus TSDB data in Rust.
 
-This version encodes and decodes XOR float chunks (encoding 1), byte for byte
-like Prometheus:
+This version encodes and decodes float chunks byte for byte like Prometheus:
+XOR (encoding 1) and XOR2 (encoding 4), which also stores start timestamps.
 
 ```rust
 use prometheus_tsdb::{EncodedChunk, FloatChunkEncoding, Sample};
