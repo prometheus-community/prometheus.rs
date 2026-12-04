@@ -3,12 +3,30 @@
 //! Prometheus calls `text/template` `Parse` and does not execute the
 //! template. This is that parser: the same delimiters, the same keywords,
 //! and the same error text (`template: name:line: ...`).
+//!
+//! TODO: move this module to a shared `crates/template` and grow node types
+//! when the ruler lands, rather than write it a second time. The ruler needs
+//! the same lexer, the same keyword set, and the same Prometheus function
+//! table, plus an AST to execute. Nothing here is specific to `rulefmt`
+//! except [`check`], which throws the tree away.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 const LEFT: &str = "{{";
 const RIGHT: &str = "}}";
-const MAX_STACK: i32 = 10_000;
+
+/// How deeply `{{if}}`, `{{range}}`, `{{with}}`, `{{block}}`, `{{define}}`
+/// and parenthesized pipelines may nest.
+///
+/// Go caps parentheses at 10,000 and lets control blocks nest freely,
+/// because a goroutine stack grows on demand. A Rust thread gets a fixed
+/// stack — 2 MiB for a spawned thread — and one nesting level here costs
+/// about 4 KiB of it in an unoptimized build, running
+/// `parse_control` → `pipeline` → `command` → `operand` → `term`. Go's
+/// 10,000 would abort the process long before the cap fired, and even 500
+/// sits on the edge. 200 levels is roughly 820 KiB, leaves the rest of the
+/// stack free, and is far past any alert template anyone writes.
+const MAX_DEPTH: u32 = 200;
 
 /// Returns `Ok` when `text` parses as a Go template under `name`.
 pub(crate) fn check(name: &str, text: &str) -> Result<(), String> {
@@ -799,6 +817,17 @@ const FUNCTIONS: &[&str] = &[
     "value",
 ];
 
+/// What one `{{...}}` or run of text contributed, as `itemList` sees it.
+///
+/// `non_empty` is `IsEmptyTree` inverted: whitespace-only text and comments
+/// are empty, every action node is not. It decides whether a second
+/// `{{define}}` of the same name is a redefinition or a no-op.
+#[derive(Clone, Copy)]
+struct Produced {
+    end: EndMarker,
+    non_empty: bool,
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     parse_name: String,
@@ -807,8 +836,11 @@ struct Parser<'a> {
     vars: Vec<String>,
     action_line: i32,
     range_depth: i32,
-    stack_depth: i32,
-    defined: HashSet<String>,
+    depth: u32,
+    /// Every template name defined so far, against whether its body had any
+    /// content. Go's `treeSet`, as far as `Tree.add` reads it. Names are
+    /// bytes because a Go string literal can hold `\xff`.
+    defined: HashMap<Vec<u8>, bool>,
 }
 
 impl<'a> Parser<'a> {
@@ -821,8 +853,8 @@ impl<'a> Parser<'a> {
             vars: vec!["$".to_string()],
             action_line: 0,
             range_depth: 0,
-            stack_depth: 0,
-            defined: HashSet::new(),
+            depth: 0,
+            defined: HashMap::new(),
         }
     }
 
@@ -915,6 +947,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_top(&mut self) -> Result<(), String> {
+        let mut root_non_empty = false;
         while self.peek()?.typ != Kind::Eof {
             if self.peek()?.typ == Kind::LeftDelim {
                 let delim = self.next()?;
@@ -924,13 +957,36 @@ impl<'a> Parser<'a> {
                 }
                 self.backup2(delim);
             }
-            match self.text_or_action()? {
+            let produced = self.text_or_action()?;
+            match produced.end {
                 marker @ (EndMarker::End | EndMarker::Else) => {
                     return Err(self.fail(&format!("unexpected {}", marker.label())));
                 }
-                EndMarker::None => {}
+                EndMarker::None => root_non_empty |= produced.non_empty,
             }
         }
+        // `Tree.Parse` adds the root to the same set the definitions went
+        // into, and only once parsing has finished. A `{{define}}` of the
+        // template's own name therefore collides with the root, not the
+        // other way round.
+        let name = self.parse_name.clone().into_bytes();
+        self.add(&name, root_non_empty)
+    }
+
+    /// Go `Tree.add`: the first non-empty body for a name wins, and a second
+    /// non-empty body for the same name is an error. An empty body never
+    /// displaces one that has content, and never collides with one.
+    fn add(&mut self, name: &[u8], non_empty: bool) -> Result<(), String> {
+        if self.defined.get(name).copied().unwrap_or(false) {
+            if non_empty {
+                return Err(self.fail(&format!(
+                    "template: multiple definition of template {:?}",
+                    String::from_utf8_lossy(name)
+                )));
+            }
+            return Ok(());
+        }
+        self.defined.insert(name.to_vec(), non_empty);
         Ok(())
     }
 
@@ -939,38 +995,63 @@ impl<'a> Parser<'a> {
         let name_tok = self.expect_one_of(Kind::String, Kind::RawString, CONTEXT)?;
         let name = unquote(&name_tok.val).map_err(|()| self.fail("invalid syntax"))?;
         self.expect(Kind::RightDelim, CONTEXT)?;
+        let produced = self.nested_item_list()?;
+        if produced.end != EndMarker::End {
+            return Err(self.fail(&format!("unexpected {} in {CONTEXT}", produced.end.label())));
+        }
+        self.add(&name, produced.non_empty)
+    }
+
+    /// The body of a `{{define}}` or `{{block}}`, which starts its own
+    /// variable scope and its own `{{range}}` nesting.
+    fn nested_item_list(&mut self) -> Result<Produced, String> {
         let saved_vars = std::mem::replace(&mut self.vars, vec!["$".to_string()]);
         let saved_depth = self.range_depth;
         self.range_depth = 0;
-        let end = self.item_list();
+        let produced = self.enter(Self::item_list);
         self.vars = saved_vars;
         self.range_depth = saved_depth;
-        let end = end?;
-        if end != EndMarker::End {
-            return Err(self.fail(&format!("unexpected {} in {CONTEXT}", end.label())));
-        }
-        if !self.defined.insert(name.clone()) {
-            return Err(self.fail(&format!(
-                "template: multiple definition of template {name:?}"
-            )));
-        }
-        Ok(())
+        produced
     }
 
-    fn item_list(&mut self) -> Result<EndMarker, String> {
+    /// Run `body` one level deeper, refusing to go past [`MAX_DEPTH`].
+    fn enter<T>(&mut self, body: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.fail("max expression depth exceeded"));
+        }
+        self.depth += 1;
+        let result = body(self);
+        self.depth -= 1;
+        result
+    }
+
+    fn item_list(&mut self) -> Result<Produced, String> {
+        let mut non_empty = false;
         while self.peek_non_space()?.typ != Kind::Eof {
-            match self.text_or_action()? {
-                EndMarker::None => {}
-                other => return Ok(other),
+            let produced = self.text_or_action()?;
+            if produced.end != EndMarker::None {
+                return Ok(Produced {
+                    end: produced.end,
+                    non_empty,
+                });
             }
+            non_empty |= produced.non_empty;
         }
         Err(self.fail("unexpected EOF"))
     }
 
-    fn text_or_action(&mut self) -> Result<EndMarker, String> {
+    fn text_or_action(&mut self) -> Result<Produced, String> {
         let token = self.next_non_space()?;
         match token.typ {
-            Kind::Text | Kind::Comment => Ok(EndMarker::None),
+            // `IsEmptyTree` trims text and treats a comment as nothing.
+            Kind::Text => Ok(Produced {
+                end: EndMarker::None,
+                non_empty: !token.val.trim().is_empty(),
+            }),
+            Kind::Comment => Ok(Produced {
+                end: EndMarker::None,
+                non_empty: false,
+            }),
             Kind::LeftDelim => {
                 self.action_line = token.line;
                 let result = self.action();
@@ -981,46 +1062,58 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn action(&mut self) -> Result<EndMarker, String> {
+    fn action(&mut self) -> Result<Produced, String> {
         let token = self.next_non_space()?;
+        // Every node an action builds counts as content; only `{{end}}` and
+        // `{{else}}` build nothing.
+        let node = Produced {
+            end: EndMarker::None,
+            non_empty: true,
+        };
         match token.typ {
             Kind::Block => {
                 self.block_control()?;
-                Ok(EndMarker::None)
+                Ok(node)
             }
             Kind::Break => {
                 self.break_control()?;
-                Ok(EndMarker::None)
+                Ok(node)
             }
             Kind::Continue => {
                 self.continue_control()?;
-                Ok(EndMarker::None)
+                Ok(node)
             }
-            Kind::Else => self.else_control(),
+            Kind::Else => Ok(Produced {
+                end: self.else_control()?,
+                non_empty: false,
+            }),
             Kind::End => {
                 self.end_control()?;
-                Ok(EndMarker::End)
+                Ok(Produced {
+                    end: EndMarker::End,
+                    non_empty: false,
+                })
             }
             Kind::If => {
                 self.if_control()?;
-                Ok(EndMarker::None)
+                Ok(node)
             }
             Kind::Range => {
                 self.range_control()?;
-                Ok(EndMarker::None)
+                Ok(node)
             }
             Kind::Template => {
                 self.template_control()?;
-                Ok(EndMarker::None)
+                Ok(node)
             }
             Kind::With => {
                 self.with_control()?;
-                Ok(EndMarker::None)
+                Ok(node)
             }
             _ => {
                 self.backup();
                 self.pipeline("command", Kind::RightDelim)?;
-                Ok(EndMarker::None)
+                Ok(node)
             }
         }
     }
@@ -1124,7 +1217,7 @@ impl<'a> Parser<'a> {
 
     fn parse_control(&mut self, context: &str) -> Result<(), String> {
         let var_len = self.vars.len();
-        let result = self.parse_control_body(context);
+        let result = self.enter(|parser| parser.parse_control_body(context));
         self.vars.truncate(var_len);
         result
     }
@@ -1138,7 +1231,7 @@ impl<'a> Parser<'a> {
         if context == "range" {
             self.range_depth -= 1;
         }
-        match next {
+        match next.end {
             EndMarker::End => Ok(()),
             EndMarker::Else => {
                 if context == "if" && self.peek()?.typ == Kind::If {
@@ -1148,7 +1241,7 @@ impl<'a> Parser<'a> {
                     self.next()?;
                     self.with_control()
                 } else {
-                    let end = self.item_list()?;
+                    let end = self.item_list()?.end;
                     if end != EndMarker::End {
                         return Err(self.fail(&format!("expected end; found {}", end.label())));
                     }
@@ -1190,22 +1283,11 @@ impl<'a> Parser<'a> {
         let token = self.next_non_space()?;
         let name = self.parse_template_name(&token, CONTEXT)?;
         self.pipeline(CONTEXT, Kind::RightDelim)?;
-        let saved_vars = std::mem::replace(&mut self.vars, vec!["$".to_string()]);
-        let saved_depth = self.range_depth;
-        self.range_depth = 0;
-        let end = self.item_list();
-        self.vars = saved_vars;
-        self.range_depth = saved_depth;
-        let end = end?;
-        if end != EndMarker::End {
-            return Err(self.fail(&format!("unexpected {} in {CONTEXT}", end.label())));
+        let produced = self.nested_item_list()?;
+        if produced.end != EndMarker::End {
+            return Err(self.fail(&format!("unexpected {} in {CONTEXT}", produced.end.label())));
         }
-        if !self.defined.insert(name.clone()) {
-            return Err(self.fail(&format!(
-                "template: multiple definition of template {name:?}"
-            )));
-        }
-        Ok(())
+        self.add(&name, produced.non_empty)
     }
 
     fn template_control(&mut self) -> Result<(), String> {
@@ -1219,7 +1301,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_template_name(&mut self, token: &Item, context: &str) -> Result<String, String> {
+    fn parse_template_name(&mut self, token: &Item, context: &str) -> Result<Vec<u8>, String> {
         match token.typ {
             Kind::String | Kind::RawString => {
                 unquote(&token.val).map_err(|()| self.fail("invalid syntax"))
@@ -1241,7 +1323,11 @@ impl<'a> Parser<'a> {
             let token = self.next()?;
             match token.typ {
                 Kind::Space => continue,
-                Kind::RightDelim | Kind::RightParen | Kind::Pipe => self.backup(),
+                Kind::RightDelim | Kind::RightParen => self.backup(),
+                // Go consumes the pipe and ends the command here. Backing it
+                // up hands it back to `pipeline`, which rejects a leading
+                // `|` — and so rejects every `{{ $value | humanize }}`.
+                Kind::Pipe => {}
                 _ => return Err(self.unexpected(&token, "operand")),
             }
             break;
@@ -1286,15 +1372,15 @@ impl<'a> Parser<'a> {
             }
             Kind::Field => Ok(Some(TermKind::Other)),
             Kind::Bool => Ok(Some(TermKind::Bool)),
-            Kind::CharConstant | Kind::Complex | Kind::Number => Ok(Some(TermKind::Number)),
+            // The lexer is deliberately loose: it hands over anything that
+            // looks number-shaped, including a bare `-` or `0x`, and
+            // `Tree.newNumber` is what rejects it.
+            Kind::CharConstant | Kind::Complex | Kind::Number => {
+                check_number(&token.val, token.typ).map_err(|reason| self.fail(&reason))?;
+                Ok(Some(TermKind::Number))
+            }
             Kind::LeftParen => {
-                if self.stack_depth >= MAX_STACK {
-                    return Err(self.fail("max expression depth exceeded"));
-                }
-                self.stack_depth += 1;
-                let result = self.pipeline("parenthesized pipeline", Kind::RightParen);
-                self.stack_depth -= 1;
-                result?;
+                self.enter(|parser| parser.pipeline("parenthesized pipeline", Kind::RightParen))?;
                 Ok(Some(TermKind::Other))
             }
             Kind::String | Kind::RawString => {
@@ -1318,80 +1404,268 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn unquote(s: &str) -> Result<String, ()> {
+/// Go `strconv.Unquote`.
+///
+/// The result is bytes, not a `String`: `"\xff"` is a legal Go string
+/// literal holding one byte that is not valid UTF-8.
+fn unquote(s: &str) -> Result<Vec<u8>, ()> {
     let bytes = s.as_bytes();
     if bytes.len() < 2 || bytes[bytes.len() - 1] != bytes[0] {
         return Err(());
     }
     let quote = bytes[0];
+    let body = &bytes[1..bytes.len() - 1];
     if quote == b'`' {
-        return Ok(s[1..s.len() - 1].replace('\r', ""));
+        // A raw string keeps everything but carriage returns. The lexer
+        // already stopped at the first closing backquote.
+        return Ok(body.iter().copied().filter(|b| *b != b'\r').collect());
     }
     if quote != b'"' && quote != b'\'' {
         return Err(());
     }
-    let mut out = String::new();
-    let mut chars = s[1..s.len() - 1].chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            if c == '\n' {
-                return Err(());
-            }
-            out.push(c);
-            continue;
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (value, multibyte, tail) = unquote_char(rest, quote)?;
+        rest = tail;
+        if value < 0x80 || !multibyte {
+            out.push(value as u8);
+        } else {
+            let encoded = char::from_u32(value).ok_or(())?;
+            out.extend_from_slice(encoded.encode_utf8(&mut [0u8; 4]).as_bytes());
         }
-        let escaped = chars.next().ok_or(())?;
-        match escaped {
-            'a' => out.push('\u{7}'),
-            'b' => out.push('\u{8}'),
-            'f' => out.push('\u{0c}'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'v' => out.push('\u{0b}'),
-            '\\' | '\'' | '"' => out.push(escaped),
-            'x' => out.push(hex_chars(&mut chars, 2)?),
-            'u' => out.push(hex_chars(&mut chars, 4)?),
-            'U' => out.push(hex_chars(&mut chars, 8)?),
-            '0'..='7' => {
-                let mut val = escaped.to_digit(8).ok_or(())?;
-                for _ in 0..2 {
-                    let Some(digit) = chars.peek().copied() else {
-                        break;
-                    };
-                    if !digit.is_digit(8) {
-                        break;
-                    }
-                    chars.next();
-                    val = val * 8 + digit.to_digit(8).unwrap();
-                }
-                out.push(char::from_u32(val).ok_or(())?);
-            }
-            _ => return Err(()),
+        // A character constant holds exactly one character.
+        if quote == b'\'' && !rest.is_empty() {
+            return Err(());
         }
-    }
-    if quote == b'\'' && out.chars().count() != 1 {
-        return Err(());
     }
     Ok(out)
 }
 
-fn hex_chars(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, n: usize) -> Result<char, ()> {
-    let mut val = 0u32;
-    for _ in 0..n {
-        let digit = chars.next().ok_or(())?;
-        val = val * 16 + digit.to_digit(16).ok_or(())?;
+/// Go `strconv.UnquoteChar`: one character, whether it has to be written
+/// back out as UTF-8 rather than as a single byte, and the rest.
+fn unquote_char(s: &[u8], quote: u8) -> Result<(u32, bool, &[u8]), ()> {
+    let first = *s.first().ok_or(())?;
+    if first >= 0x80 {
+        // The input came from a `&str`, so this is the start of a valid
+        // multi-byte sequence.
+        let text = std::str::from_utf8(s).map_err(|_| ())?;
+        let ch = text.chars().next().ok_or(())?;
+        return Ok((ch as u32, true, &s[ch.len_utf8()..]));
     }
-    char::from_u32(val).ok_or(())
+    if first != b'\\' {
+        return Ok((u32::from(first), false, &s[1..]));
+    }
+    let escape = *s.get(1).ok_or(())?;
+    let rest = &s[2..];
+    let simple = |value: u32| Ok((value, false, rest));
+    match escape {
+        b'a' => simple(0x07),
+        b'b' => simple(0x08),
+        b'f' => simple(0x0c),
+        b'n' => simple(u32::from(b'\n')),
+        b'r' => simple(u32::from(b'\r')),
+        b't' => simple(u32::from(b'\t')),
+        b'v' => simple(0x0b),
+        b'\\' => simple(u32::from(b'\\')),
+        // `\'` is only legal in a character constant and `\"` only in a
+        // string: Go compares the escape against the surrounding quote.
+        b'\'' | b'"' => {
+            if escape == quote {
+                simple(u32::from(escape))
+            } else {
+                Err(())
+            }
+        }
+        b'x' | b'u' | b'U' => {
+            let width = match escape {
+                b'x' => 2,
+                b'u' => 4,
+                _ => 8,
+            };
+            if rest.len() < width {
+                return Err(());
+            }
+            let mut value = 0u32;
+            for digit in &rest[..width] {
+                value = value << 4 | u32::from(unhex(*digit).ok_or(())?);
+            }
+            let tail = &rest[width..];
+            if escape == b'x' {
+                // One raw byte, which need not be valid UTF-8 on its own.
+                return Ok((value, false, tail));
+            }
+            if char::from_u32(value).is_none() {
+                return Err(());
+            }
+            Ok((value, true, tail))
+        }
+        // Exactly three octal digits, and no more than 255.
+        b'0'..=b'7' => {
+            if rest.len() < 2 {
+                return Err(());
+            }
+            let mut value = u32::from(escape - b'0');
+            for digit in &rest[..2] {
+                if !digit.is_ascii_digit() || *digit > b'7' {
+                    return Err(());
+                }
+                value = value << 3 | u32::from(digit - b'0');
+            }
+            if value > 255 {
+                return Err(());
+            }
+            Ok((value, false, &rest[2..]))
+        }
+        _ => Err(()),
+    }
+}
+
+fn unhex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Go `Tree.newNumber`, which is what turns the lexer's loose number scan
+/// into a parse error for `{{ $value - 1 }}`, `{{ 0x }}` and `{{ 089 }}`.
+fn check_number(text: &str, kind: Kind) -> Result<(), String> {
+    let illegal = || format!("illegal number syntax: {text:?}");
+    match kind {
+        Kind::CharConstant => {
+            let bytes = text.as_bytes();
+            let quote = *bytes.first().ok_or_else(|| "invalid syntax".to_string())?;
+            let (_, _, tail) =
+                unquote_char(&bytes[1..], quote).map_err(|()| "invalid syntax".to_string())?;
+            if tail != b"'" {
+                return Err(format!("malformed character constant: {text}"));
+            }
+            return Ok(());
+        }
+        // `fmt.Sscan` parses the pair upstream. Whether both halves are
+        // numbers is all this needs; the wording of a rejection is the one
+        // place it differs from Go.
+        Kind::Complex => {
+            return if parses_as_complex(text) {
+                Ok(())
+            } else {
+                Err(illegal())
+            };
+        }
+        _ => {}
+    }
+
+    // An imaginary constant, such as `3i`.
+    if let Some(head) = text.strip_suffix('i')
+        && parse_go_float(head).is_some()
+    {
+        return Ok(());
+    }
+    if parse_go_int(text).is_some() {
+        return Ok(());
+    }
+    if parse_go_float(text).is_some() {
+        // A float that looks like an integer is an integer too big to hold.
+        if !text.contains(['.', 'e', 'E', 'p', 'P']) {
+            return Err(format!("integer overflow: {text:?}"));
+        }
+        return Ok(());
+    }
+    Err(illegal())
+}
+
+fn parses_as_complex(text: &str) -> bool {
+    let Some(body) = text.strip_suffix('i') else {
+        return false;
+    };
+    // The lexer only emits `Complex` after scanning a second signed number,
+    // so the split is at the last sign that is not an exponent's.
+    let bytes = body.as_bytes();
+    let split = (1..bytes.len()).rev().find(|index| {
+        matches!(bytes[*index], b'+' | b'-')
+            && !matches!(bytes[index - 1], b'e' | b'E' | b'p' | b'P')
+    });
+    match split {
+        Some(index) => {
+            parse_go_float(&body[..index]).is_some() && parse_go_float(&body[index..]).is_some()
+        }
+        None => parse_go_float(body).is_some(),
+    }
+}
+
+/// Go `strconv.ParseInt(text, 0, 64)` widened by `ParseUint`, which is the
+/// pair `newNumber` tries. Base 0 reads `0x`, `0o`, `0b` and a bare leading
+/// zero as octal, and allows `_` between digits.
+fn parse_go_int(text: &str) -> Option<i128> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let lower = digits.to_ascii_lowercase();
+    let (radix, body) = if let Some(rest) = lower.strip_prefix("0x") {
+        (16, rest)
+    } else if let Some(rest) = lower.strip_prefix("0o") {
+        (8, rest)
+    } else if let Some(rest) = lower.strip_prefix("0b") {
+        (2, rest)
+    } else if lower.len() > 1 && lower.starts_with('0') {
+        (8, &lower[1..])
+    } else {
+        (10, lower.as_str())
+    };
+    let body = body.replace('_', "");
+    if body.is_empty() {
+        return None;
+    }
+    let magnitude = u64::from_str_radix(&body, radix).ok()?;
+    if negative {
+        let value = i128::from(magnitude);
+        (value <= i128::from(i64::MAX) + 1).then_some(-value)
+    } else {
+        Some(i128::from(magnitude))
+    }
+}
+
+/// Go `strconv.ParseFloat(text, 64)`, enough of it for a template literal.
+fn parse_go_float(text: &str) -> Option<f64> {
+    let plain = text.replace('_', "");
+    let lower = plain.to_ascii_lowercase();
+    // Rust does not parse Go's hexadecimal float literals. They cannot turn
+    // up in an alert template, and accepting them keeps a valid one valid.
+    if lower.contains("0x") && lower.contains('p') {
+        return Some(0.0);
+    }
+    plain.parse::<f64>().ok()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::check;
+    use super::{MAX_DEPTH, check};
 
+    const NAME: &str = "__alert_X";
+    const PRELUDE: &str = "{{$labels := .Labels}}{{$externalLabels := .ExternalLabels}}{{$externalURL := .ExternalURL}}{{$value := .Value}}";
+
+    /// One alert label or annotation, behind the prelude Prometheus prepends.
     fn alert(body: &str) -> Result<(), String> {
-        let prelude = "{{$labels := .Labels}}{{$externalLabels := .ExternalLabels}}{{$externalURL := .ExternalURL}}{{$value := .Value}}";
-        check("__alert_InstanceDown", &format!("{prelude}{body}"))
+        check(NAME, &format!("{PRELUDE}{body}"))
+    }
+
+    fn ok(body: &str) {
+        if let Err(message) = alert(body) {
+            panic!("{body}: {message}");
+        }
+    }
+
+    fn err(body: &str) -> String {
+        alert(body).expect_err(body)
+    }
+
+    /// `template: __alert_X:1: <reason>`, which is what Go prints.
+    fn at_line_1(reason: &str) -> String {
+        format!("template: {NAME}:1: {reason}")
     }
 
     #[test]
@@ -1401,32 +1675,216 @@ mod tests {
 
     #[test]
     fn prelude_variables_and_field_access_parse() {
-        alert("{{ $labels.instance }}").unwrap();
-        alert("{{ $.labels.service }}").unwrap();
-        alert("{{ humanize 1 }}").unwrap();
-        alert("{{ if eq 1 1 }}yes{{ end }}").unwrap();
+        ok("{{ $labels.instance }}");
+        ok("{{ $.labels.service }}");
+        ok("{{ humanize 1 }}");
+        ok("{{ if eq 1 1 }}yes{{ end }}");
     }
 
     #[test]
     fn undefined_variables_match_go() {
-        let err = alert("{{ $label.instance }}").unwrap_err();
         assert_eq!(
-            err,
-            "template: __alert_InstanceDown:1: undefined variable \"$label\""
+            err("{{ $label.instance }}"),
+            at_line_1("undefined variable \"$label\"")
         );
-        let err = alert("{{$this_is_wrong}}").unwrap_err();
-        assert!(
-            err.contains("undefined variable \"$this_is_wrong\""),
-            "{err}"
+        assert_eq!(
+            err("{{$this_is_wrong}}"),
+            at_line_1("undefined variable \"$this_is_wrong\"")
         );
     }
 
     #[test]
     fn star_is_not_an_operator() {
-        let err = alert("{{$labels.quantile * 100}}").unwrap_err();
         assert_eq!(
-            err,
-            "template: __alert_InstanceDown:1: unexpected \"*\" in operand"
+            err("{{$labels.quantile * 100}}"),
+            at_line_1("unexpected \"*\" in operand")
         );
+    }
+
+    #[test]
+    fn pipelines_parse() {
+        ok("{{ $value | humanize }}");
+        ok("{{ $value | printf \"%.2f\" }}");
+        ok("{{ $labels.instance | toUpper | title }}");
+        ok("{{ humanize | humanize }}");
+        ok("{{ printf \"%s\" ($value | humanize) }}");
+        assert_eq!(
+            err("{{ 1 | 2 }}"),
+            at_line_1("non executable command in pipeline stage 2")
+        );
+        assert_eq!(
+            err("{{ humanize | \"x\" }}"),
+            at_line_1("non executable command in pipeline stage 2")
+        );
+        assert_eq!(
+            err("{{ | humanize }}"),
+            at_line_1("unexpected \"|\" in command")
+        );
+    }
+
+    #[test]
+    fn control_blocks_parse() {
+        ok("{{ if eq 1 1 }}a{{ else if eq 2 2 }}b{{ else }}c{{ end }}");
+        ok("{{ range $k, $v := $labels }}{{ $k }}{{ break }}{{ end }}");
+        ok("{{ range $labels }}{{ continue }}{{ end }}");
+        ok("{{ with $value }}x{{ else }}y{{ end }}");
+        ok("{{ with $value }}{{ else with $labels }}{{ end }}");
+        ok("{{ template \"nope\" }}");
+        ok("{{ template \"nope\" $value }}");
+        assert_eq!(err("{{ break }}"), at_line_1("{{break}} outside {{range}}"));
+        assert_eq!(
+            err("{{ continue }}"),
+            at_line_1("{{continue}} outside {{range}}")
+        );
+        assert_eq!(err("{{ end }}"), at_line_1("unexpected {{end}}"));
+        assert_eq!(err("{{ else }}"), at_line_1("unexpected {{else}}"));
+        assert_eq!(err("{{ if eq 1 1 }}a"), at_line_1("unexpected EOF"));
+        // A `{{range}}` body does not carry its loop into a nested define.
+        assert_eq!(
+            err("{{ range $labels }}{{ define \"d\" }}{{ break }}{{ end }}{{ end }}"),
+            at_line_1("unexpected <define> in command")
+        );
+    }
+
+    #[test]
+    fn comments_and_trim_markers_parse() {
+        ok("{{/* a comment */}}");
+        ok("a {{- \" x\" -}} b");
+        ok("{{- if eq 1 1 -}}x{{- end -}}");
+        assert_eq!(err("{{/* unclosed"), at_line_1("unclosed comment"));
+    }
+
+    #[test]
+    fn number_literals_are_validated_like_go() {
+        ok("{{ 1 }}");
+        ok("{{ -1 }}");
+        ok("{{ +1 }}");
+        ok("{{ 1.5 }}");
+        ok("{{ 1e3 }}");
+        ok("{{ 0b101 }}");
+        ok("{{ 0x1f }}");
+        ok("{{ 1i }}");
+        ok("{{ 1+2i }}");
+        // The lexer hands over a bare sign; Go's newNumber is what rejects it.
+        assert_eq!(
+            err("{{ $value - 1 }}"),
+            at_line_1("illegal number syntax: \"-\"")
+        );
+        assert_eq!(
+            err("{{ $value + 1 }}"),
+            at_line_1("illegal number syntax: \"+\"")
+        );
+        assert_eq!(err("{{ 0x }}"), at_line_1("illegal number syntax: \"0x\""));
+        assert_eq!(err("{{ 089 }}"), at_line_1("integer overflow: \"089\""));
+    }
+
+    #[test]
+    fn character_constants_are_validated_like_go() {
+        ok("{{ 'a' }}");
+        ok("{{ '\\n' }}");
+        assert_eq!(
+            err("{{ 'ab' }}"),
+            at_line_1("malformed character constant: 'ab'")
+        );
+        assert_eq!(
+            err("{{ 'a\\\"' }}"),
+            at_line_1("malformed character constant: 'a\\\"'")
+        );
+    }
+
+    #[test]
+    fn string_escapes_follow_strconv_unquote() {
+        ok("{{ \"a\\\"b\" }}");
+        ok("{{ \"\\377\" }}");
+        ok("{{ \"\\xff\" }}");
+        ok("{{ \"\\u00e9\" }}");
+        ok("{{ `raw \\n string` }}");
+        // `\'` is only legal inside a character constant.
+        assert_eq!(err("{{ \"a\\'b\" }}"), at_line_1("invalid syntax"));
+        // An octal escape is exactly three digits and at most 255.
+        assert_eq!(err("{{ \"\\0\" }}"), at_line_1("invalid syntax"));
+        assert_eq!(err("{{ \"\\400\" }}"), at_line_1("invalid syntax"));
+        assert_eq!(err("{{ \"\\q\" }}"), at_line_1("invalid syntax"));
+    }
+
+    #[test]
+    fn a_definition_may_be_repeated_only_while_one_body_is_empty() {
+        ok("{{ define \"a\" }}{{ end }}{{ define \"a\" }}hi{{ end }}");
+        ok("{{ define \"a\" }}hi{{ end }}{{ define \"a\" }}{{ end }}");
+        // Whitespace-only text is an empty body.
+        ok("{{ define \"a\" }}hi{{ end }}{{ define \"a\" }}   {{ end }}");
+        assert_eq!(
+            err("{{ define \"a\" }}hi{{ end }}{{ define \"a\" }}there{{ end }}"),
+            at_line_1("template: multiple definition of template \"a\"")
+        );
+        assert_eq!(
+            err("{{ block \"b\" . }}x{{ end }}{{ block \"b\" . }}y{{ end }}"),
+            at_line_1("template: multiple definition of template \"b\"")
+        );
+    }
+
+    #[test]
+    fn the_root_template_takes_part_in_the_same_name_set() {
+        // The prelude gives the root a body, so redefining the root's own
+        // name collides with it.
+        assert_eq!(
+            err("{{ define \"__alert_X\" }}hi{{ end }}"),
+            at_line_1("template: multiple definition of template \"__alert_X\"")
+        );
+        // An empty redefinition does not.
+        ok("{{ define \"__alert_X\" }}{{ end }}");
+        // Neither does one under a different alert name.
+        assert!(
+            check(
+                "__alert_Y",
+                &format!("{PRELUDE}{{{{ define \"__alert_X\" }}}}hi{{{{ end }}}}")
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn nesting_is_capped_before_the_stack_runs_out() {
+        let depth = usize::try_from(MAX_DEPTH).unwrap() + 1;
+        let deep = format!(
+            "{}{}",
+            "{{ if eq 1 1 }}".repeat(depth),
+            "{{ end }}".repeat(depth)
+        );
+        let parens = format!(
+            "{{{{ print {}1{} }}}}",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        // A 2 MiB stack is what a spawned thread gets by default, and is the
+        // floor this cap is chosen against.
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let body = check(NAME, &deep).expect_err("deep {{if}} nesting");
+                assert!(body.ends_with("max expression depth exceeded"), "{body}");
+                let body = check(NAME, &parens).expect_err("deep parenthesis nesting");
+                assert!(body.ends_with("max expression depth exceeded"), "{body}");
+            })
+            .expect("spawn");
+        handle
+            .join()
+            .expect("deep nesting must not overflow the stack");
+    }
+
+    #[test]
+    fn nesting_just_under_the_cap_still_parses() {
+        let depth = usize::try_from(MAX_DEPTH).unwrap() - 1;
+        let deep = format!(
+            "{}x{}",
+            "{{ if eq 1 1 }}".repeat(depth),
+            "{{ end }}".repeat(depth)
+        );
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || check(NAME, &deep).expect("nesting under the cap"))
+            .expect("spawn")
+            .join()
+            .expect("nesting under the cap must not overflow the stack");
     }
 }

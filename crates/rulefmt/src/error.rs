@@ -53,6 +53,7 @@ impl fmt::Display for ErrorLocation {
 
 /// A notice that does not reject the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Warning {
     /// The file has more than one YAML document. The first document is kept.
     MultipleDocuments,
@@ -78,6 +79,7 @@ impl fmt::Display for Warning {
 
 /// Why one rule failed validation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum RuleFailure {
     /// Both `record` and `alert` are set.
     #[error("only one of 'record' and 'alert' must be set")]
@@ -172,68 +174,89 @@ pub struct RuleError {
     pub failure: RuleFailure,
 }
 
-/// One YAML problem found while rejecting unknown fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One type error `yaml.v3` collects while decoding a document.
+///
+/// Prometheus prints all of them in one `yaml: unmarshal errors:` block,
+/// in the order the decoder walked the document.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum YamlProblem {
-    /// A key the struct does not have.
+    /// A key the Go struct does not have. Only reported when
+    /// `ignore_unknown_fields` is false, which is `KnownFields(true)`.
+    #[error("line {line}: field {name} not found in type {type_name}")]
     UnknownField {
-        /// 1-based line of the key. Zero when the line was not found.
+        /// 1-based line of the key.
         line: u32,
         /// The unknown key.
         name: String,
         /// Go type name Prometheus prints, such as `rulefmt.Rule`.
         type_name: String,
     },
-    /// A mapping key was not a string.
-    NonStringKey,
+    /// A node could not be decoded into the Go type of the field it fills.
+    #[error("line {line}: cannot unmarshal {tag}{} into {type_name}", quoted(.value))]
+    TypeMismatch {
+        /// 1-based line of the node.
+        line: u32,
+        /// Resolved YAML tag of the node, such as `!!seq` or `!!str`.
+        tag: String,
+        /// Scalar text, when the node was a scalar. Collections print no value.
+        value: Option<String>,
+        /// Go type name the node was being decoded into.
+        type_name: String,
+    },
 }
 
-/// A YAML decode failure. Groups are not returned for these.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+/// `yaml.v3` `decoder.terror`: a scalar's text is shown, truncated past ten
+/// characters, and a collection shows nothing.
+fn quoted(value: &Option<String>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    if value.chars().count() > 10 {
+        let head: String = value.chars().take(7).collect();
+        format!(" `{head}...`")
+    } else {
+        format!(" `{value}`")
+    }
+}
+
+/// A YAML failure. Groups are not returned for any of these.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum YamlError {
-    /// `serde_yaml` rejected the document. `message` is that error's text.
-    #[error("{}", decode_text(.0))]
-    Decode(String),
-    /// One or more keys were not part of the rule schema.
+    /// The document is not well-formed YAML. The text is the parser's, which
+    /// is the one place this crate does not reproduce `yaml.v3` wording.
+    #[error("yaml: {0}")]
+    Syntax(String),
+    /// Type errors collected while decoding, printed as one block.
     #[error("{}", format_problems(.0))]
     Problems(Vec<YamlProblem>),
+    /// A duration field did not parse. `model.Duration.UnmarshalYAML` returns
+    /// this error straight out of the decoder, so it ends the decode and
+    /// prints on its own.
+    #[error(transparent)]
+    Duration(#[from] promql_common::model::ParseDurationError),
     /// A `<<` merge value was not a mapping or a sequence of mappings.
-    #[error("yaml: merge value must be a mapping or a sequence of mappings")]
+    #[error("yaml: map merge requires map or sequence of maps as the value")]
     BadMerge,
-}
-
-fn decode_text(message: &str) -> String {
-    if message.starts_with("yaml:") {
-        message.to_owned()
-    } else {
-        format!("yaml: unmarshal errors:\n  {message}")
-    }
 }
 
 fn format_problems(problems: &[YamlProblem]) -> String {
     let mut out = String::from("yaml: unmarshal errors:");
     for problem in problems {
-        match problem {
-            YamlProblem::UnknownField {
-                line,
-                name,
-                type_name,
-            } => {
-                let message = format!("field {name} not found in type {type_name}");
-                if *line == 0 {
-                    out.push_str(&format!("\n  {message}"));
-                } else {
-                    out.push_str(&format!("\n  line {line}: {message}"));
-                }
-            }
-            YamlProblem::NonStringKey => out.push_str("\n  mapping key must be a string"),
-        }
+        out.push_str("\n  ");
+        out.push_str(&problem.to_string());
     }
     out
 }
 
 /// A failure from [`crate::parse`] or [`crate::parse_file`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+///
+/// Not [`Clone`] or [`PartialEq`]: [`RulefmtError::Read`] holds the
+/// [`std::io::Error`] the read failed with, so a caller can match on
+/// [`std::io::Error::kind`] instead of on its text.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RulefmtError {
     /// The file bytes are not UTF-8.
     #[error("yaml: input is not valid UTF-8")]
@@ -260,12 +283,9 @@ pub enum RulefmtError {
     /// A semantic error attached to one rule.
     #[error(transparent)]
     Rule(RuleError),
-    /// [`crate::parse_file`] could not read the path. `message` is the I/O error text.
-    #[error("{message}")]
-    Read {
-        /// [`std::io::Error`] display text.
-        message: String,
-    },
+    /// [`crate::parse_file`] could not read the path.
+    #[error(transparent)]
+    Read(#[from] std::io::Error),
     /// [`crate::parse_file`] prefixes every error with the path.
     #[error("{path}: {source}")]
     InFile {

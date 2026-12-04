@@ -1,25 +1,61 @@
-//! YAML loading, in the shape scrape.rs uses for Prometheus config.
+//! YAML loading and decoding.
 //!
-//! The text is parsed to a [`serde_yaml::Value`]. Unknown fields are rejected
-//! from that value, then it is deserialized into the rule types. Aliases are
-//! resolved by serde_yaml. `<<` merge keys are applied here, because
-//! serde_yaml leaves them in the mapping.
+//! `saphyr` parses the document into a tree that keeps, for every node, its
+//! source span and the raw text the file wrote. Decoding into the rule types
+//! happens here, by hand, following `go.yaml.in/yaml/v3`:
 //!
-//! serde_yaml values do not carry token positions. Spans for rule errors are
-//! recovered from the original text, which is what `yaml.v3` prints.
+//! * A string field takes the scalar's raw text, whatever tag it resolves to,
+//!   so `expr: .inf` stays `.inf` and `expr: 0x10` stays `0x10`. That is
+//!   `decoder.scalar`'s `out.SetString(n.Value)`.
+//! * A null node leaves the field at its zero value and reports nothing.
+//!   `decoder.prepare` returns before it reaches a field's `UnmarshalYAML`
+//!   when the node resolves to `!!null`, so `interval:` is `0s` and `limit:`
+//!   is unset rather than a decode failure.
+//! * A node of the wrong shape is a type error. They are collected and
+//!   printed together, as `yaml.v3` collects `d.terrors`. A duration that
+//!   does not parse is not one of those: `model.Duration.UnmarshalYAML`
+//!   returns it through `fail`, which ends the decode.
+//! * `<<` merge keys are applied here. The loader leaves them in the mapping,
+//!   and whether the key was quoted decides whether it merges at all.
+//!
+//! Positions come from the tree, so they are `yaml.v3`'s positions for block
+//! scalars, flow mappings, and anchors alike.
 
-use std::collections::BTreeMap;
-use std::fmt;
 use std::num::NonZero;
 
 use promql_common::model::Duration;
-use serde::de::{self, Deserializer, Visitor};
-use serde::{Deserialize, Serializer};
-use serde_yaml::{Mapping, Value};
+use saphyr::{AnnotatedMapping, MarkedYaml, ScalarStyle, Tag, YamlData, YamlLoader};
+use saphyr_parser::Event;
 
 use crate::error::{YamlError, YamlProblem};
 use crate::metric::{MetricType, MetricTypeName};
-use crate::{Position, RuleGroup, RuleGroups};
+use crate::{Metadata, Position, Rule, RuleGroup, RuleGroups};
+
+/// One node of the parsed document, with its span.
+type Node<'a> = MarkedYaml<'a>;
+/// The mapping type `Node` uses. Insertion ordered, like a YAML mapping.
+type Mapping<'a> = AnnotatedMapping<'a, Node<'a>>;
+
+/// Go type names, as `reflect.Type.String()` prints them in a type error.
+const GROUPS_TYPE: &str = "rulefmt.RuleGroups";
+const GROUP_TYPE: &str = "rulefmt.RuleGroup";
+const GROUP_LIST_TYPE: &str = "[]rulefmt.RuleGroup";
+const RULE_TYPE: &str = "rulefmt.Rule";
+const RULE_LIST_TYPE: &str = "[]rulefmt.Rule";
+const METADATA_TYPE: &str = "metadata.Metadata";
+const STRING_TYPE: &str = "string";
+const INT_TYPE: &str = "int";
+const STRING_MAP_TYPE: &str = "map[string]string";
+
+const NULL_TAG: &str = "!!null";
+const BOOL_TAG: &str = "!!bool";
+const STR_TAG: &str = "!!str";
+const INT_TAG: &str = "!!int";
+const FLOAT_TAG: &str = "!!float";
+const SEQ_TAG: &str = "!!seq";
+const MAP_TAG: &str = "!!map";
+const MERGE_TAG: &str = "!!merge";
+const CORE_SCHEMA_HANDLE: &str = "tag:yaml.org,2002:";
 
 pub(crate) struct Outcome {
     pub loaded: Loaded,
@@ -35,658 +71,687 @@ pub(crate) struct GroupSpans {
     pub rules: Vec<RuleSpans>,
 }
 
+/// Where the `yaml.Node` fields of Go's `RuleNode` point.
+///
+/// A field the file left out keeps [`Position::ZERO`], which is the zero
+/// `yaml.Node` Go prints as `0:0`.
+#[derive(Clone, Copy)]
 pub(crate) struct RuleSpans {
     pub record: Position,
     pub alert: Position,
     pub expr: Position,
     pub metadata: Position,
     pub meta_type: Position,
-    pub meta_help: Position,
-    pub meta_unit: Position,
 }
 
 impl RuleSpans {
-    pub(crate) fn empty() -> Self {
-        Self {
-            record: Position::ZERO,
-            alert: Position::ZERO,
-            expr: Position::ZERO,
-            metadata: Position::ZERO,
-            meta_type: Position::ZERO,
-            meta_help: Position::ZERO,
-            meta_unit: Position::ZERO,
-        }
-    }
+    pub(crate) const EMPTY: Self = Self {
+        record: Position::ZERO,
+        alert: Position::ZERO,
+        expr: Position::ZERO,
+        metadata: Position::ZERO,
+        meta_type: Position::ZERO,
+    };
 }
 
-const GROUP_FIELDS: &[&str] = &[
-    "name",
-    "interval",
-    "query_offset",
-    "limit",
-    "rules",
-    "labels",
-];
-const RULE_FIELDS: &[&str] = &[
-    "record",
-    "alert",
-    "expr",
-    "for",
-    "keep_firing_for",
-    "labels",
-    "annotations",
-    "metadata",
-];
-const META_FIELDS: &[&str] = &["help", "type", "unit"];
-
 pub(crate) fn load(text: &str, ignore_unknown: bool) -> Result<Outcome, YamlError> {
-    let mut extra_document = false;
-    let mut parsed = None;
-    for document in serde_yaml::Deserializer::from_str(text) {
-        if parsed.is_some() {
-            extra_document = true;
-            break;
-        }
-        parsed = Some(Value::deserialize(document).map_err(yaml_decode)?);
+    let mut loader = YamlLoader::<Node<'_>>::default();
+    // Keep every scalar as the text the file wrote. Resolving it to a number
+    // first would turn `expr: 0x10` into `16` and `expr: .inf` into `inf`.
+    loader.early_parse(false);
+    let mut parser = saphyr_parser::Parser::new_from_str(text);
+    // One document at a time. Go decodes the first document, then asks for a
+    // second one only to warn about it, so a failure after the first document
+    // must not reject the file.
+    parser.load(&mut loader, false).map_err(syntax)?;
+    if let Some(error) = loader.error() {
+        return Err(syntax(error.clone()));
     }
-    let Some(mut value) = parsed else {
-        return Ok(empty_outcome(false));
-    };
-    resolve_merges(&mut value)?;
-    if value.is_null() {
+    let extra_document = !matches!(
+        parser.next_event(),
+        None | Some(Ok((Event::StreamEnd, _))) | Some(Ok((Event::Nothing, _)))
+    );
+
+    let Some(mut document) = loader.into_documents().into_iter().next() else {
         return Ok(empty_outcome(extra_document));
+    };
+    resolve_merges(&mut document)?;
+
+    let mut decoder = Decoder {
+        ignore_unknown,
+        problems: Vec::new(),
+    };
+    let loaded = decoder.root(&document)?;
+    if !decoder.problems.is_empty() {
+        return Err(YamlError::Problems(decoder.problems));
     }
-    if !ignore_unknown {
-        check_unknown(text, &value)?;
-    }
-    let groups: RuleGroups = serde_yaml::from_value(value).map_err(yaml_decode)?;
-    let spans = align_spans(&groups.groups, collect_spans(text));
     Ok(Outcome {
-        loaded: Loaded { groups, spans },
+        loaded,
         extra_document,
     })
+}
+
+fn syntax(error: saphyr::ScanError) -> YamlError {
+    YamlError::Syntax(error.to_string())
 }
 
 fn empty_outcome(extra_document: bool) -> Outcome {
     Outcome {
         loaded: Loaded {
-            groups: RuleGroups { groups: Vec::new() },
+            groups: RuleGroups::default(),
             spans: Vec::new(),
         },
         extra_document,
     }
 }
 
-fn yaml_decode(err: serde_yaml::Error) -> YamlError {
-    YamlError::Decode(err.to_string())
-}
-
 pub(crate) fn zero_duration() -> Duration {
     Duration::parse("0").expect("0 is a valid duration")
 }
 
-pub(crate) fn deserialize_duration<'de, D>(deserializer: D) -> Result<Duration, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let text = deserialize_string_or_scalar(deserializer)?;
-    Duration::parse(&text).map_err(de::Error::custom)
+// -- decoding ---------------------------------------------------------------
+
+struct Decoder {
+    ignore_unknown: bool,
+    problems: Vec<YamlProblem>,
 }
 
-/// `for` and `keep_firing_for`. Zero is unset, so it is [`None`].
-pub(crate) fn deserialize_unset_duration<'de, D>(
-    deserializer: D,
-) -> Result<Option<Duration>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let duration = deserialize_duration(deserializer)?;
-    Ok((duration.as_nanos_i64() != 0).then_some(duration))
-}
-
-/// Alert `limit`. Zero is omitted, so it is [`None`].
-pub(crate) fn deserialize_limit<'de, D>(deserializer: D) -> Result<Option<NonZero<i64>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct Limit;
-
-    impl Visitor<'_> for Limit {
-        type Value = Option<NonZero<i64>>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an integer limit")
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            Ok(NonZero::new(value))
-        }
-
-        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-            let value = i64::try_from(value).map_err(E::custom)?;
-            Ok(NonZero::new(value))
-        }
-
-        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            if value.is_empty() {
-                return Ok(None);
-            }
-            let value = value.parse::<i64>().map_err(E::custom)?;
-            Ok(NonZero::new(value))
-        }
-    }
-
-    deserializer.deserialize_any(Limit)
-}
-
-pub(crate) fn deserialize_metric_type<'de, D>(
-    deserializer: D,
-) -> Result<Option<MetricTypeName>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let text = deserialize_string_or_scalar(deserializer)?;
-    if text.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(match MetricType::parse(&text) {
-        Some(metric_type) => MetricTypeName::Known(metric_type),
-        None => MetricTypeName::Unrecognized(text),
-    }))
-}
-
-pub(crate) fn serialize_metric_type<S>(
-    metric_type: &Option<MetricTypeName>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    match metric_type {
-        Some(metric_type) => serializer.serialize_str(metric_type.as_str()),
-        None => serializer.serialize_none(),
-    }
-}
-
-pub(crate) fn deserialize_opt_duration<'de, D>(
-    deserializer: D,
-) -> Result<Option<Duration>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct OptDuration;
-
-    impl Visitor<'_> for OptDuration {
-        type Value = Option<Duration>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a duration or null")
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            Duration::parse(value).map(Some).map_err(E::custom)
-        }
-
-        fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-            self.visit_str(&value)
-        }
-
-        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            Duration::parse(&value.to_string())
-                .map(Some)
-                .map_err(E::custom)
-        }
-
-        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-            Duration::parse(&value.to_string())
-                .map(Some)
-                .map_err(E::custom)
-        }
-    }
-
-    deserializer.deserialize_any(OptDuration)
-}
-
-pub(crate) fn serialize_duration<S>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    serializer.serialize_str(&duration.to_string())
-}
-
-pub(crate) fn serialize_opt_duration<S>(
-    duration: &Option<Duration>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    match duration {
-        Some(duration) => serialize_duration(duration, serializer),
-        None => serializer.serialize_none(),
-    }
-}
-
-/// Accepts a string or a YAML scalar, matching scrape.rs `deserialize_string_or_scalar`.
-pub(crate) fn deserialize_string_or_scalar<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct StringOrScalar;
-
-    impl Visitor<'_> for StringOrScalar {
-        type Value = String;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a string or scalar value")
-        }
-
-        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            Ok(value.to_owned())
-        }
-
-        fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-            Ok(value)
-        }
-
-        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            Ok(value.to_string())
-        }
-
-        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-            Ok(value.to_string())
-        }
-
-        fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-            Ok(value.to_string())
-        }
-
-        fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-            Ok(value.to_string())
-        }
-
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(String::new())
-        }
-    }
-
-    deserializer.deserialize_any(StringOrScalar)
-}
-
-pub(crate) fn deserialize_string_map<'de, D>(
-    deserializer: D,
-) -> Result<BTreeMap<String, String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    match value {
-        Value::Null => Ok(BTreeMap::new()),
-        Value::Mapping(map) => {
-            let mut out = BTreeMap::new();
-            for (key, child) in map {
-                let name = key
-                    .as_str()
-                    .ok_or_else(|| de::Error::custom("mapping key must be a string"))?;
-                let text = scalar_string(&child)
-                    .ok_or_else(|| de::Error::custom("cannot unmarshal value into a string"))?;
-                out.insert(name.to_owned(), text);
-            }
-            Ok(out)
-        }
-        _ => Err(de::Error::custom(
-            "cannot unmarshal value into a string map",
-        )),
-    }
-}
-
-fn scalar_string(value: &Value) -> Option<String> {
-    match value {
-        Value::Null => Some(String::new()),
-        Value::Bool(flag) => Some(flag.to_string()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::String(text) => Some(text.clone()),
-        Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(_) => None,
-    }
-}
-
-fn check_unknown(text: &str, value: &Value) -> Result<(), YamlError> {
-    let mut problems = Vec::new();
-    if let Value::Mapping(map) = value {
-        unknown_keys(text, map, &["groups"], "rulefmt.RuleGroups", &mut problems);
-        if let Some(Value::Sequence(groups)) = mapping_get(map, "groups") {
-            for group in groups {
-                check_group(text, group, &mut problems);
-            }
-        }
-    }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(YamlError::Problems(problems))
-    }
-}
-
-fn check_group(text: &str, value: &Value, problems: &mut Vec<YamlProblem>) {
-    let Value::Mapping(map) = value else {
-        return;
-    };
-    unknown_keys(text, map, GROUP_FIELDS, "rulefmt.RuleGroup", problems);
-    if let Some(Value::Sequence(rules)) = mapping_get(map, "rules") {
-        for rule in rules {
-            check_rule(text, rule, problems);
-        }
-    }
-}
-
-fn check_rule(text: &str, value: &Value, problems: &mut Vec<YamlProblem>) {
-    let Value::Mapping(map) = value else {
-        return;
-    };
-    unknown_keys(text, map, RULE_FIELDS, "rulefmt.Rule", problems);
-    if let Some(Value::Mapping(meta)) = mapping_get(map, "metadata") {
-        unknown_keys(text, meta, META_FIELDS, "metadata.Metadata", problems);
-    }
-}
-
-fn unknown_keys(
-    text: &str,
-    map: &Mapping,
-    allowed: &[&str],
-    type_name: &str,
-    problems: &mut Vec<YamlProblem>,
-) {
-    for key in map.keys() {
-        let Some(name) = key.as_str() else {
-            problems.push(YamlProblem::NonStringKey);
-            continue;
-        };
-        if !allowed.contains(&name) {
-            problems.push(YamlProblem::UnknownField {
-                line: key_line(text, name),
-                name: name.to_owned(),
-                type_name: type_name.to_owned(),
+impl Decoder {
+    fn root(&mut self, node: &Node<'_>) -> Result<Loaded, YamlError> {
+        let mut groups = Vec::new();
+        let mut spans = Vec::new();
+        if is_null(node) {
+            return Ok(Loaded {
+                groups: RuleGroups { groups },
+                spans,
             });
         }
+        let Some(map) = as_mapping(node) else {
+            self.type_error(node, GROUPS_TYPE);
+            return Ok(Loaded {
+                groups: RuleGroups { groups },
+                spans,
+            });
+        };
+        for (key, value) in map {
+            let Some(name) = key_text(key) else {
+                self.type_error(key, STRING_TYPE);
+                continue;
+            };
+            match name {
+                "groups" => {
+                    let (decoded, decoded_spans) = self.group_list(value)?;
+                    groups = decoded;
+                    spans = decoded_spans;
+                }
+                other => self.unknown_field(key, other, GROUPS_TYPE),
+            }
+        }
+        Ok(Loaded {
+            groups: RuleGroups { groups },
+            spans,
+        })
     }
-}
 
-fn mapping_get<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
-    map.get(Value::String(key.to_owned()))
-}
+    fn group_list(
+        &mut self,
+        node: &Node<'_>,
+    ) -> Result<(Vec<RuleGroup>, Vec<GroupSpans>), YamlError> {
+        let mut groups = Vec::new();
+        let mut spans = Vec::new();
+        if is_null(node) {
+            return Ok((groups, spans));
+        }
+        let Some(items) = as_sequence(node) else {
+            self.type_error(node, GROUP_LIST_TYPE);
+            return Ok((groups, spans));
+        };
+        for item in items {
+            let Some(map) = as_mapping(item) else {
+                self.type_error(item, GROUP_TYPE);
+                continue;
+            };
+            let (group, group_spans) = self.group(map)?;
+            groups.push(group);
+            spans.push(group_spans);
+        }
+        Ok((groups, spans))
+    }
 
-fn key_line(text: &str, key: &str) -> u32 {
-    for (index, line) in text.lines().enumerate() {
-        if yaml_key(line) == Some(key) {
-            return (index + 1) as u32;
+    fn group(&mut self, map: &Mapping<'_>) -> Result<(RuleGroup, GroupSpans), YamlError> {
+        let mut group = RuleGroup::default();
+        let mut spans = GroupSpans { rules: Vec::new() };
+        for (key, value) in map {
+            let Some(name) = key_text(key) else {
+                self.type_error(key, STRING_TYPE);
+                continue;
+            };
+            match name {
+                "name" => group.name = self.string(value),
+                "interval" => {
+                    group.interval = self.duration(value)?.unwrap_or_else(zero_duration);
+                }
+                "query_offset" => group.query_offset = self.duration(value)?,
+                "limit" => group.limit = self.limit(value),
+                "rules" => {
+                    let (rules, rule_spans) = self.rule_list(value)?;
+                    group.rules = rules;
+                    spans.rules = rule_spans;
+                }
+                "labels" => group.labels = self.string_map(value),
+                other => self.unknown_field(key, other, GROUP_TYPE),
+            }
+        }
+        Ok((group, spans))
+    }
+
+    fn rule_list(&mut self, node: &Node<'_>) -> Result<(Vec<Rule>, Vec<RuleSpans>), YamlError> {
+        let mut rules = Vec::new();
+        let mut spans = Vec::new();
+        if is_null(node) {
+            return Ok((rules, spans));
+        }
+        let Some(items) = as_sequence(node) else {
+            self.type_error(node, RULE_LIST_TYPE);
+            return Ok((rules, spans));
+        };
+        for item in items {
+            let Some(map) = as_mapping(item) else {
+                self.type_error(item, RULE_TYPE);
+                continue;
+            };
+            let (rule, rule_spans) = self.rule(map)?;
+            rules.push(rule);
+            spans.push(rule_spans);
+        }
+        Ok((rules, spans))
+    }
+
+    fn rule(&mut self, map: &Mapping<'_>) -> Result<(Rule, RuleSpans), YamlError> {
+        let mut rule = Rule::default();
+        let mut spans = RuleSpans::EMPTY;
+        for (key, value) in map {
+            let Some(name) = key_text(key) else {
+                self.type_error(key, STRING_TYPE);
+                continue;
+            };
+            match name {
+                "record" => {
+                    rule.record = self.string(value);
+                    spans.record = position(value);
+                }
+                "alert" => {
+                    rule.alert = self.string(value);
+                    spans.alert = position(value);
+                }
+                "expr" => {
+                    rule.expr = self.string(value);
+                    spans.expr = position(value);
+                }
+                "for" => rule.for_duration = self.unset_duration(value)?,
+                "keep_firing_for" => rule.keep_firing_for = self.unset_duration(value)?,
+                "labels" => rule.labels = self.string_map(value),
+                "annotations" => rule.annotations = self.string_map(value),
+                "metadata" => {
+                    spans.metadata = position(value);
+                    let (metadata, type_span) = self.metadata(value);
+                    rule.metadata = metadata;
+                    spans.meta_type = type_span;
+                }
+                other => self.unknown_field(key, other, RULE_TYPE),
+            }
+        }
+        Ok((rule, spans))
+    }
+
+    /// `*metadata.Metadata`, plus where `type` sits for the error message.
+    ///
+    /// Go allocates the pointer before it decodes, so a `metadata:` that is
+    /// not a mapping still leaves a non-nil `Metadata` behind and still
+    /// trips the "invalid field 'metadata' in alerting rule" check.
+    fn metadata(&mut self, node: &Node<'_>) -> (Option<Metadata>, Position) {
+        if is_null(node) {
+            return (None, Position::ZERO);
+        }
+        let Some(map) = as_mapping(node) else {
+            self.type_error(node, METADATA_TYPE);
+            return (Some(Metadata::default()), Position::ZERO);
+        };
+        let mut metadata = Metadata::default();
+        let mut type_span = Position::ZERO;
+        for (key, value) in map {
+            let Some(name) = key_text(key) else {
+                self.type_error(key, STRING_TYPE);
+                continue;
+            };
+            match name {
+                "help" => metadata.help = self.string(value),
+                "unit" => metadata.unit = self.string(value),
+                "type" => {
+                    type_span = position(value);
+                    metadata.metric_type = match self.string(value) {
+                        text if text.is_empty() => None,
+                        text => Some(match MetricType::parse(&text) {
+                            Some(known) => MetricTypeName::Known(known),
+                            None => MetricTypeName::Unrecognized(text),
+                        }),
+                    };
+                }
+                other => self.unknown_field(key, other, METADATA_TYPE),
+            }
+        }
+        (Some(metadata), type_span)
+    }
+
+    /// A Go `string` field. The raw scalar text, whatever the tag.
+    fn string(&mut self, node: &Node<'_>) -> String {
+        if is_null(node) {
+            return String::new();
+        }
+        match scalar_text(node) {
+            Some(text) => text.to_owned(),
+            None => {
+                self.type_error(node, STRING_TYPE);
+                String::new()
+            }
         }
     }
-    0
+
+    /// A `model.Duration` or `*model.Duration` field.
+    fn duration(&mut self, node: &Node<'_>) -> Result<Option<Duration>, YamlError> {
+        if is_null(node) {
+            return Ok(None);
+        }
+        let Some(text) = scalar_text(node) else {
+            // `UnmarshalYAML` asks for a string and gets a type error, which
+            // yaml.v3 collects and leaves the field unset.
+            self.type_error(node, STRING_TYPE);
+            return Ok(None);
+        };
+        Ok(Some(Duration::parse(text)?))
+    }
+
+    /// `for` and `keep_firing_for`. Go stores a plain `model.Duration` and
+    /// tests it against zero, so a zero duration is indistinguishable from an
+    /// absent one.
+    fn unset_duration(&mut self, node: &Node<'_>) -> Result<Option<Duration>, YamlError> {
+        Ok(self
+            .duration(node)?
+            .filter(|duration| duration.as_nanos_i64() != 0))
+    }
+
+    /// A Go `int` field. Zero is the same as absent, as `omitempty` implies.
+    fn limit(&mut self, node: &Node<'_>) -> Option<NonZero<i64>> {
+        if is_null(node) {
+            return None;
+        }
+        let value = match (scalar_text(node), resolve_plain(node)) {
+            (Some(text), INT_TAG) => parse_int(text),
+            // `d.scalar` truncates a resolved float into an int field.
+            (Some(text), FLOAT_TAG) => parse_float(text).and_then(|float| {
+                (float >= -(2f64.powi(63)) && float < 2f64.powi(63)).then_some(float as i64)
+            }),
+            // A sequence, a mapping, or a scalar that is not a number.
+            _ => None,
+        };
+        match value {
+            Some(value) => NonZero::new(value),
+            None => {
+                self.type_error(node, INT_TYPE);
+                None
+            }
+        }
+    }
+
+    /// A Go `map[string]string` field.
+    fn string_map(&mut self, node: &Node<'_>) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        if is_null(node) {
+            return out;
+        }
+        let Some(map) = as_mapping(node) else {
+            self.type_error(node, STRING_MAP_TYPE);
+            return out;
+        };
+        for (key, value) in map {
+            let Some(name) = key_text(key) else {
+                self.type_error(key, STRING_TYPE);
+                continue;
+            };
+            if is_null(value) {
+                // `d.unmarshal` fails for a null into a string, and
+                // `d.mappingType` only inserts when it succeeds.
+                continue;
+            }
+            match scalar_text(value) {
+                Some(text) => {
+                    out.insert(name.to_owned(), text.to_owned());
+                }
+                None => self.type_error(value, STRING_TYPE),
+            }
+        }
+        out
+    }
+
+    fn unknown_field(&mut self, key: &Node<'_>, name: &str, type_name: &str) {
+        if self.ignore_unknown {
+            return;
+        }
+        self.problems.push(YamlProblem::UnknownField {
+            line: line_of(key),
+            name: name.to_owned(),
+            type_name: type_name.to_owned(),
+        });
+    }
+
+    fn type_error(&mut self, node: &Node<'_>, type_name: &str) {
+        let tag = node_tag(node);
+        let value =
+            (tag != SEQ_TAG && tag != MAP_TAG).then(|| scalar_text(node).unwrap_or("").to_owned());
+        self.problems.push(YamlProblem::TypeMismatch {
+            line: line_of(node),
+            tag,
+            value,
+            type_name: type_name.to_owned(),
+        });
+    }
 }
 
-fn resolve_merges(value: &mut Value) -> Result<(), YamlError> {
-    match value {
-        Value::Sequence(items) => {
+// -- node inspection --------------------------------------------------------
+
+/// The node under any user tag. `yaml.v3` keeps the tag on the node and still
+/// decodes what is underneath, so a `!custom` rule is still a rule.
+fn untagged<'n, 'a>(node: &'n Node<'a>) -> &'n Node<'a> {
+    match &node.data {
+        YamlData::Tagged(_, inner) => untagged(inner),
+        _ => node,
+    }
+}
+
+fn as_mapping<'n, 'a>(node: &'n Node<'a>) -> Option<&'n Mapping<'a>> {
+    match &untagged(node).data {
+        YamlData::Mapping(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn as_sequence<'n, 'a>(node: &'n Node<'a>) -> Option<&'n [Node<'a>]> {
+    match &untagged(node).data {
+        YamlData::Sequence(items) => Some(items),
+        _ => None,
+    }
+}
+
+/// The raw text of a scalar node, tagged or not.
+fn scalar_text<'n>(node: &'n Node<'_>) -> Option<&'n str> {
+    match &untagged(node).data {
+        YamlData::Representation(text, _, _) => Some(text),
+        _ => None,
+    }
+}
+
+/// A mapping key decoded into a Go `string`, which every scalar can be.
+fn key_text<'n>(node: &'n Node<'_>) -> Option<&'n str> {
+    if is_null(node) {
+        // A null key fails to decode into a string, and `d.mappingStruct`
+        // skips the pair.
+        return None;
+    }
+    scalar_text(node)
+}
+
+fn position(node: &Node<'_>) -> Position {
+    let start = node.span.start;
+    Position::new(
+        u32::try_from(start.line()).unwrap_or(u32::MAX),
+        u32::try_from(start.col().saturating_add(1)).unwrap_or(u32::MAX),
+    )
+}
+
+fn line_of(node: &Node<'_>) -> u32 {
+    u32::try_from(node.span.start.line()).unwrap_or(u32::MAX)
+}
+
+/// `yaml.v3` `Node.ShortTag`.
+fn node_tag(node: &Node<'_>) -> String {
+    match &node.data {
+        YamlData::Mapping(_) => MAP_TAG.to_owned(),
+        YamlData::Sequence(_) => SEQ_TAG.to_owned(),
+        YamlData::Tagged(tag, _) => short_tag(tag),
+        YamlData::Representation(..) => resolve_plain(node).to_owned(),
+        _ => STR_TAG.to_owned(),
+    }
+}
+
+fn short_tag(tag: &Tag) -> String {
+    if tag.handle == CORE_SCHEMA_HANDLE {
+        format!("!!{}", tag.suffix)
+    } else {
+        format!("{}{}", tag.handle, tag.suffix)
+    }
+}
+
+/// `yaml.v3` `resolve`, enough of it to name a plain scalar's tag.
+///
+/// Quoted and block scalars are `!!str` whatever they hold, which is
+/// `Node.indicatedString`. Timestamps are not resolved: this crate never
+/// decodes one, and the tag only ever shows up in a type error's text.
+fn resolve_plain(node: &Node<'_>) -> &'static str {
+    let YamlData::Representation(text, style, tag) = &untagged(node).data else {
+        return STR_TAG;
+    };
+    if tag.is_some() || *style != ScalarStyle::Plain {
+        return STR_TAG;
+    }
+    match text.as_ref() {
+        "" | "~" | "null" | "Null" | "NULL" => NULL_TAG,
+        "true" | "True" | "TRUE" | "false" | "False" | "FALSE" => BOOL_TAG,
+        ".nan" | ".NaN" | ".NAN" | ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF"
+        | "-.inf" | "-.Inf" | "-.INF" => FLOAT_TAG,
+        "<<" => MERGE_TAG,
+        other => {
+            let plain = other.replace('_', "");
+            if parse_int(&plain).is_some() {
+                INT_TAG
+            } else if is_yaml_float(&plain) {
+                FLOAT_TAG
+            } else {
+                STR_TAG
+            }
+        }
+    }
+}
+
+fn is_null(node: &Node<'_>) -> bool {
+    match &node.data {
+        // A tag makes the node that tag, so `!custom ~` is not null.
+        YamlData::Tagged(..) => false,
+        YamlData::BadValue => true,
+        _ => resolve_plain(node) == NULL_TAG,
+    }
+}
+
+/// `strconv.ParseInt(plain, 0, 64)`, then `ParseUint`, then the `0b` form
+/// yaml.v3 adds on top. Underscores are already stripped by the caller.
+fn parse_int(plain: &str) -> Option<i64> {
+    let (negative, digits) = match plain.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, plain.strip_prefix('+').unwrap_or(plain)),
+    };
+    let (radix, body) = if let Some(rest) = strip_prefix_either(digits, "0x", "0X") {
+        (16, rest)
+    } else if let Some(rest) = strip_prefix_either(digits, "0o", "0O") {
+        (8, rest)
+    } else if let Some(rest) = strip_prefix_either(digits, "0b", "0B") {
+        (2, rest)
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        // Go's base-0 parse reads a leading zero as octal.
+        (8, &digits[1..])
+    } else {
+        (10, digits)
+    };
+    if body.is_empty() {
+        return None;
+    }
+    let magnitude = u64::from_str_radix(body, radix).ok()?;
+    if negative {
+        i64::try_from(magnitude).ok().map(i64::wrapping_neg)
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
+
+fn strip_prefix_either<'a>(text: &'a str, a: &str, b: &str) -> Option<&'a str> {
+    text.strip_prefix(a).or_else(|| text.strip_prefix(b))
+}
+
+/// yaml.v3's `yamlStyleFloat`: `^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$`.
+fn is_yaml_float(plain: &str) -> bool {
+    let rest = plain.strip_prefix(['-', '+']).unwrap_or(plain);
+    let (mantissa, exponent) = match rest.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (rest, None),
+    };
+    let mantissa_ok = match mantissa.strip_prefix('.') {
+        Some(fraction) => !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()),
+        None => match mantissa.split_once('.') {
+            Some((whole, fraction)) => {
+                !whole.is_empty()
+                    && whole.bytes().all(|b| b.is_ascii_digit())
+                    && fraction.bytes().all(|b| b.is_ascii_digit())
+            }
+            None => !mantissa.is_empty() && mantissa.bytes().all(|b| b.is_ascii_digit()),
+        },
+    };
+    let exponent_ok = match exponent {
+        None => true,
+        Some(exponent) => {
+            let digits = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        }
+    };
+    mantissa_ok && exponent_ok
+}
+
+fn parse_float(plain: &str) -> Option<f64> {
+    plain.replace('_', "").parse::<f64>().ok()
+}
+
+// -- merge keys -------------------------------------------------------------
+
+fn resolve_merges(node: &mut Node<'_>) -> Result<(), YamlError> {
+    match &mut node.data {
+        YamlData::Sequence(items) => {
             for item in items {
                 resolve_merges(item)?;
             }
         }
-        Value::Tagged(tagged) => resolve_merges(&mut tagged.value)?,
-        Value::Mapping(map) => {
-            let mut merge = map.shift_remove(Value::String("<<".to_owned()));
-            for child in map.values_mut() {
-                resolve_merges(child)?;
-            }
-            if let Some(merge) = merge.as_mut() {
-                resolve_merges(merge)?;
-                let mut base = Mapping::new();
-                apply_merge(&mut base, merge)?;
-                for (key, child) in map.iter() {
-                    base.insert(key.clone(), child.clone());
+        YamlData::Tagged(_, inner) => resolve_merges(inner)?,
+        YamlData::Mapping(map) => {
+            let mut merge = None;
+            let mut kept = Mapping::new();
+            for (key, mut value) in std::mem::take(map) {
+                if merge.is_none() && is_merge_key(&key) {
+                    merge = Some(value);
+                    continue;
                 }
-                *map = base;
+                resolve_merges(&mut value)?;
+                kept.insert(key, value);
             }
+            let Some(mut merge) = merge else {
+                *map = kept;
+                return Ok(());
+            };
+            resolve_merges(&mut merge)?;
+            // The mapping's own keys win over everything merged into it, and
+            // within a sequence of maps the first one to define a key wins.
+            let mut merged = Mapping::new();
+            apply_merge(&mut merged, &merge)?;
+            for (key, value) in kept {
+                merged.insert(key, value);
+            }
+            *map = merged;
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        _ => {}
     }
     Ok(())
 }
 
-fn apply_merge(out: &mut Mapping, value: &Value) -> Result<(), YamlError> {
-    match value {
-        Value::Mapping(map) => {
-            for (key, child) in map {
-                if !out.contains_key(key) {
-                    out.insert(key.clone(), child.clone());
-                }
-            }
-            Ok(())
-        }
-        Value::Sequence(items) => {
-            for item in items {
-                apply_merge(out, item)?;
-            }
-            Ok(())
-        }
-        Value::Null => Ok(()),
-        Value::Tagged(tagged) => apply_merge(out, &tagged.value),
-        Value::Bool(_) | Value::Number(_) | Value::String(_) => Err(YamlError::BadMerge),
-    }
-}
-
-fn align_spans(groups: &[RuleGroup], spans: Vec<GroupSpans>) -> Vec<GroupSpans> {
-    let mut spans = spans.into_iter();
-    groups
-        .iter()
-        .map(|group| {
-            let mut span = spans.next().unwrap_or(GroupSpans { rules: Vec::new() });
-            if span.rules.len() < group.rules.len() {
-                span.rules.resize_with(group.rules.len(), RuleSpans::empty);
-            } else {
-                span.rules.truncate(group.rules.len());
-            }
-            span
-        })
-        .collect()
-}
-
-fn collect_spans(text: &str) -> Vec<GroupSpans> {
-    let mut groups = Vec::new();
-    let mut current: Option<RuleScan> = None;
-    for (index, line) in text.lines().enumerate() {
-        let line_no = (index + 1) as u32;
-        if is_rule_start(line) {
-            push_rule(&mut groups, &mut current);
-            if groups.is_empty() {
-                groups.push(GroupSpans { rules: Vec::new() });
-            }
-            current = Some(RuleScan {
-                span: RuleSpans::empty(),
-                meta_indent: None,
-            });
-        } else if is_group_item(line) {
-            push_rule(&mut groups, &mut current);
-            groups.push(GroupSpans { rules: Vec::new() });
-            continue;
-        }
-        if let Some(scan) = current.as_mut() {
-            fill_span(scan, line_no, line);
-        }
-    }
-    push_rule(&mut groups, &mut current);
-    groups
-}
-
-struct RuleScan {
-    span: RuleSpans,
-    meta_indent: Option<usize>,
-}
-
-fn push_rule(groups: &mut [GroupSpans], current: &mut Option<RuleScan>) {
-    if let Some(scan) = current.take()
-        && let Some(group) = groups.last_mut()
-    {
-        group.rules.push(scan.span);
-    }
-}
-
-fn fill_span(scan: &mut RuleScan, line_no: u32, line: &str) {
-    let Some(key) = yaml_key(line) else {
-        return;
-    };
-    let indent = line.len() - line.trim_start().len();
-    match key {
-        "record" => {
-            if let Some(pos) = value_pos(line, line_no, key) {
-                scan.span.record = pos;
-            }
-        }
-        "alert" => {
-            if let Some(pos) = value_pos(line, line_no, key) {
-                scan.span.alert = pos;
-            }
-        }
-        "expr" => {
-            if let Some(pos) = value_pos(line, line_no, key) {
-                scan.span.expr = pos;
-            }
-        }
-        "metadata" => {
-            scan.meta_indent = Some(indent);
-            if value_text(line, key).is_some_and(|value| value.starts_with('{'))
-                && let Some(pos) = value_pos(line, line_no, key)
-            {
-                scan.span.metadata = pos;
-            }
-        }
-        "help" | "type" | "unit" if scan.meta_indent.is_some_and(|meta| indent > meta) => {
-            if scan.span.metadata == Position::ZERO
-                && let Some(pos) = key_pos(line, line_no, key)
-            {
-                scan.span.metadata = pos;
-            }
-            if let Some(pos) = value_pos(line, line_no, key) {
-                match key {
-                    "help" => scan.span.meta_help = pos,
-                    "type" => scan.span.meta_type = pos,
-                    "unit" => scan.span.meta_unit = pos,
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn is_rule_start(line: &str) -> bool {
-    let Some(rest) = line.trim_start().strip_prefix('-') else {
+/// `yaml.v3` `isMerge`: a plain `<<`, untagged or tagged `!` or `!!merge`.
+/// A quoted `"<<"` resolves to `!!str` and stays an ordinary key.
+fn is_merge_key(node: &Node<'_>) -> bool {
+    let YamlData::Representation(text, style, tag) = &node.data else {
         return false;
     };
-    let rest = rest.trim_start();
-    rest.starts_with('&')
-        || rest.starts_with('*')
-        || rest.starts_with("<<")
-        || matches!(
-            yaml_key(line),
-            Some(
-                "record"
-                    | "alert"
-                    | "expr"
-                    | "for"
-                    | "keep_firing_for"
-                    | "labels"
-                    | "annotations"
-                    | "metadata"
-            )
-        )
-}
-
-fn is_group_item(line: &str) -> bool {
-    line.trim_start().starts_with("- ") && !is_rule_start(line)
-}
-
-fn yaml_key(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
+    if text != "<<" || *style != ScalarStyle::Plain {
+        return false;
     }
-    let body = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
-    let len = body
-        .bytes()
-        .take_while(|byte| *byte != b':' && !byte.is_ascii_whitespace())
-        .count();
-    if len == 0 || body.as_bytes().get(len) != Some(&b':') {
-        return None;
-    }
-    Some(&body[..len])
-}
-
-fn value_text<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let body = line_body(line)?;
-    let rest = body.strip_prefix(key)?;
-    let rest = rest.strip_prefix(':')?;
-    let rest = rest.trim_start();
-    if rest.is_empty() || rest.starts_with('#') {
-        None
-    } else {
-        Some(rest)
+    match tag {
+        None => true,
+        Some(tag) => {
+            (tag.handle == "!" && tag.suffix.is_empty())
+                || (tag.handle == CORE_SCHEMA_HANDLE && tag.suffix == "merge")
+        }
     }
 }
 
-fn value_pos(line: &str, line_no: u32, key: &str) -> Option<Position> {
-    let body = line_body(line)?;
-    if !body.starts_with(key) || body.as_bytes().get(key.len()) != Some(&b':') {
-        return None;
+/// `yaml.v3` `decoder.merge`: a mapping, or a sequence of mappings. Anything
+/// else, including a null and a nested sequence, is `failWantMap`.
+fn apply_merge<'a>(out: &mut Mapping<'a>, value: &Node<'a>) -> Result<(), YamlError> {
+    match &untagged(value).data {
+        YamlData::Mapping(map) => {
+            merge_into(out, map);
+            Ok(())
+        }
+        YamlData::Sequence(items) => {
+            for item in items {
+                let YamlData::Mapping(map) = &untagged(item).data else {
+                    return Err(YamlError::BadMerge);
+                };
+                merge_into(out, map);
+            }
+            Ok(())
+        }
+        _ => Err(YamlError::BadMerge),
     }
-    let prefix = line.len() - body.len();
-    let after = &body[key.len() + 1..];
-    let spaces = after
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .count();
-    let value = &after[spaces..];
-    if value.is_empty()
-        || value.starts_with('#')
-        || value.starts_with('|')
-        || value.starts_with('>')
-    {
-        return None;
-    }
-    Some(Position::new(
-        line_no,
-        (prefix + key.len() + 1 + spaces) as u32 + 1,
-    ))
 }
 
-fn key_pos(line: &str, line_no: u32, key: &str) -> Option<Position> {
-    let body = line_body(line)?;
-    if !body.starts_with(key) || body.as_bytes().get(key.len()) != Some(&b':') {
-        return None;
+fn merge_into<'a>(out: &mut Mapping<'a>, map: &Mapping<'a>) {
+    for (key, value) in map {
+        if !out.contains_key(key) {
+            out.insert(key.clone(), value.clone());
+        }
     }
-    let prefix = line.len() - body.len();
-    Some(Position::new(line_no, prefix as u32 + 1))
 }
 
-fn line_body(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::{is_yaml_float, parse_int};
+
+    #[test]
+    fn ints_resolve_the_way_gos_base_zero_parse_does() {
+        assert_eq!(parse_int("10"), Some(10));
+        assert_eq!(parse_int("0x10"), Some(16));
+        assert_eq!(parse_int("0o17"), Some(15));
+        assert_eq!(parse_int("017"), Some(15));
+        assert_eq!(parse_int("0b101"), Some(5));
+        assert_eq!(parse_int("-12"), Some(-12));
+        assert_eq!(parse_int("+12"), Some(12));
+        assert_eq!(parse_int("12a"), None);
+        assert_eq!(parse_int("0x"), None);
+        assert_eq!(parse_int(""), None);
     }
-    Some(trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start())
+
+    #[test]
+    fn floats_match_the_yaml_style_float_regex() {
+        assert!(is_yaml_float("1.5"));
+        assert!(is_yaml_float(".5"));
+        assert!(is_yaml_float("1."));
+        assert!(is_yaml_float("-1.5e-3"));
+        assert!(is_yaml_float("10"));
+        assert!(!is_yaml_float("1.5.5"));
+        assert!(!is_yaml_float(".e3"));
+        assert!(!is_yaml_float("1e"));
+        assert!(!is_yaml_float(""));
+    }
 }
