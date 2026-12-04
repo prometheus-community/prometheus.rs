@@ -1,0 +1,48 @@
+{
+  "date": "2026-11-17",
+  "prometheus_revision": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "prometheus_storage_and_tsdb_worktree_clean": true,
+  "go_version": "go1.26.11 linux/amd64",
+  "generator_command": "go run /path/to/tsdb.rs/tools/generate-head-querier-fixtures.go /path/to/tsdb.rs /tmp/head-querier.jsonl",
+  "compress_command": "zstd -19 /tmp/head-querier.jsonl -o cases.jsonl.zst",
+  "zstd_version": "1.5.7",
+  "independent_runs_byte_identical": true,
+  "compressed_round_trip_verified": true,
+  "go_emulation_equals_db_querier": true,
+  "raw_sha256": {
+    "cases": "16c32ce4db80f77aa3f24b4f061912ae810122f7af7099e9ed89cd115d0eb01d"
+  },
+  "repeat_raw_sha256": {
+    "cases": "16c32ce4db80f77aa3f24b4f061912ae810122f7af7099e9ed89cd115d0eb01d"
+  },
+  "raw_bytes": 81396243,
+  "counts": {
+    "configurations": 49,
+    "synthetic_heads": 6,
+    "windows": 8,
+    "select_modes": 7,
+    "op_sequences": 5,
+    "queries": 2744,
+    "series": 13256,
+    "samples": 1290382,
+    "ops": 336640,
+    "point_pool": 246629,
+    "label_queries": 12272,
+    "searches": 9408,
+    "go_errors": 0
+  },
+  "rust_fix": "src/tsdb.rs head label discovery returns [\"\"] for the empty label name when a series matches, as Go's head postings do.",
+  "sha256": {
+    "tools/generate-head-querier-fixtures.go": "50ed9a24a24b075474c47742de508e9c19b6549815307299e1c942a720cbd261",
+    "tests/head_querier.rs": "11a93debd05f8ad3697ca33ff0af911fbb10722609d73b72f54c49e96bed7d22",
+    "tests/support/chunk_encoding.rs": "29129b778f785c0575856cc3b6e62fd630d294a3fa89eebe34c3d278df0f3872",
+    "testdata/tsdb/head-querier/cases.jsonl.zst": "dfa61ea4b3fddddd111b3dd884e0d2092e40fe494cb554cf5cf8a360dc7aa6b7",
+    "prometheus/storage/merge.go": "8591dce77b14e25a40d3e3e89e0c66ebd725f471b87437d414e01b31ef6b4b68",
+    "prometheus/storage/generic.go": "bb05f2215f77e592b60108f5b244bc60142dc7e4ce5667956124b07272238b8f",
+    "prometheus/tsdb/db.go": "ec6c5421c56bf9dc318c218133640888778fe4c8380c1cb1adac5a8670722532",
+    "prometheus/tsdb/querier.go": "0d946b878a09e1b441bbf38076c9786b80d78a27a17e3b4a60f0e247da2ccb18",
+    "prometheus/tsdb/head_read.go": "87d4be4a728c42ddfbc2896b119a5b183bcf803b80a0e995d869f51182e0a796",
+    "prometheus/tsdb/ooo_head_read.go": "cbdc064fd98f2773dde57833b870e8baeb20981994611a8354ed20f13f1362e3",
+    "prometheus/tsdb/head.go": "670902769252e2cca6e85c6012c4c79d5e8c546188a65be38f70e556f7ecdd53"
+  }
+}

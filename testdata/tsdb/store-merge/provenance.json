@@ -1,0 +1,20 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "queries": 112,
+  "comparison": "Go outputs identify each surviving timestamp and source by its encoded scalar value or histogram count. Rust compares that source's entire decoded sample. All 104 consuming seek sequences are direct Go results.",
+  "sha256": {
+    "tools/generate-store-merge-fixtures.go": "8b413cd79df70844223153f1032d9941dfabee6a3b2641c2af5b6f7089f8620d",
+    "testdata/tsdb/store-merge/00000000000000000000000001/chunks/000001": "e20567407571f2406301c78b2c963a67c1f8cc83dc0914ca1f5f6314e6a8fdb0",
+    "testdata/tsdb/store-merge/00000000000000000000000001/index": "65ae3c497c5b195c003e0ac47c9afd5a19fb24699a14a3c09622514f7cda2e0b",
+    "testdata/tsdb/store-merge/00000000000000000000000001/meta.json": "66a326938fb04b2603f00211c8b0c02e8d2dde4043d45b95956cdc7db646164e",
+    "testdata/tsdb/store-merge/00000000000000000000000002/chunks/000001": "7735f87273cb46027608f9f29784933156d89725532ef978cc035d48834b8124",
+    "testdata/tsdb/store-merge/00000000000000000000000002/index": "f0628f59b1f1f84c19cc89ee75776e8a5a1ecaa6241ae96ba523f67b428710b1",
+    "testdata/tsdb/store-merge/00000000000000000000000002/meta.json": "b18c878831b4cc99f7d1cf0fd7cf5c5a8c2b46819cbc43ec52301c106af62a32",
+    "testdata/tsdb/store-merge/00000000000000000000000003/chunks/000001": "fc48bd2d0d5b33f4f47af324061dc338e73b78af0bd53cc111748e3a96510b08",
+    "testdata/tsdb/store-merge/00000000000000000000000003/index": "1631d13aed5182fb3a121a9f9297957bbab0d729e4a357e44000605edb0a846d",
+    "testdata/tsdb/store-merge/00000000000000000000000003/meta.json": "7bfa3254f25958e0c27779631a01308e18c3a4e8073c62bf1a08ff838111bb52",
+    "testdata/tsdb/store-merge/expected.json": "690c1d2bf446f458102394d4878eb155a059256ca73c7b6f7138744ba760c26b",
+    "testdata/tsdb/STORE-MERGE.md": "bc65dd16ace3a9aa196ff9641557b3aadaced554118bcef2cdc8f0e73d4919cf"
+  },
+  "reproducibility": "Two independent generations, including direct query outputs, compare byte-for-byte; input blocks also match the original fixture."
+}

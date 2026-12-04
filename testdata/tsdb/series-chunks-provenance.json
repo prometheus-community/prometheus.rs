@@ -1,0 +1,20 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "generated": "2026-11-12",
+  "go": "1.26.10",
+  "input_cases": 7428,
+  "exact_encoded_chunks": 44110,
+  "decoded_samples": 343092,
+  "atomic_input_errors": 36,
+  "compression": "zstd 1.5.7, default compression level",
+  "decompressed_bytes": 362694006,
+  "decompressed_sha256": "0824eb2a4431a45c9bf807612c0c5debeb9f75116c26b6ecb7aa3d3175511e20",
+  "reproducibility": "Two independent Go generations are byte-identical; compressed output decompresses identically. Relevant pinned Go storage/tsdb/model sources are unchanged.",
+  "sha256": {
+    "testdata/tsdb/SERIES-CHUNKS.md": "92efbedfbbb26b1b9ea0b25dd1dd7341d8c0cb4497eacc636f2ed56822f6cb7a",
+    "testdata/tsdb/sample-chunks.jsonl.zst": "13fa738f7a6a76509d25a1bf2f0485f9949e9155f3c88e49aa107c71157ccd96",
+    "testdata/tsdb/sample-chunks-provenance.json": "76ff41cc623b3957e6b8bcfdb8d85e51e29926d480da04607c5bde905cd2ca86",
+    "testdata/tsdb/series-chunks.jsonl.zst": "f0d17ebef44210c5dfc96c83b18ba3692fdab9f24b96316a43710c81fc9e6cfd",
+    "tools/generate-series-chunk-fixtures.go": "c27f53261f1c5345e8c4b07d4bc05ae6fd44c0ed259b4e0345e6dc733db6f038"
+  }
+}

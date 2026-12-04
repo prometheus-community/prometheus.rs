@@ -1,0 +1,22 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "generated": "2026-11-10",
+  "input_series": 19,
+  "configurations": 12,
+  "queries_per_backend": 18144,
+  "returned_series_per_backend": 13872,
+  "sample_tuples_per_backend": 156372,
+  "seek_steps_per_backend": 110976,
+  "comparison": "Exact membership, native/projected scalar and histogram fields, reset hints, ST and consuming-equivalent seek steps over persisted in-order/OOO chunks and WAL/WBL. Nil Go slices normalize to empty arrays; no other exceptions.",
+  "baseline": "At scalar_none time 0, cap 1, classic histogram replay, 100 ms chunk range and query [-100,300), the prior implementation selected WBL value 1000000 while Go selected persisted in-order value 100000.",
+  "reproducibility": "Two independent Go generations compare byte-for-byte for every input and raw output file.",
+  "raw_output_sha256": "97ff130926b61d957266b16385232c830a68576a0d9a3f90e412239441ffd6a2",
+  "sha256": {
+    "tools/generate-mixed-head-fixtures.go": "e0f0104455bcc5590065e31dc572050138d9df61025d503010a8d1d9b4859d0f",
+    "testdata/tsdb/mixed-head/README.md": "dcfb21244243fdfd083b040bb63a89a4117db7e236e3ae233a80373fc0e7754b",
+    "testdata/tsdb/mixed-head/expected.json.zst": "7a6b22ec9e22eda99dbd0ea3082d5bdb4e78938d0aa865b0fcef81948dd87e90",
+    "testdata/tsdb/mixed-head/input/chunks_head/000001": "d0e531f5b1594f84d915102553c38b3176f4a6ea341c826f56bc7183c5feebbd",
+    "testdata/tsdb/mixed-head/input/wal/00000000": "d578414cc790644f8b1d7222fcebc3ce32141c7db36883e10387b1af13cebfda",
+    "testdata/tsdb/mixed-head/input/wbl/00000000": "ae7700c6aa432b5fa39ecea8a57b99d5cf9d10eda364ea5ceefd43949110c199"
+  }
+}

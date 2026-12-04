@@ -1,0 +1,194 @@
+{
+  "series": [
+    {
+      "labels": {
+        "__name__": "counter_total",
+        "instance": "localhost:9090"
+      },
+      "chunks": 2,
+      "raw_samples": [
+        {
+          "timestamp": -1000,
+          "value_bits": "0000000000000000"
+        },
+        {
+          "timestamp": -900,
+          "value_bits": "3ff0000000000000"
+        },
+        {
+          "timestamp": -800,
+          "value_bits": "3ff0000000000000"
+        },
+        {
+          "timestamp": -699,
+          "value_bits": "4004000000000000"
+        },
+        {
+          "timestamp": -400,
+          "value_bits": "4008000000000000"
+        },
+        {
+          "timestamp": 0,
+          "value_bits": "4010000000000000"
+        },
+        {
+          "timestamp": 100,
+          "value_bits": "4014000000000000"
+        },
+        {
+          "timestamp": 200,
+          "value_bits": "4018000000000000"
+        },
+        {
+          "timestamp": 301,
+          "value_bits": "401c000000000000"
+        },
+        {
+          "timestamp": 1000,
+          "value_bits": "4020000000000000"
+        }
+      ],
+      "samples": [
+        {
+          "timestamp": -1000,
+          "value_bits": "0000000000000000"
+        },
+        {
+          "timestamp": -699,
+          "value_bits": "4004000000000000"
+        },
+        {
+          "timestamp": -400,
+          "value_bits": "4008000000000000"
+        },
+        {
+          "timestamp": 0,
+          "value_bits": "4010000000000000"
+        },
+        {
+          "timestamp": 100,
+          "value_bits": "4014000000000000"
+        },
+        {
+          "timestamp": 301,
+          "value_bits": "401c000000000000"
+        },
+        {
+          "timestamp": 1000,
+          "value_bits": "4020000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "__name__": "special_values",
+        "job": "test"
+      },
+      "chunks": 1,
+      "raw_samples": [
+        {
+          "timestamp": -10,
+          "value_bits": "8000000000000000"
+        },
+        {
+          "timestamp": 0,
+          "value_bits": "0000000000000000"
+        },
+        {
+          "timestamp": 10,
+          "value_bits": "7ff0000000000000"
+        },
+        {
+          "timestamp": 20,
+          "value_bits": "fff0000000000000"
+        },
+        {
+          "timestamp": 31,
+          "value_bits": "7ff8000000000001"
+        },
+        {
+          "timestamp": 42,
+          "value_bits": "7ff0000000000002"
+        },
+        {
+          "timestamp": 53,
+          "value_bits": "0000000000000001"
+        }
+      ],
+      "samples": [
+        {
+          "timestamp": -10,
+          "value_bits": "8000000000000000"
+        },
+        {
+          "timestamp": 0,
+          "value_bits": "0000000000000000"
+        },
+        {
+          "timestamp": 10,
+          "value_bits": "7ff0000000000000"
+        },
+        {
+          "timestamp": 20,
+          "value_bits": "fff0000000000000"
+        },
+        {
+          "timestamp": 31,
+          "value_bits": "7ff8000000000001"
+        },
+        {
+          "timestamp": 42,
+          "value_bits": "7ff0000000000002"
+        },
+        {
+          "timestamp": 53,
+          "value_bits": "0000000000000001"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "__name__": "温度_celsius",
+        "city": "Zürich",
+        "zone": "東京"
+      },
+      "chunks": 1,
+      "raw_samples": [
+        {
+          "timestamp": -500,
+          "value_bits": "4035400000000000"
+        },
+        {
+          "timestamp": -300,
+          "value_bits": "4035800000000000"
+        },
+        {
+          "timestamp": 0,
+          "value_bits": "4034800000000000"
+        },
+        {
+          "timestamp": 500,
+          "value_bits": "4036000000000000"
+        }
+      ],
+      "samples": [
+        {
+          "timestamp": -500,
+          "value_bits": "4035400000000000"
+        },
+        {
+          "timestamp": -300,
+          "value_bits": "4035800000000000"
+        },
+        {
+          "timestamp": 0,
+          "value_bits": "4034800000000000"
+        },
+        {
+          "timestamp": 500,
+          "value_bits": "4036000000000000"
+        }
+      ]
+    }
+  ]
+}

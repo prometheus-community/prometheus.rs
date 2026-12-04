@@ -1,0 +1,54 @@
+{
+  "date": "2026-11-17",
+  "prometheus_revision": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "go_version": "go1.26.11 linux/amd64",
+  "generator_command": "go run /path/to/tsdb.rs/tools/generate-search-error-fixtures.go /tmp/search-errors",
+  "compress_command": "zstd -19 /tmp/search-errors/cases.jsonl -o cases.jsonl.zst",
+  "independent_runs_byte_identical": true,
+  "compressed_round_trip_verified": true,
+  "raw_sha256": {
+    "cases": "909200d77b9a9e1961aa8a23f56bb0b23c1feb2e7492f51ea169dc7b85fcacf7"
+  },
+  "repeat_raw_sha256": {
+    "cases": "909200d77b9a9e1961aa8a23f56bb0b23c1feb2e7492f51ea169dc7b85fcacf7"
+  },
+  "counts": {
+    "cases": 7568,
+    "probes": 8,
+    "corruption_layouts": 14,
+    "searches": 37840,
+    "searches_with_errors": 4482,
+    "partial_results_before_error": 2731,
+    "joined_errors": 376,
+    "limit_filled_with_error": 1695,
+    "strict_errors": 288,
+    "rust_calls_per_backend": {
+      "tsdb": 37840,
+      "read_only": 37840,
+      "store": 18900,
+      "block": 6300
+    }
+  },
+  "comparison": "Results and scores exactly; error classes (checksum, symbol, cancelled) in source order. strict_errors replaces errors where Go's LabelNamesFor ignores postings errors. Cancel-before probes assert Rust Error::Cancelled.",
+  "sha256": {
+    "tools/generate-search-error-fixtures.go": "e3984105474a90940987815118a5b0e06cf80b1cf592b91316993e9967126f2a",
+    "testdata/tsdb/search-errors/cases.jsonl.zst": "13a93879bc9df44e268dd9481d16602e600e45c680a75f08d9c9832d6e72e57d",
+    "testdata/tsdb/search-errors/corruptions.json": "149844d89b5b794193f6f9fd0f44b60342b2949e9f9611050f12266cd778b1e2",
+    "testdata/tsdb/search-errors/input/00000000000000000000000001/chunks/000001": "1add19d0876282b0fde4528d025261f71d9ab087a33bea7100bb32313f8e8198",
+    "testdata/tsdb/search-errors/input/00000000000000000000000001/index": "5d3db715f16bbff5836e67f224152c703c889ae497b394c1017e1da2173a3b8f",
+    "testdata/tsdb/search-errors/input/00000000000000000000000001/meta.json": "43063d262c28cc77efe6ff1f2edfe611cdb1ce01217a2fe670fbfc876401b811",
+    "testdata/tsdb/search-errors/input/00000000000000000000000002/chunks/000001": "2e9771fcb523a79211dd09aec8b14ac846c29d52fd3b28bf78f523877437b223",
+    "testdata/tsdb/search-errors/input/00000000000000000000000002/index": "8a29956983bd2fd7cc7f1343659e932f11aa772c821dfa22f710f509b69cfbb4",
+    "testdata/tsdb/search-errors/input/00000000000000000000000002/meta.json": "67deb719cb8cb88db5a357e8579223e865871d5e378242c25fb9c26f61aaafeb",
+    "testdata/tsdb/search-errors/input/00000000000000000000000003/chunks/000001": "512e9ecace85077b4f680099d81160235213b51c53ee30258c22b91d3ba852a0",
+    "testdata/tsdb/search-errors/input/00000000000000000000000003/index": "b72f681f10dc7e12bdfca84ab20f4fe4016f0d95d634d4a0bc60bad500cd7fba",
+    "testdata/tsdb/search-errors/input/00000000000000000000000003/meta.json": "92277b5309d690d1ef4367376d138ce349276ddf33023e17a22c94faa2480ad6",
+    "testdata/tsdb/search-errors/input/wal/00000000": "f82f38eeceb560972beea2335bf859a653b086123c07e4eafab655f26bc29c7b"
+  },
+  "prometheus_sha256": {
+    "storage/generic.go": "bb05f2215f77e592b60108f5b244bc60142dc7e4ce5667956124b07272238b8f",
+    "tsdb/querier.go": "0d946b878a09e1b441bbf38076c9786b80d78a27a17e3b4a60f0e247da2ccb18",
+    "tsdb/index/index.go": "0dc65a67ebb8477b6c4ec7ef9d7f9eb5a8b2cfd311754579f0931c354ab0b0be",
+    "tsdb/db.go": "ec6c5421c56bf9dc318c218133640888778fe4c8380c1cb1adac5a8670722532"
+  }
+}

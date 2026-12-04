@@ -1,0 +1,7470 @@
+[
+  {
+    "source": "block/query",
+    "start": -9223372036854775808,
+    "end": 9223372036854775807,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": [
+          0,
+          10,
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": [
+          0,
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": [
+          0,
+          10,
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": [
+          0,
+          10,
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": [
+          0,
+          20
+        ]
+      }
+    ]
+  },
+  {
+    "source": "block/query",
+    "start": -1,
+    "end": 0,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 0,
+    "end": 1,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": [
+          0
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": [
+          0
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": [
+          0
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": [
+          0
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": [
+          0
+        ]
+      }
+    ]
+  },
+  {
+    "source": "block/query",
+    "start": 1,
+    "end": 9,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "block/query",
+    "start": 9,
+    "end": 10,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "block/query",
+    "start": 10,
+    "end": 11,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": [
+          10
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": [
+          10
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": [
+          10
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "block/query",
+    "start": 11,
+    "end": 19,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "block/query",
+    "start": 19,
+    "end": 20,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "block/query",
+    "start": 20,
+    "end": 21,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": [
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": [
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": [
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": [
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": [
+          20
+        ]
+      }
+    ]
+  },
+  {
+    "source": "block/query",
+    "start": 21,
+    "end": 99,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 99,
+    "end": 100,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 100,
+    "end": 101,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 101,
+    "end": 139,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 139,
+    "end": 140,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 140,
+    "end": 141,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 141,
+    "end": 199,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 199,
+    "end": 200,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 200,
+    "end": 201,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 201,
+    "end": 204,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 204,
+    "end": 205,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 205,
+    "end": 206,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 206,
+    "end": 209,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 209,
+    "end": 210,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 210,
+    "end": 211,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 211,
+    "end": 219,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 219,
+    "end": 220,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 220,
+    "end": 221,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 221,
+    "end": 229,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 229,
+    "end": 230,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 230,
+    "end": 231,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 231,
+    "end": 239,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 239,
+    "end": 240,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 240,
+    "end": 241,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 241,
+    "end": 249,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 249,
+    "end": 250,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 250,
+    "end": 251,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 251,
+    "end": 299,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 299,
+    "end": 300,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 300,
+    "end": 301,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 301,
+    "end": 399,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 399,
+    "end": 400,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 400,
+    "end": 401,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 401,
+    "end": 429,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 429,
+    "end": 430,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 430,
+    "end": 431,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 431,
+    "end": 489,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 489,
+    "end": 490,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 490,
+    "end": 491,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 491,
+    "end": 499,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 499,
+    "end": 500,
+    "series": []
+  },
+  {
+    "source": "block/query",
+    "start": 500,
+    "end": 501,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": -9223372036854775808,
+    "end": 9223372036854775807,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": [
+          0,
+          10,
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": [
+          0,
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": [
+          0,
+          10,
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": [
+          0,
+          10,
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": [
+          0,
+          20
+        ]
+      }
+    ]
+  },
+  {
+    "source": "store/query",
+    "start": -1,
+    "end": 0,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 0,
+    "end": 1,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": [
+          0
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": [
+          0
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": [
+          0
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": [
+          0
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": [
+          0
+        ]
+      }
+    ]
+  },
+  {
+    "source": "store/query",
+    "start": 1,
+    "end": 9,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "store/query",
+    "start": 9,
+    "end": 10,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "store/query",
+    "start": 10,
+    "end": 11,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": [
+          10
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": [
+          10
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": [
+          10
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "store/query",
+    "start": 11,
+    "end": 19,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "store/query",
+    "start": 19,
+    "end": 20,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "store/query",
+    "start": 20,
+    "end": 21,
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": [
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "times": [
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "times": [
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "times": [
+          20
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "times": [
+          20
+        ]
+      }
+    ]
+  },
+  {
+    "source": "store/query",
+    "start": 21,
+    "end": 99,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 99,
+    "end": 100,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 100,
+    "end": 101,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 101,
+    "end": 139,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 139,
+    "end": 140,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 140,
+    "end": 141,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 141,
+    "end": 199,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 199,
+    "end": 200,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 200,
+    "end": 201,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 201,
+    "end": 204,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 204,
+    "end": 205,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 205,
+    "end": 206,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 206,
+    "end": 209,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 209,
+    "end": 210,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 210,
+    "end": 211,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 211,
+    "end": 219,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 219,
+    "end": 220,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 220,
+    "end": 221,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 221,
+    "end": 229,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 229,
+    "end": 230,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 230,
+    "end": 231,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 231,
+    "end": 239,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 239,
+    "end": 240,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 240,
+    "end": 241,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 241,
+    "end": 249,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 249,
+    "end": 250,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 250,
+    "end": 251,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 251,
+    "end": 299,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 299,
+    "end": 300,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 300,
+    "end": 301,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 301,
+    "end": 399,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 399,
+    "end": 400,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 400,
+    "end": 401,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 401,
+    "end": 429,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 429,
+    "end": 430,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 430,
+    "end": 431,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 431,
+    "end": 489,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 489,
+    "end": 490,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 490,
+    "end": 491,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 491,
+    "end": 499,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 499,
+    "end": 500,
+    "series": []
+  },
+  {
+    "source": "store/query",
+    "start": 500,
+    "end": 501,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": -9223372036854775808,
+    "end": 9223372036854775807,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          100,
+          110,
+          120,
+          130,
+          200,
+          205,
+          210,
+          215,
+          220,
+          225,
+          230,
+          235,
+          240,
+          245,
+          250,
+          260,
+          270,
+          280,
+          290,
+          300,
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390,
+          400,
+          410,
+          420,
+          430,
+          440,
+          450,
+          460,
+          470,
+          480,
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          100,
+          110,
+          120,
+          130,
+          200,
+          205,
+          210,
+          215,
+          220,
+          225,
+          230,
+          235,
+          240,
+          245,
+          250,
+          260,
+          270,
+          280,
+          290,
+          300,
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390,
+          400,
+          410,
+          420,
+          430,
+          440,
+          450,
+          460,
+          470,
+          480,
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          100,
+          110,
+          120,
+          130,
+          200,
+          205,
+          210,
+          215,
+          220,
+          225,
+          230,
+          235,
+          240,
+          245,
+          250,
+          260,
+          270,
+          280,
+          290,
+          300,
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390,
+          400,
+          410,
+          420,
+          430,
+          440,
+          450,
+          460,
+          470,
+          480,
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          100,
+          110,
+          120,
+          130,
+          200,
+          205,
+          210,
+          215,
+          220,
+          225,
+          230,
+          235,
+          240,
+          245,
+          250,
+          260,
+          270,
+          280,
+          290,
+          300,
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390,
+          400,
+          410,
+          420,
+          430,
+          440,
+          450,
+          460,
+          470,
+          480,
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          100,
+          110,
+          120,
+          130,
+          200,
+          205,
+          210,
+          215,
+          235,
+          240,
+          245,
+          250,
+          260,
+          270,
+          280,
+          290,
+          300,
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390,
+          400,
+          410,
+          420,
+          430,
+          440,
+          450,
+          460,
+          470,
+          480,
+          490
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": -1,
+    "end": 0,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 0,
+    "end": 1,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 1,
+    "end": 9,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 9,
+    "end": 10,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 10,
+    "end": 11,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 11,
+    "end": 19,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 19,
+    "end": 20,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 20,
+    "end": 21,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 21,
+    "end": 99,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 99,
+    "end": 100,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 100,
+    "end": 101,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          100
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          100
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          100
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          100
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          100
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 101,
+    "end": 139,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          110,
+          120,
+          130
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          110,
+          120,
+          130
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          110,
+          120,
+          130
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          110,
+          120,
+          130
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          110,
+          120,
+          130
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 139,
+    "end": 140,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 140,
+    "end": 141,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 141,
+    "end": 199,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 199,
+    "end": 200,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 200,
+    "end": 201,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          200
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          200
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          200
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          200
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          200
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 201,
+    "end": 204,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 204,
+    "end": 205,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 205,
+    "end": 206,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          205
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          205
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          205
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          205
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          205
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 206,
+    "end": 209,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 209,
+    "end": 210,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 210,
+    "end": 211,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          210
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          210
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          210
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          210
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          210
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 211,
+    "end": 219,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          215
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          215
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          215
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          215
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          215
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 219,
+    "end": 220,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 220,
+    "end": 221,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          220
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          220
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          220
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          220
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 221,
+    "end": 229,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          225
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          225
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          225
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          225
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 229,
+    "end": 230,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 230,
+    "end": 231,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          230
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          230
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          230
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          230
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 231,
+    "end": 239,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          235
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          235
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          235
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          235
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          235
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 239,
+    "end": 240,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 240,
+    "end": 241,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          240
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          240
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          240
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          240
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          240
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 241,
+    "end": 249,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          245
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          245
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          245
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          245
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          245
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 249,
+    "end": 250,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 250,
+    "end": 251,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          250
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          250
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          250
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          250
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          250
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 251,
+    "end": 299,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          260,
+          270,
+          280,
+          290
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          260,
+          270,
+          280,
+          290
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          260,
+          270,
+          280,
+          290
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          260,
+          270,
+          280,
+          290
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          260,
+          270,
+          280,
+          290
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 299,
+    "end": 300,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 300,
+    "end": 301,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          300
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 301,
+    "end": 399,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 399,
+    "end": 400,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 400,
+    "end": 401,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          400
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 401,
+    "end": 429,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          410,
+          420
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          410,
+          420
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          410,
+          420
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          410,
+          420
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          410,
+          420
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 429,
+    "end": 430,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 430,
+    "end": 431,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          430
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 431,
+    "end": 489,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          440,
+          450,
+          460,
+          470,
+          480
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          440,
+          450,
+          460,
+          470,
+          480
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          440,
+          450,
+          460,
+          470,
+          480
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          440,
+          450,
+          460,
+          470,
+          480
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          440,
+          450,
+          460,
+          470,
+          480
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 489,
+    "end": 490,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 490,
+    "end": 491,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          490
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 491,
+    "end": 499,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 499,
+    "end": 500,
+    "series": []
+  },
+  {
+    "source": "tsdb/legacy",
+    "start": 500,
+    "end": 501,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": -9223372036854775808,
+    "end": 9223372036854775807,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          100,
+          110,
+          120,
+          130,
+          200,
+          205,
+          210,
+          215,
+          220,
+          225,
+          230,
+          235,
+          240,
+          245,
+          250,
+          260,
+          270,
+          280,
+          290,
+          300,
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390,
+          400,
+          410,
+          420,
+          430,
+          440,
+          450,
+          460,
+          470,
+          480,
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          100,
+          110,
+          120,
+          130,
+          200,
+          205,
+          210,
+          215,
+          220,
+          225,
+          230,
+          235,
+          240,
+          245,
+          250,
+          260,
+          270,
+          280,
+          290,
+          300,
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390,
+          400,
+          410,
+          420,
+          430,
+          440,
+          450,
+          460,
+          470,
+          480,
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          100,
+          110,
+          120,
+          130,
+          200,
+          205,
+          210,
+          215,
+          220,
+          225,
+          230,
+          235,
+          240,
+          245,
+          250,
+          260,
+          270,
+          280,
+          290,
+          300,
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390,
+          400,
+          410,
+          420,
+          430,
+          440,
+          450,
+          460,
+          470,
+          480,
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          100,
+          110,
+          120,
+          130,
+          200,
+          205,
+          210,
+          215,
+          220,
+          225,
+          230,
+          235,
+          240,
+          245,
+          250,
+          260,
+          270,
+          280,
+          290,
+          300,
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390,
+          400,
+          410,
+          420,
+          430,
+          440,
+          450,
+          460,
+          470,
+          480,
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          100,
+          110,
+          120,
+          130,
+          200,
+          205,
+          210,
+          215,
+          235,
+          240,
+          245,
+          250,
+          260,
+          270,
+          280,
+          290,
+          300,
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390,
+          400,
+          410,
+          420,
+          430,
+          440,
+          450,
+          460,
+          470,
+          480,
+          490
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": -1,
+    "end": 0,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 0,
+    "end": 1,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 1,
+    "end": 9,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 9,
+    "end": 10,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 10,
+    "end": 11,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 11,
+    "end": 19,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 19,
+    "end": 20,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 20,
+    "end": 21,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 21,
+    "end": 99,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 99,
+    "end": 100,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 100,
+    "end": 101,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          100
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          100
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          100
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          100
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          100
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 101,
+    "end": 139,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          110,
+          120,
+          130
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          110,
+          120,
+          130
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          110,
+          120,
+          130
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          110,
+          120,
+          130
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          110,
+          120,
+          130
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 139,
+    "end": 140,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 140,
+    "end": 141,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 141,
+    "end": 199,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 199,
+    "end": 200,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 200,
+    "end": 201,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          200
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          200
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          200
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          200
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          200
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 201,
+    "end": 204,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 204,
+    "end": 205,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 205,
+    "end": 206,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          205
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          205
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          205
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          205
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          205
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 206,
+    "end": 209,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 209,
+    "end": 210,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 210,
+    "end": 211,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          210
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          210
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          210
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          210
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          210
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 211,
+    "end": 219,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          215
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          215
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          215
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          215
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          215
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 219,
+    "end": 220,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 220,
+    "end": 221,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          220
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          220
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          220
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          220
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 221,
+    "end": 229,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          225
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          225
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          225
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          225
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 229,
+    "end": 230,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 230,
+    "end": 231,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          230
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          230
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          230
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          230
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 231,
+    "end": 239,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          235
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          235
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          235
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          235
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          235
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 239,
+    "end": 240,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 240,
+    "end": 241,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          240
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          240
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          240
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          240
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          240
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 241,
+    "end": 249,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          245
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          245
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          245
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          245
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          245
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 249,
+    "end": 250,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 250,
+    "end": 251,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          250
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          250
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          250
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          250
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          250
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 251,
+    "end": 299,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          260,
+          270,
+          280,
+          290
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          260,
+          270,
+          280,
+          290
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          260,
+          270,
+          280,
+          290
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          260,
+          270,
+          280,
+          290
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          260,
+          270,
+          280,
+          290
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 299,
+    "end": 300,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 300,
+    "end": 301,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          300
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 301,
+    "end": 399,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          310,
+          320,
+          330,
+          340,
+          350,
+          360,
+          370,
+          380,
+          390
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 399,
+    "end": 400,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 400,
+    "end": 401,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          400
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 401,
+    "end": 429,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          410,
+          420
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          410,
+          420
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          410,
+          420
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          410,
+          420
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          410,
+          420
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 429,
+    "end": 430,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 430,
+    "end": 431,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          430
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 431,
+    "end": 489,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          440,
+          450,
+          460,
+          470,
+          480
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          440,
+          450,
+          460,
+          470,
+          480
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          440,
+          450,
+          460,
+          470,
+          480
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          440,
+          450,
+          460,
+          470,
+          480
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          440,
+          450,
+          460,
+          470,
+          480
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 489,
+    "end": 490,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 490,
+    "end": 491,
+    "series": [
+      {
+        "labels": {
+          "__name__": "custom_float",
+          "region": "東京"
+        },
+        "times": [
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "custom_integer",
+          "region": "東京"
+        },
+        "times": [
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "float_histogram",
+          "region": "東京"
+        },
+        "times": [
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "integer",
+          "region": "東京"
+        },
+        "times": [
+          490
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "scalar",
+          "region": "東京"
+        },
+        "times": [
+          490
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/st",
+    "start": 491,
+    "end": 499,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 499,
+    "end": 500,
+    "series": []
+  },
+  {
+    "source": "tsdb/st",
+    "start": 500,
+    "end": 501,
+    "series": []
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": -9223372036854775808,
+    "end": 9223372036854775807,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": [
+          100,
+          500
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "missing"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "ooo_only",
+          "id": "ooo"
+        },
+        "times": [
+          250
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": -1,
+    "end": 0,
+    "series": []
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 0,
+    "end": 1,
+    "series": []
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 1,
+    "end": 9,
+    "series": []
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 9,
+    "end": 10,
+    "series": []
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 10,
+    "end": 11,
+    "series": []
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 11,
+    "end": 19,
+    "series": []
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 19,
+    "end": 20,
+    "series": []
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 20,
+    "end": 21,
+    "series": []
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 21,
+    "end": 99,
+    "series": []
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 99,
+    "end": 100,
+    "series": []
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 100,
+    "end": 101,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": [
+          100
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 101,
+    "end": 139,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 139,
+    "end": 140,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 140,
+    "end": 141,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 141,
+    "end": 199,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 199,
+    "end": 200,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 200,
+    "end": 201,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 201,
+    "end": 204,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 204,
+    "end": 205,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 205,
+    "end": 206,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 206,
+    "end": 209,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 209,
+    "end": 210,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 210,
+    "end": 211,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 211,
+    "end": 219,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 219,
+    "end": 220,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 220,
+    "end": 221,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 221,
+    "end": 229,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 229,
+    "end": 230,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 230,
+    "end": 231,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 231,
+    "end": 239,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 239,
+    "end": 240,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 240,
+    "end": 241,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 241,
+    "end": 249,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 249,
+    "end": 250,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 250,
+    "end": 251,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "ooo_only",
+          "id": "ooo"
+        },
+        "times": [
+          250
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 251,
+    "end": 299,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 299,
+    "end": 300,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 300,
+    "end": 301,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "missing"
+        },
+        "times": [
+          300
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 301,
+    "end": 399,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 399,
+    "end": 400,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 400,
+    "end": 401,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "times": [
+          400
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 401,
+    "end": 429,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 429,
+    "end": 430,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 430,
+    "end": 431,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 431,
+    "end": 489,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 489,
+    "end": 490,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 490,
+    "end": 491,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 491,
+    "end": 499,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 499,
+    "end": 500,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/discovery",
+    "start": 500,
+    "end": 501,
+    "series": [
+      {
+        "labels": {
+          "__name__": "metric",
+          "id": "deleted",
+          "opt": "gone"
+        },
+        "times": [
+          500
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": -9223372036854775808,
+    "end": 9223372036854775807,
+    "series": [
+      {
+        "labels": {
+          "__name__": "aliased",
+          "region": "東京"
+        },
+        "times": [
+          120,
+          140,
+          150
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": -1,
+    "end": 0,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 0,
+    "end": 1,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 1,
+    "end": 9,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 9,
+    "end": 10,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 10,
+    "end": 11,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 11,
+    "end": 19,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 19,
+    "end": 20,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 20,
+    "end": 21,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 21,
+    "end": 99,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 99,
+    "end": 100,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 100,
+    "end": 101,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 101,
+    "end": 139,
+    "series": [
+      {
+        "labels": {
+          "__name__": "aliased",
+          "region": "東京"
+        },
+        "times": [
+          120
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 139,
+    "end": 140,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 140,
+    "end": 141,
+    "series": [
+      {
+        "labels": {
+          "__name__": "aliased",
+          "region": "東京"
+        },
+        "times": [
+          140
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 141,
+    "end": 199,
+    "series": [
+      {
+        "labels": {
+          "__name__": "aliased",
+          "region": "東京"
+        },
+        "times": [
+          150
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 199,
+    "end": 200,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 200,
+    "end": 201,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 201,
+    "end": 204,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 204,
+    "end": 205,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 205,
+    "end": 206,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 206,
+    "end": 209,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 209,
+    "end": 210,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 210,
+    "end": 211,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 211,
+    "end": 219,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 219,
+    "end": 220,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 220,
+    "end": 221,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 221,
+    "end": 229,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 229,
+    "end": 230,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 230,
+    "end": 231,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 231,
+    "end": 239,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 239,
+    "end": 240,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 240,
+    "end": 241,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 241,
+    "end": 249,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 249,
+    "end": 250,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 250,
+    "end": 251,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 251,
+    "end": 299,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 299,
+    "end": 300,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 300,
+    "end": 301,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 301,
+    "end": 399,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 399,
+    "end": 400,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 400,
+    "end": 401,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 401,
+    "end": 429,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 429,
+    "end": 430,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 430,
+    "end": 431,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 431,
+    "end": 489,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 489,
+    "end": 490,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 490,
+    "end": 491,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 491,
+    "end": 499,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 499,
+    "end": 500,
+    "series": []
+  },
+  {
+    "source": "tsdb/checkpoint",
+    "start": 500,
+    "end": 501,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": -9223372036854775808,
+    "end": 9223372036854775807,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": [
+          100,
+          200,
+          300,
+          310,
+          400,
+          410,
+          420,
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": [
+          100,
+          200,
+          300,
+          310,
+          400,
+          410,
+          420,
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": [
+          100,
+          200,
+          300,
+          310,
+          400,
+          410,
+          420,
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": [
+          100,
+          200,
+          300,
+          310,
+          400,
+          410,
+          420,
+          430
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": -1,
+    "end": 0,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 0,
+    "end": 1,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 1,
+    "end": 9,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 9,
+    "end": 10,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 10,
+    "end": 11,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 11,
+    "end": 19,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 19,
+    "end": 20,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 20,
+    "end": 21,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 21,
+    "end": 99,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 99,
+    "end": 100,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 100,
+    "end": 101,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": [
+          100
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": [
+          100
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": [
+          100
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": [
+          100
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 101,
+    "end": 139,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 139,
+    "end": 140,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 140,
+    "end": 141,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 141,
+    "end": 199,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 199,
+    "end": 200,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 200,
+    "end": 201,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": [
+          200
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": [
+          200
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": [
+          200
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": [
+          200
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 201,
+    "end": 204,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 204,
+    "end": 205,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 205,
+    "end": 206,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 206,
+    "end": 209,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 209,
+    "end": 210,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 210,
+    "end": 211,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 211,
+    "end": 219,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 219,
+    "end": 220,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 220,
+    "end": 221,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 221,
+    "end": 229,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 229,
+    "end": 230,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 230,
+    "end": 231,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 231,
+    "end": 239,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 239,
+    "end": 240,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 240,
+    "end": 241,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 241,
+    "end": 249,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 249,
+    "end": 250,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 250,
+    "end": 251,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 251,
+    "end": 299,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 299,
+    "end": 300,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 300,
+    "end": 301,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": [
+          300
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": [
+          300
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 301,
+    "end": 399,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": [
+          310
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": [
+          310
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": [
+          310
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": [
+          310
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 399,
+    "end": 400,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": []
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": []
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 400,
+    "end": 401,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": [
+          400
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": [
+          400
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 401,
+    "end": 429,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": [
+          410,
+          420
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": [
+          410,
+          420
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": [
+          410,
+          420
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": [
+          410,
+          420
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 429,
+    "end": 430,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 430,
+    "end": 431,
+    "series": [
+      {
+        "labels": {
+          "__name__": "semantic_0"
+        },
+        "times": [
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_1"
+        },
+        "times": [
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_2"
+        },
+        "times": [
+          430
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "semantic_3"
+        },
+        "times": [
+          430
+        ]
+      }
+    ]
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 431,
+    "end": 489,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 489,
+    "end": 490,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 490,
+    "end": 491,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 491,
+    "end": 499,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 499,
+    "end": 500,
+    "series": []
+  },
+  {
+    "source": "tsdb/semantic",
+    "start": 500,
+    "end": 501,
+    "series": []
+  }
+]

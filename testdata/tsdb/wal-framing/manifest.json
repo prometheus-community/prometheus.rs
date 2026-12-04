@@ -1,0 +1,15 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "record_lengths": [
+    0,
+    5,
+    131072,
+    70000,
+    4
+  ],
+  "sha256": {
+    "none.wal": "842152a568050fb454b2487505564d814728451e781cb1ac2beeef954babe0bc",
+    "snappy.wal": "30fea393617e09a71f47e799bb340a8cb40af191baaeace7a1f8a1b94198414a",
+    "zstd.wal": "d328114ac2ce6b0b3ba975f698f98c329ca40e4dee26158e683eaf846651f109"
+  }
+}

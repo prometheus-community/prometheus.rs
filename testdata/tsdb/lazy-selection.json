@@ -1,0 +1,542 @@
+[
+  {
+    "source": "block",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 0,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 1,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 4,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 5,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 0,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 1,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 4,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 5,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 0,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 1,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 4,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 5,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 0,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 1,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 4,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 5,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 0,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 1,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 4,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 21,
+    "limit": 5,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 0,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 1,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 4,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "empty",
+    "offset": 204,
+    "end": 22,
+    "limit": 5,
+    "ids": [],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 0,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 1,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 4,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 5,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 0,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 1,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 4,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "block",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 5,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 0,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 1,
+    "ids": [
+      "empty"
+    ],
+    "error": false
+  },
+  {
+    "source": "store",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 4,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": false
+  },
+  {
+    "source": "store",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 5,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 0,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "store",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 1,
+    "ids": [
+      "empty"
+    ],
+    "error": false
+  },
+  {
+    "source": "store",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 4,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": false
+  },
+  {
+    "source": "store",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 5,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 0,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 1,
+    "ids": [
+      "empty"
+    ],
+    "error": false
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 4,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": false
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 21,
+    "limit": 5,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 0,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 1,
+    "ids": [
+      "empty"
+    ],
+    "error": false
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 4,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": false
+  },
+  {
+    "source": "tsdb",
+    "corrupt": "value",
+    "offset": 284,
+    "end": 22,
+    "limit": 5,
+    "ids": [
+      "empty",
+      "missing",
+      "newline",
+      "unicode"
+    ],
+    "error": true
+  }
+]

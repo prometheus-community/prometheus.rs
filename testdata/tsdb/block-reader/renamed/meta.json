@@ -1,0 +1,42 @@
+{
+  "compaction": {
+    "deletable": true,
+    "failed": true,
+    "hints": [
+      "unknown",
+      "from-selected-series",
+      "from-out-of-order",
+      "from-stale-series",
+      "unknown"
+    ],
+    "level": 1099511627776,
+    "parents": [
+      {
+        "maxTime": 9223372036854775807,
+        "minTime": -9223372036854775808,
+        "ulid": "00000000000000000000000004"
+      }
+    ],
+    "sources": [
+      "00000000000000000000000003",
+      "00000000000000000000000002"
+    ]
+  },
+  "extension": {
+    "labels": {
+      "tenant": "test"
+    }
+  },
+  "maxTime": 9223372036854775807,
+  "minTime": -9223372036854775808,
+  "stats": {
+    "numChunks": 24,
+    "numFloatSamples": 12,
+    "numHistogramSamples": 34,
+    "numSamples": 18446744073709551615,
+    "numSeries": 13,
+    "numTombstones": 999
+  },
+  "ulid": "00000000000000000000000001",
+  "version": 1
+}

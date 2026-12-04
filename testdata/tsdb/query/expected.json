@@ -1,0 +1,4349 @@
+[
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4059000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4069000000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4072c00000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4079000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "407f400000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing",
+        "newline",
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4059000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4069000000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing"
+      ],
+      "opt": [
+        ""
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4072c00000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4079000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "407f400000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline",
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "line\nbreak",
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".*"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4059000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4069000000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4072c00000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4079000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "407f400000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing",
+        "newline",
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4072c00000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4079000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "407f400000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline",
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "line\nbreak",
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4059000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4069000000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing"
+      ],
+      "opt": [
+        ""
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4059000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4069000000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4072c00000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4079000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing",
+        "newline",
+        "unicode"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4059000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4069000000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4072c00000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing",
+        "newline"
+      ],
+      "opt": [
+        "",
+        "line\nbreak"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "line.break"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4072c00000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline"
+      ],
+      "opt": [
+        "line\nbreak"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "東京"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4079000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "unicode"
+      ],
+      "opt": [
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4079000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "407f400000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "rod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4059000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4069000000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4072c00000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4079000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "407f400000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing",
+        "newline",
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "deleted"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "value"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "407f400000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "value"
+      ],
+      "opt": [
+        "prod"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "missing"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4069000000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "missing"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      },
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4072c00000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4079000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline",
+        "unicode"
+      ],
+      "opt": [
+        "line\nbreak",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": "prod"
+      },
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "__name__",
+        "value": "query_metric"
+      },
+      {
+        "kind": "=~",
+        "name": "id",
+        "value": "empty|missing"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4059000000000000"
+          },
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 0,
+            "bits": "4069000000000000"
+          },
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing"
+      ],
+      "opt": [
+        ""
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "newline",
+        "unicode"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty"
+      ],
+      "opt": [
+        ""
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline",
+        "unicode"
+      ],
+      "opt": [
+        "line\nbreak",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".*"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "newline",
+        "unicode"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline",
+        "unicode"
+      ],
+      "opt": [
+        "line\nbreak",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty"
+      ],
+      "opt": [
+        ""
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "newline",
+        "unicode"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "newline"
+      ],
+      "opt": [
+        "",
+        "line\nbreak"
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "line.break"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline"
+      ],
+      "opt": [
+        "line\nbreak"
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "東京"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "unicode"
+      ],
+      "opt": [
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "unicode"
+      ],
+      "opt": [
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "rod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "newline",
+        "unicode"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "deleted"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "value"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "missing"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      },
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4073600000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "4079a00000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline",
+        "unicode"
+      ],
+      "opt": [
+        "line\nbreak",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": "prod"
+      },
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 10,
+    "end": 11,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "__name__",
+        "value": "query_metric"
+      },
+      {
+        "kind": "=~",
+        "name": "id",
+        "value": "empty|missing"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 10,
+            "bits": "405b800000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty"
+      ],
+      "opt": [
+        ""
+      ]
+    }
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".*"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "line.break"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "東京"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "rod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "deleted"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "value"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "missing"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      },
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": "prod"
+      },
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 1,
+    "end": 10,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "__name__",
+        "value": "query_metric"
+      },
+      {
+        "kind": "=~",
+        "name": "id",
+        "value": "empty|missing"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing",
+        "newline",
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing"
+      ],
+      "opt": [
+        ""
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline",
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "line\nbreak",
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".*"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing",
+        "newline",
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline",
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "line\nbreak",
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing"
+      ],
+      "opt": [
+        ""
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing",
+        "newline",
+        "unicode"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing",
+        "newline"
+      ],
+      "opt": [
+        "",
+        "line\nbreak"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "line.break"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline"
+      ],
+      "opt": [
+        "line\nbreak"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "東京"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "unicode"
+      ],
+      "opt": [
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "rod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing",
+        "newline",
+        "unicode",
+        "value"
+      ],
+      "opt": [
+        "",
+        "line\nbreak",
+        "prod",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "deleted"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "value"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "value",
+          "opt": "prod"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4080400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "value"
+      ],
+      "opt": [
+        "prod"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "missing"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "missing"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      },
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "newline",
+          "opt": "line\nbreak"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "4074000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "unicode",
+          "opt": "東京",
+          "region": "eu"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "407a400000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt",
+      "region"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "newline",
+        "unicode"
+      ],
+      "opt": [
+        "line\nbreak",
+        "東京"
+      ],
+      "region": [
+        "eu"
+      ]
+    }
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": "prod"
+      },
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 20,
+    "end": 21,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "__name__",
+        "value": "query_metric"
+      },
+      {
+        "kind": "=~",
+        "name": "id",
+        "value": "empty|missing"
+      }
+    ],
+    "series": [
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "empty",
+          "opt": ""
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "405e000000000000"
+          }
+        ]
+      },
+      {
+        "labels": {
+          "__name__": "query_metric",
+          "id": "missing"
+        },
+        "samples": [
+          {
+            "timestamp": 20,
+            "bits": "406b800000000000"
+          }
+        ]
+      }
+    ],
+    "label_names": [
+      "__name__",
+      "id",
+      "opt"
+    ],
+    "label_values": {
+      "__name__": [
+        "query_metric"
+      ],
+      "id": [
+        "empty",
+        "missing"
+      ],
+      "opt": [
+        ""
+      ]
+    }
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".*"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "line.break"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "東京"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "rod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "deleted"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "value"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "missing"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      },
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": "prod"
+      },
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 0,
+    "end": 0,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "__name__",
+        "value": "query_metric"
+      },
+      {
+        "kind": "=~",
+        "name": "id",
+        "value": "empty|missing"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".*"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": ".+"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "line.break"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "東京"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "prod|東京"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=~",
+        "name": "opt",
+        "value": "rod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "absent",
+        "value": ""
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "deleted"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "value"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "id",
+        "value": "missing"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": ""
+      },
+      {
+        "kind": "!~",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "opt",
+        "value": "prod"
+      },
+      {
+        "kind": "!=",
+        "name": "opt",
+        "value": "prod"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  },
+  {
+    "start": 21,
+    "end": 100,
+    "matchers": [
+      {
+        "kind": "=",
+        "name": "__name__",
+        "value": "query_metric"
+      },
+      {
+        "kind": "=~",
+        "name": "id",
+        "value": "empty|missing"
+      }
+    ],
+    "series": [],
+    "label_names": [],
+    "label_values": {}
+  }
+]

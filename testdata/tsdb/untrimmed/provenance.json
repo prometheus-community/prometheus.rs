@@ -1,0 +1,17 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "generated": "2026-11-10",
+  "cases": 1008,
+  "untrimmed_cases": 504,
+  "duplicate_source_tuple_differences_per_backend": 0,
+  "comparison": "Exact membership, timestamps, ST/type/value-or-sum bits and consuming seeks. The shared Go-style series/sample heaps resolve all 32 formerly permitted duplicate-source differences.",
+  "sha256": {
+    "tools/generate-untrimmed-fixtures.go": "b0efdec15aa6e4ca9c37fe396a7e642f8c59d48257a741372d31c7c5b2a9f245",
+    "testdata/tsdb/untrimmed/README.md": "160b6f7644ea9b2626413794bd8f09d47bd4d03798a8671145bcad32bf73f9ef",
+    "testdata/tsdb/untrimmed/expected.json": "9a1a3edb1ed398f67a2eb499fa2106c2e8cc82dac962ad7586a788f6369e801c",
+    "testdata/tsdb/untrimmed/head/chunks_head/000001": "ae8fe4ba0f97f16307fcc0ba400fe4648652d663b8b99b1c0b62d22a2e743335",
+    "testdata/tsdb/untrimmed/head/wal/00000000": "9fbc694779b69df4646da3aceb30f903d5d83da7819704207c57787d73a2c1db",
+    "testdata/tsdb/untrimmed/head/wbl/00000000": "eeae7c03a19ea513485694ba236ea7d1bdf72263866d5724f28da35046729f1b"
+  },
+  "additional_replay_oracles": "Scalar WAL, histogram WAL and histogram WBL tails support untrimmed queries; their separate fixtures compare exact full outputs."
+}

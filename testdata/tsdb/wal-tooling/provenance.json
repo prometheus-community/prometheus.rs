@@ -1,0 +1,25 @@
+{
+  "date": "2026-11-16",
+  "prometheus_revision": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "go_version": "go1.26.11 linux/amd64",
+  "generator_command": "go run /abs/tsdb.rs/tools/generate-wal-tooling-fixtures.go /abs/tsdb.rs /tmp/wal-tooling",
+  "compress_command": "zstd -19 /tmp/wal-tooling/expected.json -o expected.json.zst",
+  "independent_runs_byte_identical": true,
+  "compressed_round_trip_verified": true,
+  "counts": {
+    "layouts": 42,
+    "ranges": 490,
+    "range_records": 519,
+    "open_segment_calls": 172,
+    "db_open_statuses_matched": 31,
+    "db_open_failures_matched": 11,
+    "db_open_known_differences": 0,
+    "read_only_matched": 42,
+    "read_only_known_differences": 0
+  },
+  "sha256": {
+    "tools/generate-wal-tooling-fixtures.go": "0ecd762d6a8876ce357791bfa8450af6197200bde3457955dcf4de734ba93a7a",
+    "expected.json (uncompressed)": "a67447f6c1ccf4b15eaf38eb5bc35814b2489c0135eaec17143398a10d422114",
+    "testdata/tsdb/wal-tooling/expected.json.zst": "d277825ae053abefbfdc0526415b2ec2f060220a9f72115b03dc5813147b7d50"
+  }
+}

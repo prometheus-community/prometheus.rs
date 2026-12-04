@@ -1,0 +1,36 @@
+{
+	"ulid": "01JBWRTFX0000000000000BKWR",
+	"minTime": -3600000,
+	"maxTime": 7200000,
+	"stats": {
+		"numSamples": 1609,
+		"numFloatSamples": 488,
+		"numHistogramSamples": 1121,
+		"numSeries": 24,
+		"numChunks": 72,
+		"numTombstones": 4
+	},
+	"compaction": {
+		"level": 2,
+		"sources": [
+			"01JBWRTFX000000000000SRC01",
+			"01JBWRTFX000000000000SRC02"
+		],
+		"parents": [
+			{
+				"ulid": "01JBWRTFX000000000000SRC01",
+				"minTime": -3600000,
+				"maxTime": 0
+			},
+			{
+				"ulid": "01JBWRTFX000000000000SRC02",
+				"minTime": 0,
+				"maxTime": 7200000
+			}
+		],
+		"hints": [
+			"from-out-of-order"
+		]
+	},
+	"version": 1
+}

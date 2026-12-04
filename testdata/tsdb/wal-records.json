@@ -1,0 +1,1757 @@
+[
+  {
+    "name": "series_unicode_and_empty",
+    "hex": "01ffffffffffffffff03085f5f6e616d655f5f0b74656d706572617475726505656d7074790006e59cb0e59f9f06e69db1e4baac000000000000000000",
+    "expected": {
+      "items": [
+        {
+          "labels": [
+            [
+              "__name__",
+              "temperature"
+            ],
+            [
+              "empty",
+              ""
+            ],
+            [
+              "地域",
+              "東京"
+            ]
+          ],
+          "reference": 18446744073709551615
+        },
+        {
+          "labels": [],
+          "reference": 0
+        }
+      ],
+      "variant": "series"
+    },
+    "valid_prefixes": [
+      1,
+      52
+    ]
+  },
+  {
+    "name": "tombstones_extremes",
+    "hex": "03ffffffffffffffffffffffffffffffffff01feffffffffffffffff01ffffffffffffffff090100000000000000000202",
+    "expected": {
+      "items": [
+        {
+          "max_time": 9223372036854775807,
+          "min_time": -9223372036854775808,
+          "reference": 18446744073709551615
+        },
+        {
+          "max_time": -1,
+          "min_time": -5,
+          "reference": 18446744073709551615
+        },
+        {
+          "max_time": 1,
+          "min_time": 1,
+          "reference": 0
+        }
+      ],
+      "variant": "tombstones"
+    },
+    "valid_prefixes": [
+      1,
+      29,
+      39
+    ]
+  },
+  {
+    "name": "exemplars_negative_deltas",
+    "hex": "040000000000000064000000000000006400008000000000000000010874726163655f696403616263c7018f037ff80000000012340106e59cb0e59f9f06e69db1e4baacc901b8feffffffffffffff017ff000000000000000",
+    "expected": {
+      "items": [
+        {
+          "labels": [
+            [
+              "trace_id",
+              "abc"
+            ]
+          ],
+          "reference": 100,
+          "timestamp": 100,
+          "value": "8000000000000000"
+        },
+        {
+          "labels": [
+            [
+              "地域",
+              "東京"
+            ]
+          ],
+          "reference": 0,
+          "timestamp": -100,
+          "value": "7ff8000000001234"
+        },
+        {
+          "labels": [],
+          "reference": 18446744073709551615,
+          "timestamp": -9223372036854775808,
+          "value": "7ff0000000000000"
+        }
+      ],
+      "variant": "exemplars"
+    },
+    "valid_prefixes": [
+      1,
+      17,
+      41,
+      68
+    ]
+  },
+  {
+    "name": "mmap_markers_extremes",
+    "hex": "0500000000000000010000000100000008ffffffffffffffffffffffffffffffff",
+    "expected": {
+      "items": [
+        {
+          "chunk_reference": 4294967304,
+          "reference": 1
+        },
+        {
+          "chunk_reference": 18446744073709551615,
+          "reference": 18446744073709551615
+        }
+      ],
+      "variant": "mmap_markers"
+    },
+    "valid_prefixes": [
+      1,
+      17
+    ]
+  },
+  {
+    "name": "metadata_unicode_and_unknown_type",
+    "hex": "06ffffffffffffffffff01ff0204554e495403e7a7920448454c501274656d70657261747572650ae69db1e4baac00010204554e4954000448454c5000",
+    "expected": {
+      "items": [
+        {
+          "help": "temperature\n東京",
+          "metric_type": 255,
+          "reference": 18446744073709551615,
+          "unit": "秒"
+        },
+        {
+          "help": "",
+          "metric_type": 1,
+          "reference": 0,
+          "unit": ""
+        }
+      ],
+      "variant": "metadata"
+    },
+    "valid_prefixes": [
+      1,
+      46
+    ]
+  },
+  {
+    "name": "metadata_unknown_duplicate_empty_fields",
+    "hex": "0605020504554e49540173064655545552450769676e6f7265640448454c500566697273740448454c50000448454c50046c617374",
+    "expected": {
+      "items": [
+        {
+          "help": "last",
+          "metric_type": 2,
+          "reference": 5,
+          "unit": "s"
+        }
+      ],
+      "variant": "metadata"
+    },
+    "valid_prefixes": [
+      1
+    ]
+  },
+  {
+    "name": "min_valid_time_-9223372036854775808",
+    "hex": "0e8000000000000000",
+    "expected": {
+      "time": -9223372036854775808,
+      "variant": "min_valid_time"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "min_valid_time_-1",
+    "hex": "0effffffffffffffff",
+    "expected": {
+      "time": -1,
+      "variant": "min_valid_time"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "min_valid_time_0",
+    "hex": "0e0000000000000000",
+    "expected": {
+      "time": 0,
+      "variant": "min_valid_time"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "min_valid_time_9223372036854775807",
+    "hex": "0e7fffffffffffffff",
+    "expected": {
+      "time": 9223372036854775807,
+      "variant": "min_valid_time"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "samples_v1_extremes",
+    "hex": "02ffffffffffffffff80000000000000000000800000000000000002017ff0000000000002ca01feffffffffffffffff017ff800000000123404ffffffffffffffffff010000000000000001ffffffffffffffffff01fdffffffffffffffff017ff00000000000000000fff0000000000000",
+    "expected": {
+      "items": [
+        {
+          "reference": 18446744073709551615,
+          "start": 0,
+          "timestamp": -9223372036854775808,
+          "type": "float",
+          "value": "8000000000000000"
+        },
+        {
+          "reference": 0,
+          "start": 0,
+          "timestamp": 9223372036854775807,
+          "type": "float",
+          "value": "7ff0000000000002"
+        },
+        {
+          "reference": 100,
+          "start": 0,
+          "timestamp": -1,
+          "type": "float",
+          "value": "7ff8000000001234"
+        },
+        {
+          "reference": 1,
+          "start": 0,
+          "timestamp": 0,
+          "type": "float",
+          "value": "0000000000000001"
+        },
+        {
+          "reference": 9223372036854775807,
+          "start": 0,
+          "timestamp": 1,
+          "type": "float",
+          "value": "7ff0000000000000"
+        },
+        {
+          "reference": 18446744073709551615,
+          "start": 0,
+          "timestamp": -9223372036854775808,
+          "type": "float",
+          "value": "fff0000000000000"
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      17,
+      27,
+      37,
+      57,
+      76,
+      104
+    ]
+  },
+  {
+    "name": "samples_v2_all_st_markers_and_wrapping",
+    "hex": "0b01ffffffffffffffffff01ffffffffffffffffff0180000000000000000201017ff0000000000002c801feffffffffffffffff01007ff8000000001234c501ffffffffffffffffff0102010000000000000001fcffffffffffffffff01fdffffffffffffffff0102feffffffffffffffff017ff0000000000000ffffffffffffffffff010001fff0000000000000",
+    "expected": {
+      "items": [
+        {
+          "reference": 18446744073709551615,
+          "start": -9223372036854775808,
+          "timestamp": -9223372036854775808,
+          "type": "float",
+          "value": "8000000000000000"
+        },
+        {
+          "reference": 0,
+          "start": -9223372036854775808,
+          "timestamp": 9223372036854775807,
+          "type": "float",
+          "value": "7ff0000000000002"
+        },
+        {
+          "reference": 100,
+          "start": 0,
+          "timestamp": -1,
+          "type": "float",
+          "value": "7ff8000000001234"
+        },
+        {
+          "reference": 1,
+          "start": 9223372036854775807,
+          "timestamp": 0,
+          "type": "float",
+          "value": "0000000000000001"
+        },
+        {
+          "reference": 9223372036854775807,
+          "start": -1,
+          "timestamp": 1,
+          "type": "float",
+          "value": "7ff0000000000000"
+        },
+        {
+          "reference": 18446744073709551615,
+          "start": -1,
+          "timestamp": -9223372036854775808,
+          "type": "float",
+          "value": "fff0000000000000"
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      30,
+      41,
+      62,
+      84,
+      123
+    ]
+  },
+  {
+    "name": "histogram_v1_extremes",
+    "hex": "07ffffffffffffffff8000000000000000000000040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e09020101040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e09ca01feffffffffffffffff0102040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e0904ffffffffffffffffff0103040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e09ffffffffffffffffff01fdffffffffffffffff0100040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e09000001040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e09",
+    "expected": {
+      "items": [
+        {
+          "reference": 18446744073709551615,
+          "start": 0,
+          "timestamp": -9223372036854775808,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 0,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        },
+        {
+          "reference": 0,
+          "start": 0,
+          "timestamp": 9223372036854775807,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 1,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        },
+        {
+          "reference": 100,
+          "start": 0,
+          "timestamp": -1,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 2,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        },
+        {
+          "reference": 1,
+          "start": 0,
+          "timestamp": 0,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 3,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        },
+        {
+          "reference": 9223372036854775807,
+          "start": 0,
+          "timestamp": 1,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 0,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        },
+        {
+          "reference": 18446744073709551615,
+          "start": 0,
+          "timestamp": -9223372036854775808,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 1,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      17,
+      89,
+      161,
+      243,
+      324,
+      414
+    ]
+  },
+  {
+    "name": "float_histogram_v1_extremes",
+    "hex": "08ffffffffffffffff8000000000000000000000073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff8000000001234020101073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff8000000001234ca01feffffffffffffffff0102073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff800000000123404ffffffffffffffffff0103073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff8000000001234ffffffffffffffffff01fdffffffffffffffff0100073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff8000000001234000001073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff8000000001234",
+    "expected": {
+      "items": [
+        {
+          "reference": 18446744073709551615,
+          "start": 0,
+          "timestamp": -9223372036854775808,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 0,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        },
+        {
+          "reference": 0,
+          "start": 0,
+          "timestamp": 9223372036854775807,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 1,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        },
+        {
+          "reference": 100,
+          "start": 0,
+          "timestamp": -1,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 2,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        },
+        {
+          "reference": 1,
+          "start": 0,
+          "timestamp": 0,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 3,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        },
+        {
+          "reference": 9223372036854775807,
+          "start": 0,
+          "timestamp": 1,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 0,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        },
+        {
+          "reference": 18446744073709551615,
+          "start": 0,
+          "timestamp": -9223372036854775808,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 1,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      17,
+      93,
+      169,
+      255,
+      340,
+      434
+    ]
+  },
+  {
+    "name": "custom_histogram_v1",
+    "hex": "090000000000000005fffffffffffffffe0000036900000000000000000003401200000000000001000300030200000003c0040000000000003f50624dd2f1a9fc8000000000000000",
+    "expected": {
+      "items": [
+        {
+          "reference": 5,
+          "start": 0,
+          "timestamp": -2,
+          "type": "histogram",
+          "value": {
+            "count": 3,
+            "custom_values": [
+              "c004000000000000",
+              "3f50624dd2f1a9fc",
+              "8000000000000000"
+            ],
+            "hint": 3,
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              1,
+              0,
+              0
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": 0
+              }
+            ],
+            "schema": -53,
+            "sum": "4012000000000000",
+            "zero_count": 0,
+            "zero_threshold": "0000000000000000"
+          }
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      17
+    ]
+  },
+  {
+    "name": "custom_float_histogram_v1",
+    "hex": "0a0000000000000005fffffffffffffffe00000369000000000000000000000000000000003ff8000000000000400400000000000001000200023fe00000000000003ff00000000000000002c0040000000000003f50624dd2f1a9fc",
+    "expected": {
+      "items": [
+        {
+          "reference": 5,
+          "start": 0,
+          "timestamp": -2,
+          "type": "float_histogram",
+          "value": {
+            "count": "3ff8000000000000",
+            "custom_values": [
+              "c004000000000000",
+              "3f50624dd2f1a9fc"
+            ],
+            "hint": 3,
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              "3fe0000000000000",
+              "3ff0000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": 0
+              }
+            ],
+            "schema": -53,
+            "sum": "4004000000000000",
+            "zero_count": "0000000000000000",
+            "zero_threshold": "0000000000000000"
+          }
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      17
+    ]
+  },
+  {
+    "name": "histogram_v2_extremes",
+    "hex": "0c01ffffffffffffffffff01ffffffffffffffffff0100040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e0902010101040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e09c801feffffffffffffffff010002040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e09c501ffffffffffffffffff01020103040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e09fcffffffffffffffff01fdffffffffffffffff0102feffffffffffffffff0100040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e09ffffffffffffffffff01000101040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e09",
+    "expected": {
+      "items": [
+        {
+          "reference": 18446744073709551615,
+          "start": -9223372036854775808,
+          "timestamp": -9223372036854775808,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 0,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        },
+        {
+          "reference": 0,
+          "start": -9223372036854775808,
+          "timestamp": 9223372036854775807,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 1,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        },
+        {
+          "reference": 100,
+          "start": 0,
+          "timestamp": -1,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 2,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        },
+        {
+          "reference": 1,
+          "start": 9223372036854775807,
+          "timestamp": 0,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 3,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        },
+        {
+          "reference": 9223372036854775807,
+          "start": -1,
+          "timestamp": 1,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 0,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        },
+        {
+          "reference": 18446744073709551615,
+          "start": -1,
+          "timestamp": -9223372036854775808,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 1,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      22,
+      92,
+      165,
+      248,
+      332,
+      433
+    ]
+  },
+  {
+    "name": "float_histogram_v2_extremes",
+    "hex": "0d01ffffffffffffffffff01ffffffffffffffffff0100073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff800000000123402010101073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff8000000001234c801feffffffffffffffff010002073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff8000000001234c501ffffffffffffffffff01020103073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff8000000001234fcffffffffffffffff01fdffffffffffffffff0102feffffffffffffffff0100073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff8000000001234ffffffffffffffffff01000101073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff8000000001234",
+    "expected": {
+      "items": [
+        {
+          "reference": 18446744073709551615,
+          "start": -9223372036854775808,
+          "timestamp": -9223372036854775808,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 0,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        },
+        {
+          "reference": 0,
+          "start": -9223372036854775808,
+          "timestamp": 9223372036854775807,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 1,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        },
+        {
+          "reference": 100,
+          "start": 0,
+          "timestamp": -1,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 2,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        },
+        {
+          "reference": 1,
+          "start": 9223372036854775807,
+          "timestamp": 0,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 3,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        },
+        {
+          "reference": 9223372036854775807,
+          "start": -1,
+          "timestamp": 1,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 0,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        },
+        {
+          "reference": 18446744073709551615,
+          "start": -1,
+          "timestamp": -9223372036854775808,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 1,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      22,
+      96,
+      173,
+      260,
+      348,
+      453
+    ]
+  },
+  {
+    "name": "custom_histogram_v2",
+    "hex": "0c0a0305036900000000000000000003401200000000000001000300030200000003c0040000000000003f50624dd2f1a9fc8000000000000000",
+    "expected": {
+      "items": [
+        {
+          "reference": 5,
+          "start": -3,
+          "timestamp": -2,
+          "type": "histogram",
+          "value": {
+            "count": 3,
+            "custom_values": [
+              "c004000000000000",
+              "3f50624dd2f1a9fc",
+              "8000000000000000"
+            ],
+            "hint": 3,
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              1,
+              0,
+              0
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": 0
+              }
+            ],
+            "schema": -53,
+            "sum": "4012000000000000",
+            "zero_count": 0,
+            "zero_threshold": "0000000000000000"
+          }
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      4
+    ]
+  },
+  {
+    "name": "custom_float_histogram_v2",
+    "hex": "0d0a03050369000000000000000000000000000000003ff8000000000000400400000000000001000200023fe00000000000003ff00000000000000002c0040000000000003f50624dd2f1a9fc",
+    "expected": {
+      "items": [
+        {
+          "reference": 5,
+          "start": -3,
+          "timestamp": -2,
+          "type": "float_histogram",
+          "value": {
+            "count": "3ff8000000000000",
+            "custom_values": [
+              "c004000000000000",
+              "3f50624dd2f1a9fc"
+            ],
+            "hint": 3,
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              "3fe0000000000000",
+              "3ff0000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": 0
+              }
+            ],
+            "schema": -53,
+            "sum": "4004000000000000",
+            "zero_count": "0000000000000000",
+            "zero_threshold": "0000000000000000"
+          }
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      4
+    ]
+  },
+  {
+    "name": "mixed_histogram_v2",
+    "hex": "0cc801c80114036900000000000000000003401200000000000001000300030200000003c0040000000000003f50624dd2f1a9fc8000000000000000c501c9010001040000000000000001ffffffffffffffffff01ffffffffffffffffff017ff8000000001234022702000001060202ffffffffffffffffff01feffffffffffffffff01020e09",
+    "expected": {
+      "items": [
+        {
+          "reference": 100,
+          "start": 10,
+          "timestamp": 100,
+          "type": "histogram",
+          "value": {
+            "count": 3,
+            "custom_values": [
+              "c004000000000000",
+              "3f50624dd2f1a9fc",
+              "8000000000000000"
+            ],
+            "hint": 3,
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              1,
+              0,
+              0
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": 0
+              }
+            ],
+            "schema": -53,
+            "sum": "4012000000000000",
+            "zero_count": 0,
+            "zero_threshold": "0000000000000000"
+          }
+        },
+        {
+          "reference": 1,
+          "start": 0,
+          "timestamp": -1,
+          "type": "histogram",
+          "value": {
+            "count": 18446744073709551615,
+            "custom_values": [],
+            "hint": 1,
+            "negative_buckets": [
+              7,
+              -5
+            ],
+            "negative_spans": [
+              {
+                "length": 2,
+                "offset": 3
+              }
+            ],
+            "positive_buckets": [
+              -9223372036854775808,
+              9223372036854775807
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": -20
+              },
+              {
+                "length": 0,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum": "7ff8000000001234",
+            "zero_count": 18446744073709551615,
+            "zero_threshold": "0000000000000001"
+          }
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      6,
+      60
+    ]
+  },
+  {
+    "name": "mixed_float_histogram_v2",
+    "hex": "0dc801c801140369000000000000000000000000000000003ff8000000000000400400000000000001000200023fe00000000000003ff00000000000000002c0040000000000003f50624dd2f1a9fcc501c9010002073fc00000000000003fe000000000000040230000000000007ff000000000000201030301000103800000000000000000000000000000014004000000000000017ff8000000001234",
+    "expected": {
+      "items": [
+        {
+          "reference": 100,
+          "start": 10,
+          "timestamp": 100,
+          "type": "float_histogram",
+          "value": {
+            "count": "3ff8000000000000",
+            "custom_values": [
+              "c004000000000000",
+              "3f50624dd2f1a9fc"
+            ],
+            "hint": 3,
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              "3fe0000000000000",
+              "3ff0000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 2,
+                "offset": 0
+              }
+            ],
+            "schema": -53,
+            "sum": "4004000000000000",
+            "zero_count": "0000000000000000",
+            "zero_threshold": "0000000000000000"
+          }
+        },
+        {
+          "reference": 1,
+          "start": 0,
+          "timestamp": -1,
+          "type": "float_histogram",
+          "value": {
+            "count": "4023000000000000",
+            "custom_values": [],
+            "hint": 2,
+            "negative_buckets": [
+              "7ff8000000001234"
+            ],
+            "negative_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "positive_buckets": [
+              "8000000000000000",
+              "0000000000000001",
+              "4004000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 3,
+                "offset": -2
+              }
+            ],
+            "schema": -4,
+            "sum": "7ff0000000000002",
+            "zero_count": "3fe0000000000000",
+            "zero_threshold": "3fc0000000000000"
+          }
+        }
+      ],
+      "variant": "samples"
+    },
+    "valid_prefixes": [
+      1,
+      6,
+      79
+    ]
+  },
+  {
+    "name": "empty_type_1",
+    "hex": "01",
+    "expected": {
+      "items": [],
+      "variant": "series"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_2",
+    "hex": "02",
+    "expected": {
+      "items": [],
+      "variant": "samples"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_3",
+    "hex": "03",
+    "expected": {
+      "items": [],
+      "variant": "tombstones"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_4",
+    "hex": "04",
+    "expected": {
+      "items": [],
+      "variant": "exemplars"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_5",
+    "hex": "05",
+    "expected": {
+      "items": [],
+      "variant": "mmap_markers"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_6",
+    "hex": "06",
+    "expected": {
+      "items": [],
+      "variant": "metadata"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_7",
+    "hex": "07",
+    "expected": {
+      "items": [],
+      "variant": "samples"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_8",
+    "hex": "08",
+    "expected": {
+      "items": [],
+      "variant": "samples"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_9",
+    "hex": "09",
+    "expected": {
+      "items": [],
+      "variant": "samples"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_10",
+    "hex": "0a",
+    "expected": {
+      "items": [],
+      "variant": "samples"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_11",
+    "hex": "0b",
+    "expected": {
+      "items": [],
+      "variant": "samples"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_12",
+    "hex": "0c",
+    "expected": {
+      "items": [],
+      "variant": "samples"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "empty_type_13",
+    "hex": "0d",
+    "expected": {
+      "items": [],
+      "variant": "samples"
+    },
+    "valid_prefixes": []
+  },
+  {
+    "name": "unknown_type",
+    "hex": "ff010203",
+    "expected": {
+      "kind": 255,
+      "variant": "unknown"
+    },
+    "valid_prefixes": [
+      1,
+      2,
+      3
+    ]
+  }
+]

@@ -1,0 +1,72 @@
+{
+  "date": "2026-11-16",
+  "prometheus_revision": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "prometheus_storage_and_tsdb_worktree_clean": true,
+  "go_version": "go1.26.11 linux/amd64",
+  "generator_command": "go run /path/to/tsdb.rs/tools/generate-merge-querier-fixtures.go /tmp/merge-querier",
+  "compress_command": "zstd -19 /tmp/merge-querier/cases.jsonl -o cases.jsonl.zst",
+  "zstd_version": "1.5.7",
+  "independent_runs_byte_identical": true,
+  "compressed_round_trip_verified": true,
+  "go_flat_emulation_equals_db_querier": true,
+  "raw_sha256": {
+    "cases": "4c874b8c3d41cde93a810f40434fe6903e091918d4e3c8d4f78ea6a5a35ad2a4"
+  },
+  "repeat_raw_sha256": {
+    "cases": "4c874b8c3d41cde93a810f40434fe6903e091918d4e3c8d4f78ea6a5a35ad2a4"
+  },
+  "raw_bytes": 41937038,
+  "counts": {
+    "cases": 24,
+    "trees": 12,
+    "windows": 10,
+    "select_modes": 7,
+    "op_sequences": 11,
+    "queries": 20160,
+    "series": 69864,
+    "samples": 481730,
+    "ops": 2909544,
+    "chunk_series": 31188,
+    "chunks": 98386,
+    "label_queries": 51840,
+    "searches": 103680,
+    "window_mode_groups": 1680,
+    "groups_where_tree_changes_output": 1536,
+    "go_errors": 0
+  },
+  "mutation_checks": {
+    "nested_chain_consuming_seek": {
+      "change": "src/sample_merge.rs: Some(t) if positioned => chain.advance(Some(t))",
+      "failed_checks": 668
+    },
+    "seek_alone_block_consumes": {
+      "change": "src/sample_merge.rs seek_alone: samples.seek(target)",
+      "failed_checks": 8
+    },
+    "seek_alone_head_consumes": {
+      "change": "src/sample_merge.rs seek_alone: samples.advance(Some(target))",
+      "failed_checks": 20
+    },
+    "limit_without_noop_filtering": {
+      "change": "src/merge_querier.rs: limit when self.members.len() > 1",
+      "failed_checks": 264
+    },
+    "nested_chunk_members_reversed": {
+      "change": "src/merge_querier.rs chunk_source: sources.iter().rev()",
+      "failed_checks": 1150
+    },
+    "note": "Buffered backend; each mutation was applied in place and restored before the next."
+  },
+  "sha256": {
+    "tools/generate-merge-querier-fixtures.go": "b26a8056f8d6778173824fe69a216f72dd0fe6a6b4cd532543bda1248871bbeb",
+    "tests/merge_querier.rs": "7d025430d0db946c02339193a56c9bb6c5b4dd66da1bb5bd61888e6a38876054",
+    "tests/support/chunk_encoding.rs": "29129b778f785c0575856cc3b6e62fd630d294a3fa89eebe34c3d278df0f3872",
+    "testdata/tsdb/merge-querier/cases.jsonl.zst": "e8c869e893adfa694674ce45eecc853885c3123f42132c8c27ec9763a09cddd0",
+    "prometheus/storage/merge.go": "8591dce77b14e25a40d3e3e89e0c66ebd725f471b87437d414e01b31ef6b4b68",
+    "prometheus/storage/generic.go": "bb05f2215f77e592b60108f5b244bc60142dc7e4ce5667956124b07272238b8f",
+    "prometheus/tsdb/db.go": "ec6c5421c56bf9dc318c218133640888778fe4c8380c1cb1adac5a8670722532",
+    "prometheus/tsdb/querier.go": "0d946b878a09e1b441bbf38076c9786b80d78a27a17e3b4a60f0e247da2ccb18",
+    "prometheus/tsdb/head_read.go": "87d4be4a728c42ddfbc2896b119a5b183bcf803b80a0e995d869f51182e0a796",
+    "prometheus/tsdb/ooo_head_read.go": "cbdc064fd98f2773dde57833b870e8baeb20981994611a8354ed20f13f1362e3"
+  }
+}

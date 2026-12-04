@@ -1,0 +1,19 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "generated": "2026-11-10",
+  "appender_length_checks": 27600,
+  "reopen_configurations": 16,
+  "series_chunk_comparisons": 128,
+  "query_cases_per_backend": 1536,
+  "comparison": "Exact scalar bits, start timestamps, membership, timestamps and consuming seeks; exact reconstructed chunk bounds and counts.",
+  "sha256": {
+    "tools/generate-scalar-replay-fixtures.go": "1cc89894827636540ba17feddd1c2bf511d3d9232b27d3d32b235f74f4f59ed9",
+    "testdata/tsdb/scalar-replay/README.md": "07fee55a90cd820c8a3c7980c6e645d249126a523ab16dee882b02ebaf411feb",
+    "testdata/tsdb/scalar-replay/expected.json": "151656935cb8e9319d4cb4b9961f77ef919ec333937160ec6000093bbc1e950b",
+    "testdata/tsdb/scalar-replay/input/wal/00000000": "93770e641b61fc618cf883a84a29e28143df6a52e576f139b9af3fe2d9ef44b8",
+    "testdata/tsdb/scalar-replay/input/wal/00000001": "7c056de4b70b0a002479550fd4e24c8e1b8168beafb2d1edc25477a2dad12926",
+    "testdata/tsdb/scalar-replay/input/wal/00000002": "4da12731f4748dcbbc15830366fd956d93aeb9cd15c33a3dbcbaa2b18a7d8319",
+    "testdata/tsdb/scalar-replay/input/wal/00000003": "127d3c684e645aa7f8fc3cb42ce86018fd38ca503675d3031efd6638b24411d6",
+    "testdata/tsdb/scalar-replay/sizes.json": "271f90814e4a9a3fcaaecf611c18f97c6321627f896b8f3fbe4a185a58dadd63"
+  }
+}

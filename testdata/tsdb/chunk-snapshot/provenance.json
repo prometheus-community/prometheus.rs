@@ -1,0 +1,70 @@
+{
+  "date": "2026-11-17",
+  "prometheus_revision": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "go_version": "go1.26.11 linux/amd64",
+  "generator_command": "go run /path/to/tsdb.rs/tools/generate-chunk-snapshot-fixtures.go /tmp/chunk-snapshot",
+  "compress_command": "zstd -19 /tmp/chunk-snapshot/cases.jsonl -o cases.jsonl.zst",
+  "independent_runs_byte_identical": true,
+  "compressed_round_trip_verified": true,
+  "raw_sha256": {
+    "cases": "0e148d4faae39e2596af86e3ccd600eec6ec3cd38f642de7c47733da8be92d9d"
+  },
+  "repeat_raw_sha256": {
+    "cases": "0e148d4faae39e2596af86e3ccd600eec6ec3cd38f642de7c47733da8be92d9d"
+  },
+  "counts": {
+    "inputs": 39,
+    "modern_writer_inputs": 33,
+    "classic_writer_inputs": 6,
+    "policies_per_input": 7,
+    "policies": 273,
+    "queries": 3276,
+    "series": 20382,
+    "samples": 1582622,
+    "seeks": 244584,
+    "seek_samples": 84204,
+    "chunk_series": 20382,
+    "chunks": 28908,
+    "head_series": 2580,
+    "tombstone_groups": 644,
+    "orphan_tombstone_groups": 4,
+    "exemplars": 1292,
+    "probes": 1638,
+    "go_snapshot_replay_errors": 35,
+    "go_wal_repairs": 4,
+    "windows": 6,
+    "seek_sequences": 2,
+    "head_stats_records": 234
+  },
+  "sha256": {
+    "tools/generate-chunk-snapshot-fixtures.go": "bec400e29de5862f64a90bc199f8eea442ec06780cecffbfb97d9c26fd2ff443",
+    "tests/chunk_snapshot.rs": "427920a91464a85c1b5203f27903d1819d4e97274181a02c8b80771f923541ab",
+    "tests/support/chunk_encoding.rs": "29129b778f785c0575856cc3b6e62fd630d294a3fa89eebe34c3d278df0f3872",
+    "testdata/tsdb/chunk-snapshot/cases.jsonl.zst": "fcbd0624ac8d68053ae04e8849090d6234525ef383bfca098add4331867eef23",
+    "testdata/tsdb/chunk-snapshot/README.md": "ba5cc100a97e1b5fc8eae132a363f7e317a6501c3fd3836d25c5017b7bf6eea8"
+  },
+  "prometheus_sha256": {
+    "tsdb/head_wal.go": "a8d4012825428e5ede12fbdec96589f7ccc2896e8db0f6e585ca76f95f201fa3",
+    "tsdb/head.go": "670902769252e2cca6e85c6012c4c79d5e8c546188a65be38f70e556f7ecdd53",
+    "tsdb/head_append.go": "afacf050265a0b84550ef7d06d9cb35d80dea993c0b8026290f72f828f2da923",
+    "tsdb/db.go": "ec6c5421c56bf9dc318c218133640888778fe4c8380c1cb1adac5a8670722532",
+    "tsdb/wlog/wlog.go": "fa3196ce19bdd440b8b86c95b535555384fcda0a4c9743e89f7b429e1f3f58fb",
+    "tsdb/wlog/reader.go": "a420987ad0c4723201d97589e83ffddb175b0e8a92d9a6d2b19629083148ae49",
+    "tsdb/record/record.go": "c311457ef815fd7e28ab6cabb8ec6141997112890830668ef90cc9d522a90a85",
+    "tsdb/tombstones/tombstones.go": "19c94713c451bec1a863578ca1369868eef14bbe9c0af7508d998982738e9f44",
+    "tsdb/exemplar.go": "d4f5a3e34c01689f8159e37eabebfb4ba2d00d6a160fb361bff8e3b8d3ba8dc6",
+    "tsdb/chunkenc/histogram.go": "cef6bc95d4d8fa9c0b464b61159473cccff915a83d967469d6a7daee2e14ea07",
+    "tsdb/chunkenc/float_histogram.go": "de4e5cc6ea54a3e69b3c6cee1c229d9bc9f85825b8463fba61aa1d9eda614869"
+  },
+  "notes": [
+    "Inputs come from real Go tsdb.Open/Close runs with EnableMemorySnapshotOnShutdown, then later Go runs, Go WAL/ChunkDiskMapper writes or byte edits.",
+    "Go writes snapshot tombstones in map order; the generator re-encodes them sorted by reference, which Go can also produce. This was the only nondeterminism found.",
+    "Counts are per Rust backend (buffered and mmap); seek_samples counts seeks returning a sample.",
+    "Head bounds, NumSeries, NumStaleSeries, NumNativeHistogramSeries, Tombstones().Total() and OOO bounds are recorded for default DB policies and compared through HeadReader.",
+    "Orphan tombstone groups (Go head tombstones without a series) are not comparable through series views; tombstones_total covers them.",
+    "In offset-page/classic Go reports WAL corruption and truncates the WAL (wal_corruptions); Rust must fail opening there.",
+    "Mutation checks: removing the histogram seed, the zero mmMaxTime floor, the open restored chunk bound, the head-reset bound loss, the mmap-overlap drop, orphan tombstones, zero-page padding, the series-reset drop, checkpoint precedence, the WAL offset or the startup GC drop each made the oracle fail (4 to 89 policy checks).",
+    "Mutation check: dropping the kept stale-series gauge, the restored sample state and the orphan tombstone total together made 72 policy checks fail.",
+    "Relevant tracked Go source files have no worktree diff."
+  ]
+}

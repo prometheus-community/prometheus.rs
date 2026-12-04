@@ -1,0 +1,2567 @@
+{
+  "version": 1,
+  "index": [
+    {
+      "reference": 323,
+      "labels": {
+        "bar": "0"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 8
+        }
+      ]
+    },
+    {
+      "reference": 336,
+      "labels": {
+        "bar": "1"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 26
+        }
+      ]
+    },
+    {
+      "reference": 349,
+      "labels": {
+        "bar": "10"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 44
+        }
+      ]
+    },
+    {
+      "reference": 362,
+      "labels": {
+        "bar": "11"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 62
+        }
+      ]
+    },
+    {
+      "reference": 375,
+      "labels": {
+        "bar": "12"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 80
+        }
+      ]
+    },
+    {
+      "reference": 388,
+      "labels": {
+        "bar": "13"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 98
+        }
+      ]
+    },
+    {
+      "reference": 401,
+      "labels": {
+        "bar": "14"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 116
+        }
+      ]
+    },
+    {
+      "reference": 414,
+      "labels": {
+        "bar": "15"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 134
+        }
+      ]
+    },
+    {
+      "reference": 428,
+      "labels": {
+        "bar": "16"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 152
+        }
+      ]
+    },
+    {
+      "reference": 442,
+      "labels": {
+        "bar": "17"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 170
+        }
+      ]
+    },
+    {
+      "reference": 456,
+      "labels": {
+        "bar": "18"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 188
+        }
+      ]
+    },
+    {
+      "reference": 470,
+      "labels": {
+        "bar": "19"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 206
+        }
+      ]
+    },
+    {
+      "reference": 484,
+      "labels": {
+        "bar": "2"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 224
+        }
+      ]
+    },
+    {
+      "reference": 498,
+      "labels": {
+        "bar": "20"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 242
+        }
+      ]
+    },
+    {
+      "reference": 512,
+      "labels": {
+        "bar": "21"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 260
+        }
+      ]
+    },
+    {
+      "reference": 526,
+      "labels": {
+        "bar": "22"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 278
+        }
+      ]
+    },
+    {
+      "reference": 540,
+      "labels": {
+        "bar": "23"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 296
+        }
+      ]
+    },
+    {
+      "reference": 554,
+      "labels": {
+        "bar": "24"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 314
+        }
+      ]
+    },
+    {
+      "reference": 568,
+      "labels": {
+        "bar": "25"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 332
+        }
+      ]
+    },
+    {
+      "reference": 582,
+      "labels": {
+        "bar": "26"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 350
+        }
+      ]
+    },
+    {
+      "reference": 596,
+      "labels": {
+        "bar": "27"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 368
+        }
+      ]
+    },
+    {
+      "reference": 610,
+      "labels": {
+        "bar": "28"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 386
+        }
+      ]
+    },
+    {
+      "reference": 624,
+      "labels": {
+        "bar": "29"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 404
+        }
+      ]
+    },
+    {
+      "reference": 638,
+      "labels": {
+        "bar": "3"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 422
+        }
+      ]
+    },
+    {
+      "reference": 652,
+      "labels": {
+        "bar": "30"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 440
+        }
+      ]
+    },
+    {
+      "reference": 666,
+      "labels": {
+        "bar": "31"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 458
+        }
+      ]
+    },
+    {
+      "reference": 680,
+      "labels": {
+        "bar": "32"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 476
+        }
+      ]
+    },
+    {
+      "reference": 694,
+      "labels": {
+        "bar": "33"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 494
+        }
+      ]
+    },
+    {
+      "reference": 708,
+      "labels": {
+        "bar": "34"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 512
+        }
+      ]
+    },
+    {
+      "reference": 722,
+      "labels": {
+        "bar": "35"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 530
+        }
+      ]
+    },
+    {
+      "reference": 736,
+      "labels": {
+        "bar": "36"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 548
+        }
+      ]
+    },
+    {
+      "reference": 750,
+      "labels": {
+        "bar": "37"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 566
+        }
+      ]
+    },
+    {
+      "reference": 764,
+      "labels": {
+        "bar": "38"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 584
+        }
+      ]
+    },
+    {
+      "reference": 778,
+      "labels": {
+        "bar": "39"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 602
+        }
+      ]
+    },
+    {
+      "reference": 792,
+      "labels": {
+        "bar": "4"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 620
+        }
+      ]
+    },
+    {
+      "reference": 806,
+      "labels": {
+        "bar": "40"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 638
+        }
+      ]
+    },
+    {
+      "reference": 820,
+      "labels": {
+        "bar": "41"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 656
+        }
+      ]
+    },
+    {
+      "reference": 834,
+      "labels": {
+        "bar": "42"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 674
+        }
+      ]
+    },
+    {
+      "reference": 848,
+      "labels": {
+        "bar": "43"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 692
+        }
+      ]
+    },
+    {
+      "reference": 862,
+      "labels": {
+        "bar": "44"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 710
+        }
+      ]
+    },
+    {
+      "reference": 876,
+      "labels": {
+        "bar": "45"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 728
+        }
+      ]
+    },
+    {
+      "reference": 891,
+      "labels": {
+        "bar": "46"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 746
+        }
+      ]
+    },
+    {
+      "reference": 906,
+      "labels": {
+        "bar": "47"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 764
+        }
+      ]
+    },
+    {
+      "reference": 921,
+      "labels": {
+        "bar": "48"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 782
+        }
+      ]
+    },
+    {
+      "reference": 936,
+      "labels": {
+        "bar": "49"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 800
+        }
+      ]
+    },
+    {
+      "reference": 951,
+      "labels": {
+        "bar": "5"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 818
+        }
+      ]
+    },
+    {
+      "reference": 966,
+      "labels": {
+        "bar": "50"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 836
+        }
+      ]
+    },
+    {
+      "reference": 981,
+      "labels": {
+        "bar": "51"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 854
+        }
+      ]
+    },
+    {
+      "reference": 996,
+      "labels": {
+        "bar": "52"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 872
+        }
+      ]
+    },
+    {
+      "reference": 1011,
+      "labels": {
+        "bar": "53"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 890
+        }
+      ]
+    },
+    {
+      "reference": 1026,
+      "labels": {
+        "bar": "54"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 908
+        }
+      ]
+    },
+    {
+      "reference": 1041,
+      "labels": {
+        "bar": "55"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 926
+        }
+      ]
+    },
+    {
+      "reference": 1056,
+      "labels": {
+        "bar": "56"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 944
+        }
+      ]
+    },
+    {
+      "reference": 1071,
+      "labels": {
+        "bar": "57"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 962
+        }
+      ]
+    },
+    {
+      "reference": 1086,
+      "labels": {
+        "bar": "58"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 980
+        }
+      ]
+    },
+    {
+      "reference": 1101,
+      "labels": {
+        "bar": "59"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 998
+        }
+      ]
+    },
+    {
+      "reference": 1116,
+      "labels": {
+        "bar": "6"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1016
+        }
+      ]
+    },
+    {
+      "reference": 1131,
+      "labels": {
+        "bar": "60"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1034
+        }
+      ]
+    },
+    {
+      "reference": 1146,
+      "labels": {
+        "bar": "61"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1052
+        }
+      ]
+    },
+    {
+      "reference": 1161,
+      "labels": {
+        "bar": "62"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1070
+        }
+      ]
+    },
+    {
+      "reference": 1176,
+      "labels": {
+        "bar": "63"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1088
+        }
+      ]
+    },
+    {
+      "reference": 1191,
+      "labels": {
+        "bar": "64"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1106
+        }
+      ]
+    },
+    {
+      "reference": 1206,
+      "labels": {
+        "bar": "65"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1124
+        }
+      ]
+    },
+    {
+      "reference": 1221,
+      "labels": {
+        "bar": "66"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1142
+        }
+      ]
+    },
+    {
+      "reference": 1236,
+      "labels": {
+        "bar": "67"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1160
+        }
+      ]
+    },
+    {
+      "reference": 1251,
+      "labels": {
+        "bar": "68"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1178
+        }
+      ]
+    },
+    {
+      "reference": 1266,
+      "labels": {
+        "bar": "69"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1196
+        }
+      ]
+    },
+    {
+      "reference": 1281,
+      "labels": {
+        "bar": "7"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1214
+        }
+      ]
+    },
+    {
+      "reference": 1296,
+      "labels": {
+        "bar": "70"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1232
+        }
+      ]
+    },
+    {
+      "reference": 1311,
+      "labels": {
+        "bar": "71"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1250
+        }
+      ]
+    },
+    {
+      "reference": 1326,
+      "labels": {
+        "bar": "72"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1268
+        }
+      ]
+    },
+    {
+      "reference": 1341,
+      "labels": {
+        "bar": "73"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1286
+        }
+      ]
+    },
+    {
+      "reference": 1356,
+      "labels": {
+        "bar": "74"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1304
+        }
+      ]
+    },
+    {
+      "reference": 1371,
+      "labels": {
+        "bar": "75"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1322
+        }
+      ]
+    },
+    {
+      "reference": 1386,
+      "labels": {
+        "bar": "76"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1340
+        }
+      ]
+    },
+    {
+      "reference": 1401,
+      "labels": {
+        "bar": "77"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1358
+        }
+      ]
+    },
+    {
+      "reference": 1416,
+      "labels": {
+        "bar": "78"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1376
+        }
+      ]
+    },
+    {
+      "reference": 1431,
+      "labels": {
+        "bar": "79"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1394
+        }
+      ]
+    },
+    {
+      "reference": 1446,
+      "labels": {
+        "bar": "8"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1412
+        }
+      ]
+    },
+    {
+      "reference": 1461,
+      "labels": {
+        "bar": "80"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1430
+        }
+      ]
+    },
+    {
+      "reference": 1476,
+      "labels": {
+        "bar": "81"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1448
+        }
+      ]
+    },
+    {
+      "reference": 1491,
+      "labels": {
+        "bar": "82"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1466
+        }
+      ]
+    },
+    {
+      "reference": 1506,
+      "labels": {
+        "bar": "83"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1484
+        }
+      ]
+    },
+    {
+      "reference": 1521,
+      "labels": {
+        "bar": "84"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1502
+        }
+      ]
+    },
+    {
+      "reference": 1536,
+      "labels": {
+        "bar": "85"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1520
+        }
+      ]
+    },
+    {
+      "reference": 1551,
+      "labels": {
+        "bar": "86"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1538
+        }
+      ]
+    },
+    {
+      "reference": 1566,
+      "labels": {
+        "bar": "87"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1556
+        }
+      ]
+    },
+    {
+      "reference": 1581,
+      "labels": {
+        "bar": "88"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1574
+        }
+      ]
+    },
+    {
+      "reference": 1596,
+      "labels": {
+        "bar": "89"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1592
+        }
+      ]
+    },
+    {
+      "reference": 1611,
+      "labels": {
+        "bar": "9"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1610
+        }
+      ]
+    },
+    {
+      "reference": 1626,
+      "labels": {
+        "bar": "90"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1628
+        }
+      ]
+    },
+    {
+      "reference": 1641,
+      "labels": {
+        "bar": "91"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1646
+        }
+      ]
+    },
+    {
+      "reference": 1656,
+      "labels": {
+        "bar": "92"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1664
+        }
+      ]
+    },
+    {
+      "reference": 1671,
+      "labels": {
+        "bar": "93"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1682
+        }
+      ]
+    },
+    {
+      "reference": 1686,
+      "labels": {
+        "bar": "94"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1700
+        }
+      ]
+    },
+    {
+      "reference": 1701,
+      "labels": {
+        "bar": "95"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1718
+        }
+      ]
+    },
+    {
+      "reference": 1716,
+      "labels": {
+        "bar": "96"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1736
+        }
+      ]
+    },
+    {
+      "reference": 1731,
+      "labels": {
+        "bar": "97"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1754
+        }
+      ]
+    },
+    {
+      "reference": 1746,
+      "labels": {
+        "bar": "98"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1772
+        }
+      ]
+    },
+    {
+      "reference": 1761,
+      "labels": {
+        "bar": "99"
+      },
+      "chunks": [
+        {
+          "min_time": 0,
+          "max_time": 0,
+          "reference": 1790
+        }
+      ]
+    },
+    {
+      "reference": 1776,
+      "labels": {
+        "foo": "bar"
+      },
+      "chunks": [
+        {
+          "min_time": 1,
+          "max_time": 1,
+          "reference": 1808
+        }
+      ]
+    },
+    {
+      "reference": 1791,
+      "labels": {
+        "foo": "baz"
+      },
+      "chunks": [
+        {
+          "min_time": 3,
+          "max_time": 3,
+          "reference": 1826
+        }
+      ]
+    }
+  ],
+  "series": [
+    {
+      "labels": {
+        "bar": "0"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "1"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "10"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "11"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "12"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "13"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "14"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "15"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "16"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "17"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "18"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "19"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "2"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "20"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "21"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "22"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "23"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "24"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "25"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "26"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "27"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "28"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "29"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "3"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "30"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "31"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "32"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "33"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "34"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "35"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "36"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "37"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "38"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "39"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "4"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "40"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "41"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "42"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "43"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "44"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "45"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "46"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "47"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "48"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "49"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "5"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "50"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "51"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "52"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "53"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "54"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "55"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "56"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "57"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "58"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "59"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "6"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "60"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "61"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "62"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "63"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "64"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "65"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "66"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "67"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "68"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "69"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "7"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "70"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "71"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "72"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "73"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "74"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "75"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "76"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "77"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "78"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "79"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "8"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "80"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "81"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "82"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "83"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "84"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "85"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "86"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "87"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "88"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "89"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "9"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "90"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "91"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "92"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "93"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "94"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "95"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "96"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "97"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "98"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "bar": "99"
+      },
+      "samples": [
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "foo": "bar"
+      },
+      "samples": [
+        {
+          "timestamp": 1,
+          "bits": "4000000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "foo": "baz"
+      },
+      "samples": [
+        {
+          "timestamp": 3,
+          "bits": "4010000000000000"
+        }
+      ]
+    }
+  ],
+  "label_names": [
+    "bar",
+    "foo"
+  ],
+  "label_values": {
+    "bar": [
+      "0",
+      "1",
+      "10",
+      "11",
+      "12",
+      "13",
+      "14",
+      "15",
+      "16",
+      "17",
+      "18",
+      "19",
+      "2",
+      "20",
+      "21",
+      "22",
+      "23",
+      "24",
+      "25",
+      "26",
+      "27",
+      "28",
+      "29",
+      "3",
+      "30",
+      "31",
+      "32",
+      "33",
+      "34",
+      "35",
+      "36",
+      "37",
+      "38",
+      "39",
+      "4",
+      "40",
+      "41",
+      "42",
+      "43",
+      "44",
+      "45",
+      "46",
+      "47",
+      "48",
+      "49",
+      "5",
+      "50",
+      "51",
+      "52",
+      "53",
+      "54",
+      "55",
+      "56",
+      "57",
+      "58",
+      "59",
+      "6",
+      "60",
+      "61",
+      "62",
+      "63",
+      "64",
+      "65",
+      "66",
+      "67",
+      "68",
+      "69",
+      "7",
+      "70",
+      "71",
+      "72",
+      "73",
+      "74",
+      "75",
+      "76",
+      "77",
+      "78",
+      "79",
+      "8",
+      "80",
+      "81",
+      "82",
+      "83",
+      "84",
+      "85",
+      "86",
+      "87",
+      "88",
+      "89",
+      "9",
+      "90",
+      "91",
+      "92",
+      "93",
+      "94",
+      "95",
+      "96",
+      "97",
+      "98",
+      "99"
+    ],
+    "foo": [
+      "bar",
+      "baz"
+    ]
+  }
+}
