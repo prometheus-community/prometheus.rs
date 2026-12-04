@@ -2,12 +2,12 @@
 //!
 //! This version encodes and decodes chunks byte for byte like Prometheus:
 //! classic XOR (encoding tag 1), XOR2 (tag 4), which also stores start
-//! timestamps, and integer native histograms (tags 2 and 5, the latter with
-//! start timestamps). [`EncodedChunk`] holds
-//! one chunk payload, [`ChunkSamples`] decodes any supported payload, and
-//! [`XorSamples`], [`Xor2Samples`] and [`HistogramSamples`] decode one
-//! encoding without dispatch. Other chunk encodings, blocks,
-//! the WAL and the head are added separately.
+//! timestamps, integer native histograms (tags 2 and 5) and float native
+//! histograms (tags 3 and 6); tags 5 and 6 store start timestamps.
+//! [`EncodedChunk`] holds one chunk payload, [`ChunkSamples`] decodes any
+//! supported payload, and [`XorSamples`], [`Xor2Samples`],
+//! [`HistogramSamples`] and [`FloatHistogramSamples`] decode one encoding
+//! without dispatch. Blocks, the WAL and the head are added separately.
 //!
 //! ```
 //! use prometheus_tsdb::{EncodedChunk, FloatChunkEncoding, Sample};
@@ -30,6 +30,7 @@ mod bits;
 mod chunk;
 mod encode;
 mod error;
+mod float_histogram;
 mod histogram;
 mod histogram_common;
 mod histogram_encode;
@@ -42,8 +43,9 @@ mod xor2;
 
 pub use chunk::{ChunkSamples, EncodedChunk};
 pub use error::{Error, ErrorKind, Result};
+pub use float_histogram::FloatHistogramSamples;
 pub use histogram::HistogramSamples;
-pub use sample::{CounterResetHint, Histogram, Sample, SampleValue, Span};
+pub use sample::{CounterResetHint, FloatHistogram, Histogram, Sample, SampleValue, Span};
 pub use scalar_chunk::FloatChunkEncoding;
 pub use xor::XorSamples;
 pub use xor2::Xor2Samples;

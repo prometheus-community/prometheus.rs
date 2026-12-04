@@ -4,8 +4,8 @@ Prometheus TSDB data in Rust.
 
 This version encodes and decodes float chunks byte for byte like Prometheus:
 XOR (encoding 1) and XOR2 (encoding 4), which also stores start timestamps.
-It also encodes and decodes integer native histogram chunks (encodings 2 and
-5).
+It also encodes and decodes native histogram chunks: integer (encodings 2 and
+5) and float (encodings 3 and 6).
 
 ```rust
 use prometheus_tsdb::{EncodedChunk, FloatChunkEncoding, Sample};

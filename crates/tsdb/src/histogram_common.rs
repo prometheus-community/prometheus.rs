@@ -157,6 +157,26 @@ pub(crate) fn decode_xor_bits(
 }
 
 #[inline]
+pub(crate) fn decode_xor_f64(
+    value: &mut f64,
+    leading: &mut u8,
+    width: &mut u8,
+    bits: &mut Bits<'_>,
+) -> Result<()> {
+    if bits.fill(1) == 0 {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    if (bits.peek() >> 63) == 0 {
+        bits.consume(1);
+        return Ok(());
+    }
+    let mut raw = value.to_bits();
+    decode_xor_changed(&mut raw, leading, width, bits)?;
+    *value = f64::from_bits(raw);
+    Ok(())
+}
+
+#[inline]
 fn decode_xor_changed(
     value: &mut u64,
     leading: &mut u8,
@@ -323,6 +343,21 @@ mod tests {
         ));
         assert_eq!(value.bits, 123.25f64.to_bits());
         assert_eq!((value.leading, value.width), (5, 8));
+
+        // Same check for the SoA float helper, including a truncated 13-bit header.
+        let mut float = 123.25f64;
+        let mut leading = 5u8;
+        let mut width = 8u8;
+        for bytes in [packed("1100010001010101"), vec![0b1100_0000], Vec::new()] {
+            assert!(matches!(
+                decode_xor_f64(&mut float, &mut leading, &mut width, &mut Bits::new(&bytes))
+                    .as_ref()
+                    .map_err(|e| e.kind()),
+                Err(ErrorKind::UnexpectedEof)
+            ));
+            assert_eq!(float.to_bits(), 123.25f64.to_bits());
+            assert_eq!((leading, width), (5, 8));
+        }
     }
 
     #[test]

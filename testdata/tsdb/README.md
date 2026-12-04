@@ -12,11 +12,17 @@ Do not edit them by hand.
 | `scalar-replay/sizes.json.zst` | `generate-scalar-replay-fixtures.go`, not imported yet | `src/scalar_chunk.rs` unit tests, and input of `generate-scalar-encoding-fixtures.go` |
 | `histogram-encoding.jsonl.zst` | `generate-histogram-encoding-fixtures.go` ([details](HISTOGRAM-ENCODING.md)) | `tests/histogram_decoding.rs`, `tests/histogram_encoding.rs` |
 | `histogram-replay/expected.json.zst` | `generate-histogram-replay-fixtures.go`, not imported yet | Input of `generate-histogram-encoding-fixtures.go` |
+| `histogram-projection/expected.json.zst`, `histogram-projection/expected-float.json.zst` | `generate-histogram-projection-fixtures.go` ([details](histogram-projection/README.md)) | `tests/histogram_chunk_projection.rs` |
 
 `tests/histogram_decoding.rs` decodes the integer histogram payloads in
 `histogram-encoding.jsonl.zst` and compares them with Go's decoded output.
 `tests/histogram_encoding.rs` encodes the same inputs and compares the bytes
-with Go's. Both skip the float histogram cases, which are not supported yet.
+with Go's.
+
+The histogram-projection generator also writes a block, WAL, WBL and head
+chunks, and its JSON holds WAL record and query oracles. Only the chunk oracles
+are used so far, so the generated directories are not checked in yet.
+`histogram-projection/provenance.json` lists their hashes.
 
 ## Compressed JSON
 
@@ -27,7 +33,7 @@ decompressed JSON.
 
 ## Provenance hashes
 
-`scalar-encoding-provenance.json` and `histogram-encoding-provenance.json` were
-written in the standalone repository the crate comes from. Their fixture,
-input and generator hashes are current; the hashes of `SCALAR-ENCODING.md` and
-`HISTOGRAM-ENCODING.md` are not.
+`scalar-encoding-provenance.json`, `histogram-encoding-provenance.json` and
+`histogram-projection/provenance.json` were written in the standalone
+repository the crate comes from. Their fixture, input and generator hashes are
+current; the hashes of the Markdown files are not.
