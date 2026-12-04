@@ -2,9 +2,11 @@
 //!
 //! This version encodes and decodes float chunks byte for byte like
 //! Prometheus: classic XOR (encoding tag 1) and XOR2 (tag 4), which also
-//! stores start timestamps. [`EncodedChunk`] holds one chunk payload,
-//! [`ChunkSamples`] decodes any supported payload, and [`XorSamples`] and
-//! [`Xor2Samples`] decode one encoding without dispatch. Other chunk encodings, blocks,
+//! stores start timestamps. It decodes integer native histogram chunks
+//! (tags 2 and 5, the latter with start timestamps). [`EncodedChunk`] holds
+//! one chunk payload, [`ChunkSamples`] decodes any supported payload, and
+//! [`XorSamples`], [`Xor2Samples`] and [`HistogramSamples`] decode one
+//! encoding without dispatch. Other chunk encodings, blocks,
 //! the WAL and the head are added separately.
 //!
 //! ```
@@ -28,6 +30,9 @@ mod bits;
 mod chunk;
 mod encode;
 mod error;
+mod histogram;
+mod histogram_common;
+mod histogram_projection;
 mod sample;
 mod scalar_chunk;
 mod st;
@@ -36,7 +41,8 @@ mod xor2;
 
 pub use chunk::{ChunkEncoding, ChunkSamples, EncodedChunk};
 pub use error::{Error, ErrorKind, Result};
-pub use sample::{Sample, SampleValue};
+pub use histogram::HistogramSamples;
+pub use sample::{CounterResetHint, Histogram, Sample, SampleValue, Span};
 pub use scalar_chunk::FloatChunkEncoding;
 pub use xor::XorSamples;
 pub use xor2::Xor2Samples;

@@ -102,6 +102,23 @@ impl<'a> Bits<'a> {
         self.valid = self.end.saturating_sub(position) as u32;
     }
 
+    /// Refills unless `width` bits are buffered, then returns the number of
+    /// buffered bits, which is less than `width` only near the input's end.
+    #[inline]
+    pub(crate) fn fill(&mut self, width: u32) -> u32 {
+        if self.valid < width {
+            self.refill();
+        }
+        self.valid
+    }
+
+    /// Returns the buffered bits, most significant first, without consuming
+    /// them; the bits after the buffered ones are zero.
+    #[inline]
+    pub(crate) fn peek(&self) -> u64 {
+        self.buffer
+    }
+
     /// The next bits, most significant first, with at least 121 of them
     /// valid; None near the end of the input.
     #[inline]
@@ -120,6 +137,14 @@ impl<'a> Bits<'a> {
         self.end = self.end - self.valid as usize + width as usize;
         self.buffer = 0;
         self.valid = 0;
+    }
+
+    /// Drops `width` bits, which must be fewer than 64 and buffered.
+    #[inline]
+    pub(crate) fn consume(&mut self, width: u32) {
+        debug_assert!(width < 64 && width <= self.valid);
+        self.buffer <<= width;
+        self.valid -= width;
     }
 
     /// Takes `width` buffered bits, which must be between 1 and `valid`.
@@ -233,6 +258,12 @@ impl<'a> Bits<'a> {
             ones += 1;
         }
         Ok([0, 3, 6, 9, 12, 18, 25, 56, 64][ones])
+    }
+
+    #[inline]
+    pub(crate) fn varbit_uint(&mut self) -> Result<u64> {
+        let width = self.varbit_width()?;
+        self.read(width)
     }
 
     #[inline]
@@ -453,8 +484,7 @@ mod tests {
         ];
         for &(bytes, expected, consumed) in cases {
             let mut bits = Bits::new(bytes);
-            let width = bits.varbit_width().unwrap();
-            assert_eq!(bits.read(width).unwrap(), expected);
+            assert_eq!(bits.varbit_uint().unwrap(), expected);
             assert_eq!(bits.remaining_bits(), bytes.len() * 8 - consumed);
             assert_eq!(
                 Bits::new(bytes).varbit_int().unwrap(),
@@ -502,6 +532,12 @@ mod tests {
             &[0xfe, 0, 0, 0, 0, 0, 0],
             &[0xff, 0, 0, 0, 0, 0, 0, 0],
         ] {
+            assert!(matches!(
+                (Bits::new(bytes).varbit_uint())
+                    .as_ref()
+                    .map_err(|e| e.kind()),
+                Err(ErrorKind::UnexpectedEof)
+            ));
             assert!(matches!(
                 (Bits::new(bytes).varbit_int())
                     .as_ref()
@@ -551,6 +587,7 @@ mod tests {
     fn asymmetric_varbits_and_full_width() {
         assert_eq!(Bits::new(&[0b10100000]).varbit_int().unwrap(), 4);
         assert_eq!(Bits::new(&[0b10101000]).varbit_int().unwrap(), -3);
+        assert_eq!(Bits::new(&[0b10111000]).varbit_uint().unwrap(), 7);
         let mut encoded = vec![255];
         encoded.extend(i64::MIN.to_be_bytes());
         assert_eq!(Bits::new(&encoded).varbit_int().unwrap(), i64::MIN);

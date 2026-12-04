@@ -1,7 +1,9 @@
 use crate::ErrorKind;
 use std::{borrow::Cow, fmt, iter::FusedIterator};
 
-use crate::{FloatChunkEncoding, Result, Sample, SampleValue, Xor2Samples, XorSamples};
+use crate::{
+    FloatChunkEncoding, HistogramSamples, Result, Sample, SampleValue, Xor2Samples, XorSamples,
+};
 
 /// Wire encoding tag of a Prometheus chunk payload, like Go's `chunkenc.Encoding`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -10,8 +12,12 @@ use crate::{FloatChunkEncoding, Result, Sample, SampleValue, Xor2Samples, XorSam
 pub enum ChunkEncoding {
     /// Classic XOR float encoding (tag 1), without start timestamps.
     Xor = 1,
+    /// Integer native histogram encoding (tag 2), without start timestamps.
+    Histogram = 2,
     /// XOR2 float encoding (tag 4), with start timestamps.
     Xor2 = 4,
+    /// Integer native histogram encoding (tag 5), with start timestamps.
+    HistogramSt = 5,
 }
 
 impl ChunkEncoding {
@@ -23,7 +29,7 @@ impl ChunkEncoding {
     const fn header_length(self) -> usize {
         match self {
             Self::Xor => 2,
-            Self::Xor2 => 3,
+            Self::Histogram | Self::Xor2 | Self::HistogramSt => 3,
         }
     }
 }
@@ -49,7 +55,9 @@ impl TryFrom<u8> for ChunkEncoding {
     fn try_from(tag: u8) -> Result<Self> {
         match tag {
             1 => Ok(Self::Xor),
+            2 => Ok(Self::Histogram),
             4 => Ok(Self::Xor2),
+            5 => Ok(Self::HistogramSt),
             other => Err(ErrorKind::UnsupportedEncoding(other).into()),
         }
     }
@@ -59,26 +67,32 @@ impl fmt::Display for ChunkEncoding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Xor => f.write_str("XOR"),
+            Self::Histogram => f.write_str("histogram"),
             Self::Xor2 => f.write_str("XOR2"),
+            Self::HistogramSt => f.write_str("histogramST"),
         }
     }
 }
 
 /// A fallible iterator over any supported Prometheus chunk payload.
 ///
-/// Accepts [`ChunkEncoding::Xor`] (tag 1) and [`ChunkEncoding::Xor2`] (tag 4).
-/// The payload includes its sample-count header, but excludes segment framing
-/// and CRC32C.
+/// Accepts [`ChunkEncoding::Xor`] (1), [`ChunkEncoding::Histogram`] (2),
+/// [`ChunkEncoding::Xor2`] (4) and [`ChunkEncoding::HistogramSt`] (5). The
+/// payload includes its sample-count header, but excludes segment framing and
+/// CRC32C.
 #[derive(Clone, Debug)]
 pub struct ChunkSamples<'a> {
     decoder: Decoder<'a>,
 }
 
-// One variant per supported encoding family; later encodings add theirs.
+// One variant per supported encoding family. Histogram decoders are boxed:
+// inline, they would make every scalar decoder several times larger, and
+// scalar chunks are the common case.
 #[derive(Clone, Debug)]
 enum Decoder<'a> {
     Xor(XorSamples<'a>),
     Xor2(Xor2Samples<'a>),
+    Histogram(Box<HistogramSamples<'a>>),
 }
 
 impl<'a> ChunkSamples<'a> {
@@ -90,7 +104,13 @@ impl<'a> ChunkSamples<'a> {
     fn from_storage(encoding: ChunkEncoding, data: Cow<'a, [u8]>, offset: usize) -> Result<Self> {
         let decoder = match encoding {
             ChunkEncoding::Xor => Decoder::Xor(XorSamples::from_storage(data, offset)?),
+            ChunkEncoding::Histogram => Decoder::Histogram(Box::new(
+                HistogramSamples::from_storage(data, offset, false)?,
+            )),
             ChunkEncoding::Xor2 => Decoder::Xor2(Xor2Samples::from_storage(data, offset)?),
+            ChunkEncoding::HistogramSt => Decoder::Histogram(Box::new(
+                HistogramSamples::from_storage(data, offset, true)?,
+            )),
         };
         Ok(Self { decoder })
     }
@@ -101,6 +121,7 @@ impl<'a> ChunkSamples<'a> {
         let decoder = match self.decoder {
             Decoder::Xor(it) => Decoder::Xor(it.into_owned()),
             Decoder::Xor2(it) => Decoder::Xor2(it.into_owned()),
+            Decoder::Histogram(it) => Decoder::Histogram(Box::new(it.into_owned())),
         };
         ChunkSamples { decoder }
     }
@@ -114,6 +135,10 @@ impl Iterator for ChunkSamples<'_> {
         match &mut self.decoder {
             Decoder::Xor(it) => Some(it.next()?.map(|sample| sample.map(SampleValue::Float))),
             Decoder::Xor2(it) => Some(it.next()?.map(|sample| sample.map(SampleValue::Float))),
+            Decoder::Histogram(it) => Some(
+                it.next()?
+                    .map(|sample| sample.map(|value| SampleValue::Histogram(Box::new(value)))),
+            ),
         }
     }
 
@@ -121,6 +146,7 @@ impl Iterator for ChunkSamples<'_> {
         match &self.decoder {
             Decoder::Xor(it) => it.size_hint(),
             Decoder::Xor2(it) => it.size_hint(),
+            Decoder::Histogram(it) => it.size_hint(),
         }
     }
 }
@@ -188,7 +214,13 @@ impl<'a> EncodedChunk<'a> {
     /// Return the header's sample count without decoding sample bodies.
     pub fn num_samples(&self) -> usize {
         let bytes = self.bytes();
-        usize::from(u16::from_be_bytes([bytes[0], bytes[1]]))
+        let count = u16::from_be_bytes([bytes[0], bytes[1]]);
+        // Encoding 5 keeps the counter-reset hint in the top two bits.
+        usize::from(if self.encoding == ChunkEncoding::HistogramSt {
+            count & 0x3fff
+        } else {
+            count
+        })
     }
 
     /// Decode independently while borrowing this chunk's bytes.

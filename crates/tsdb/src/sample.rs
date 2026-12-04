@@ -3,7 +3,7 @@ use std::num::NonZeroI64;
 /// One sample and its optional start timestamp, in Unix milliseconds.
 ///
 /// The default value type is a scalar float. Chunk iteration uses
-/// `Sample<SampleValue>` so later encodings can carry native histograms.
+/// `Sample<SampleValue>` so one series can hold floats and native histograms.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample<T = f64> {
     /// Observation timestamp in milliseconds.
@@ -29,13 +29,16 @@ impl<T> Sample<T> {
 }
 
 /// The value of a sample decoded from any chunk encoding.
-///
-/// Native histogram variants are added with their encodings.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum SampleValue {
     /// Scalar value, including NaNs and the Prometheus stale marker.
     Float(f64),
+    /// Native histogram with integer counts and delta-encoded bucket counts.
+    ///
+    /// Boxed so float samples stay small: an inline histogram would make every
+    /// sample, scalars included, as large as the histogram struct.
+    Histogram(Box<Histogram>),
 }
 
 impl SampleValue {
@@ -43,15 +46,70 @@ impl SampleValue {
     pub fn as_float(&self) -> Option<f64> {
         match self {
             Self::Float(value) => Some(*value),
+            _ => None,
         }
     }
 
-    /// Test for the Prometheus stale NaN.
+    /// Test for the Prometheus stale NaN, including a histogram's sum.
     pub fn is_stale(&self) -> bool {
-        match self {
-            Self::Float(value) => value.to_bits() == STALE_NAN,
-        }
+        let value = match self {
+            Self::Float(value) => *value,
+            Self::Histogram(value) => value.sum,
+        };
+        value.to_bits() == STALE_NAN
     }
+}
+
+/// Counter-reset information carried by a native histogram chunk.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CounterResetHint {
+    /// The relationship to the preceding histogram is unknown.
+    #[default]
+    Unknown,
+    /// A counter reset occurred before this sample.
+    Reset,
+    /// No counter reset occurred before this sample.
+    NotReset,
+    /// This is a gauge histogram; counter resets do not apply.
+    Gauge,
+}
+
+/// A contiguous run of native histogram buckets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Span {
+    /// Starting index for the first span, or gap from the previous span.
+    pub offset: i32,
+    /// Number of buckets in the span.
+    pub length: u32,
+}
+
+/// A native histogram retaining integer counts without float conversion.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Histogram {
+    /// Reset information relative to the preceding sample.
+    pub counter_reset_hint: CounterResetHint,
+    /// Encoded exponential schema (-9 through 52), or -53 for custom bounds.
+    ///
+    /// Decoders project reserved resolutions 9 through 52 to schema 8.
+    pub schema: i32,
+    /// Width of the zero bucket; unused for custom bounds.
+    pub zero_threshold: f64,
+    /// Observations in the zero bucket.
+    pub zero_count: u64,
+    /// Total observations.
+    pub count: u64,
+    /// Sum of observations, or a stale NaN.
+    pub sum: f64,
+    /// Spans of positive buckets, or custom buckets for schema -53.
+    pub positive_spans: Vec<Span>,
+    /// Spans of negative buckets.
+    pub negative_spans: Vec<Span>,
+    /// Bucket counts: first absolute, then deltas from the preceding count.
+    pub positive_buckets: Vec<i64>,
+    /// Bucket counts: first absolute, then deltas from the preceding count.
+    pub negative_buckets: Vec<i64>,
+    /// Custom bucket upper bounds for schema -53.
+    pub custom_values: Vec<f64>,
 }
 
 /// Bits of the Prometheus stale marker, Go `value.StaleNaN`.
