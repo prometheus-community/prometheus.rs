@@ -21,7 +21,7 @@ This is an early skeleton and folder layout may evolve as crates land.
 
 | Path | Scope |
 | :--- | :--- |
-| [`crates/tsdb`](./crates/tsdb) | `prometheus-tsdb` crate: XOR and XOR2 chunk codecs, integer histogram decoding. |
+| [`crates/tsdb`](./crates/tsdb) | `prometheus-tsdb` crate: XOR, XOR2 and integer histogram chunk codecs. |
 | [`monolith`](./monolith) | Single-node Prometheus binary and monolith-specific composition (placeholder). |
 | [`distributed`](./distributed) | Opt-in horizontally scalable components such as ingester, querier, compactor, and ruler (placeholder). |
 | [`testdata`](./testdata) | Shared test fixtures and reference data (placeholder). |

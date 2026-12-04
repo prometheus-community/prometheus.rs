@@ -10,12 +10,13 @@ Do not edit them by hand.
 | `codec-edges.json` | `generate-codec-edge-fixtures.go` | `src/xor.rs` and `src/xor2.rs` unit tests |
 | `scalar-encoding.json.zst` | `generate-scalar-encoding-fixtures.go` ([details](SCALAR-ENCODING.md)) | `tests/scalar_encoding.rs` |
 | `scalar-replay/sizes.json.zst` | `generate-scalar-replay-fixtures.go`, not imported yet | `src/scalar_chunk.rs` unit tests, and input of `generate-scalar-encoding-fixtures.go` |
-| `histogram-encoding.jsonl.zst` | `generate-histogram-encoding-fixtures.go` ([details](HISTOGRAM-ENCODING.md)) | `tests/histogram_decoding.rs` |
+| `histogram-encoding.jsonl.zst` | `generate-histogram-encoding-fixtures.go` ([details](HISTOGRAM-ENCODING.md)) | `tests/histogram_decoding.rs`, `tests/histogram_encoding.rs` |
 | `histogram-replay/expected.json.zst` | `generate-histogram-replay-fixtures.go`, not imported yet | Input of `generate-histogram-encoding-fixtures.go` |
 
 `tests/histogram_decoding.rs` decodes the integer histogram payloads in
-`histogram-encoding.jsonl.zst` and compares them with Go's decoded output. The
-encoder and float histograms, which the same fixture covers, are not added yet.
+`histogram-encoding.jsonl.zst` and compares them with Go's decoded output.
+`tests/histogram_encoding.rs` encodes the same inputs and compares the bytes
+with Go's. Both skip the float histogram cases, which are not supported yet.
 
 ## Compressed JSON
 
