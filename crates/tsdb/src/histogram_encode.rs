@@ -2,7 +2,8 @@
 //! when they neither cut nor recode the chunk.
 use crate::ErrorKind;
 use crate::{
-    CounterResetHint as Hint, Histogram, Result, Sample, Span, encode::BitBytes, sample::STALE_NAN,
+    CounterResetHint as Hint, FloatHistogram, Histogram, Result, Sample, Span, encode::BitBytes,
+    sample::STALE_NAN,
 };
 use std::borrow::Cow;
 
@@ -20,6 +21,17 @@ impl Bucket for i64 {
     }
     fn bits(self) -> u64 {
         self as u64
+    }
+}
+impl Bucket for f64 {
+    fn add(self, other: Self) -> Self {
+        self + other
+    }
+    fn sub(self, other: Self) -> Self {
+        self - other
+    }
+    fn bits(self) -> u64 {
+        self.to_bits()
     }
 }
 
@@ -90,6 +102,7 @@ macro_rules! native {
     };
 }
 native!(Histogram, i64, false, |v: u64| v);
+native!(FloatHistogram, f64, true, f64::to_bits);
 
 // Make room for one more element, failing instead of aborting.
 fn slot<T>(values: &mut Vec<T>) -> Result<()> {
@@ -598,6 +611,10 @@ fn encode_chunk<H: Native>(samples: &[Sample<H>], store_st: bool) -> Result<Vec<
 }
 
 pub(crate) fn encode_integer(samples: &[Sample<Histogram>], store_st: bool) -> Result<Vec<u8>> {
+    encode_chunk(samples, store_st)
+}
+
+pub(crate) fn encode_float(samples: &[Sample<FloatHistogram>], store_st: bool) -> Result<Vec<u8>> {
     encode_chunk(samples, store_st)
 }
 

@@ -1,9 +1,8 @@
-//! Integer histogram encoding compared with independent Go append-only chunk
-//! encoders. Float histogram cases (encodings 3 and 6) in the same fixture are
-//! skipped.
+//! Histogram recoding compared with independent Go append-only chunk encoders.
 use prometheus_tsdb::ErrorKind;
 use prometheus_tsdb::{
-    ChunkEncoding, CounterResetHint, EncodedChunk, Histogram, Result, Sample, SampleValue, Span,
+    ChunkEncoding, CounterResetHint, EncodedChunk, FloatHistogram, Histogram, Result, Sample,
+    SampleValue, Span,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -73,20 +72,35 @@ fn input(v: &Value) -> Sample<SampleValue> {
         2 => CounterResetHint::NotReset,
         _ => CounterResetHint::Gauge,
     };
-    assert_eq!(v["kind"], "integer");
-    let value = SampleValue::Histogram(Box::new(Histogram {
-        counter_reset_hint: hint,
-        schema: typed(&v["schema"]),
-        zero_threshold: float(&v["threshold"]),
-        sum: float(&v["sum"]),
-        count: typed(&v["count"]),
-        zero_count: typed(&v["zero"]),
-        positive_spans: decode_spans(&v["positive"]),
-        negative_spans: decode_spans(&v["negative"]),
-        positive_buckets: typed(&v["pb"]),
-        negative_buckets: typed(&v["nb"]),
-        custom_values: decode_floats(&v["custom"]),
-    }));
+    let value = if v["kind"] == "integer" {
+        SampleValue::Histogram(Box::new(Histogram {
+            counter_reset_hint: hint,
+            schema: typed(&v["schema"]),
+            zero_threshold: float(&v["threshold"]),
+            sum: float(&v["sum"]),
+            count: typed(&v["count"]),
+            zero_count: typed(&v["zero"]),
+            positive_spans: decode_spans(&v["positive"]),
+            negative_spans: decode_spans(&v["negative"]),
+            positive_buckets: typed(&v["pb"]),
+            negative_buckets: typed(&v["nb"]),
+            custom_values: decode_floats(&v["custom"]),
+        }))
+    } else {
+        SampleValue::FloatHistogram(Box::new(FloatHistogram {
+            counter_reset_hint: hint,
+            schema: typed(&v["schema"]),
+            zero_threshold: float(&v["threshold"]),
+            sum: float(&v["sum"]),
+            count: float(&v["count"]),
+            zero_count: float(&v["zero"]),
+            positive_spans: decode_spans(&v["positive"]),
+            negative_spans: decode_spans(&v["negative"]),
+            positive_buckets: decode_floats(&v["pb"]),
+            negative_buckets: decode_floats(&v["nb"]),
+            custom_values: decode_floats(&v["custom"]),
+        }))
+    };
     let start = v["start"].as_i64().unwrap();
     Sample {
         timestamp: v["time"].as_i64().unwrap(),
@@ -95,19 +109,35 @@ fn input(v: &Value) -> Sample<SampleValue> {
     }
 }
 fn encode(encoding: u8, samples: &[Sample<SampleValue>]) -> Result<EncodedChunk<'static>> {
-    let samples: Vec<_> = samples
-        .iter()
-        .map(|s| {
-            s.clone().map(|v| {
-                if let SampleValue::Histogram(h) = v {
-                    *h
-                } else {
-                    panic!("wrong type")
-                }
+    if matches!(encoding, 2 | 5) {
+        let samples: Vec<_> = samples
+            .iter()
+            .map(|s| {
+                s.clone().map(|v| {
+                    if let SampleValue::Histogram(h) = v {
+                        *h
+                    } else {
+                        panic!("wrong type")
+                    }
+                })
             })
-        })
-        .collect();
-    EncodedChunk::from_histogram_samples(&samples, encoding == 5)
+            .collect();
+        EncodedChunk::from_histogram_samples(&samples, encoding == 5)
+    } else {
+        let samples: Vec<_> = samples
+            .iter()
+            .map(|s| {
+                s.clone().map(|v| {
+                    if let SampleValue::FloatHistogram(h) = v {
+                        *h
+                    } else {
+                        panic!("wrong type")
+                    }
+                })
+            })
+            .collect();
+        EncodedChunk::from_float_histogram_samples(&samples, encoding == 6)
+    }
 }
 fn bits(v: f64) -> String {
     format!("{:016x}", v.to_bits())
@@ -153,6 +183,14 @@ fn point(sample: Sample<SampleValue>) -> Value {
             p["pb"] = json!(h.positive_buckets);
             p["nb"] = json!(h.negative_buckets);
         }
+        SampleValue::FloatHistogram(h) => {
+            common!(h);
+            p["kind"] = json!("float");
+            p["count"] = json!(bits(h.count));
+            p["zero"] = json!(bits(h.zero_count));
+            p["pb"] = json!(floats(&h.positive_buckets));
+            p["nb"] = json!(floats(&h.negative_buckets));
+        }
         _ => panic!("histogram expected"),
     }
     p
@@ -175,7 +213,7 @@ fn append_only_histograms_match_go_bytes_and_decoded_fields() -> Result<()> {
     for line in BufReader::new(decoder).lines() {
         let record: Record = serde_json::from_str(&line.unwrap()).unwrap();
         match record {
-            Record::Case(mut case) if matches!(case.encoding, 2 | 5) => {
+            Record::Case(mut case) => {
                 cases += 1;
                 for p in case.points.iter_mut().chain(&mut case.decoded) {
                     normalize(p)
@@ -221,9 +259,13 @@ fn append_only_histograms_match_go_bytes_and_decoded_fields() -> Result<()> {
                     );
                 }
             }
-            Record::Capacity(case) if matches!(case.encoding, 2 | 5) => {
+            Record::Capacity(case) => {
                 capacities += 1;
-                let value = SampleValue::Histogram(Box::default());
+                let value = if matches!(case.encoding, 2 | 5) {
+                    SampleValue::Histogram(Box::default())
+                } else {
+                    SampleValue::FloatHistogram(Box::default())
+                };
                 let mut samples: Vec<_> = (0..case.count)
                     .map(|i| Sample {
                         timestamp: i as i64,
@@ -246,11 +288,12 @@ fn append_only_histograms_match_go_bytes_and_decoded_fields() -> Result<()> {
                     Err(ErrorKind::ChunkCapacityExceeded)
                 ));
             }
-            // Float histograms (encodings 3 and 6).
-            _ => {}
         }
     }
-    assert_eq!((cases, snapshots, errors, capacities), (1643, 7559, 116, 2));
+    assert_eq!(
+        (cases, snapshots, errors, capacities),
+        (3517, 15861, 232, 4)
+    );
     Ok(())
 }
 #[test]
@@ -280,8 +323,18 @@ fn invalid_histogram_layouts_and_reversed_times_fail() {
         samples[0].value.positive_spans.clear();
         samples[0].value.schema = 100;
         assert!(EncodedChunk::from_histogram_samples(&samples, st).is_err());
-        samples[0].value.schema = 0;
-        samples[0].value.negative_buckets = vec![1];
-        assert!(EncodedChunk::from_histogram_samples(&samples, st).is_err());
+        let mut floats = vec![
+            Sample {
+                timestamp: 10,
+                start_timestamp: None,
+                value: FloatHistogram::default()
+            };
+            2
+        ];
+        floats[1].timestamp = 9;
+        assert!(EncodedChunk::from_float_histogram_samples(&floats, st).is_err());
+        floats.truncate(1);
+        floats[0].value.negative_buckets = vec![1.0];
+        assert!(EncodedChunk::from_float_histogram_samples(&floats, st).is_err());
     }
 }

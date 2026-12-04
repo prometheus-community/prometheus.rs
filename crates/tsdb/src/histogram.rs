@@ -2,7 +2,7 @@ use crate::ErrorKind;
 use std::{borrow::Cow, iter::FusedIterator, num::NonZeroI64};
 
 use crate::{
-    Histogram, Result, Sample,
+    FloatHistogram, Histogram, Result, Sample,
     bits::Bits,
     histogram_common::{Layout, XorValue, reset_hint},
     sample::STALE_NAN,
@@ -101,6 +101,92 @@ impl<'a> HistogramSamples<'a> {
             negative_delta: Vec::new(),
             start_timestamp: with_start.then(|| StartTimestamp::new(header[2])),
         })
+    }
+
+    /// Consume the remaining integer samples as floating-point histograms.
+    /// Conversion uses the original chunk resolution before schema projection.
+    pub fn into_float_histograms(
+        mut self,
+    ) -> impl FusedIterator<Item = Result<Sample<FloatHistogram>>> + 'a {
+        std::iter::from_fn(move || self.next_float_histogram()).fuse()
+    }
+
+    /// Consume the next sample, converting integer buckets to absolute floats.
+    /// Calls can alternate with ordinary iteration; each consumes one sample.
+    pub fn next_float_histogram(&mut self) -> Option<Result<Sample<FloatHistogram>>> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let sample = self.decode_float();
+        if sample.is_ok() {
+            self.remaining -= 1;
+            self.decoded += 1;
+        } else {
+            self.remaining = 0;
+        }
+        Some(sample)
+    }
+
+    fn decode_float(&mut self) -> Result<Sample<FloatHistogram>> {
+        let start_timestamp = self.decode_state()?;
+        let mut value = FloatHistogram::default();
+        self.fill_float(&mut value, self.decoded + 1)?;
+        Ok(Sample {
+            timestamp: self.timestamp,
+            start_timestamp,
+            value,
+        })
+    }
+
+    // Write the decoded state of sample `ordinal` (one-based) into `into`,
+    // converting buckets to absolute floats and reusing its allocations.
+    fn fill_float(&self, into: &mut FloatHistogram, ordinal: u16) -> Result<()> {
+        if self.sum.bits == STALE_NAN {
+            into.sum = f64::from_bits(STALE_NAN);
+            into.counter_reset_hint = crate::CounterResetHint::default();
+            into.schema = 0;
+            into.zero_threshold = 0.0;
+            into.zero_count = 0.0;
+            into.count = 0.0;
+            into.positive_spans.clear();
+            into.negative_spans.clear();
+            into.positive_buckets.clear();
+            into.negative_buckets.clear();
+            into.custom_values.clear();
+            return Ok(());
+        }
+        into.counter_reset_hint = reset_hint(self.header, ordinal);
+        into.zero_threshold = self.layout.zero_threshold;
+        into.zero_count = self.zero_count as f64;
+        into.count = self.count as f64;
+        into.sum = f64::from_bits(self.sum.bits);
+        into.custom_values.clone_from(&self.layout.custom_values);
+        match &self.layout.projection {
+            None => {
+                into.schema = self.layout.schema;
+                into.positive_spans.clone_from(&self.layout.positive_spans);
+                into.negative_spans.clone_from(&self.layout.negative_spans);
+                crate::histogram_projection::absolute_float_buckets_into(
+                    &self.positive,
+                    &mut into.positive_buckets,
+                );
+                crate::histogram_projection::absolute_float_buckets_into(
+                    &self.negative,
+                    &mut into.negative_buckets,
+                );
+                crate::histogram_projection::float_histogram(into)?;
+                Ok(())
+            }
+            Some(projection) => {
+                let (positive, negative) = projection.sides()?;
+                into.schema = 8;
+                into.positive_spans.clone_from(&positive.spans);
+                into.negative_spans.clone_from(&negative.spans);
+                positive.apply_deltas_as_floats(&self.positive, &mut into.positive_buckets);
+                negative.apply_deltas_as_floats(&self.negative, &mut into.negative_buckets);
+                Ok(())
+            }
+        }
     }
 
     fn decode_state(&mut self) -> Result<Option<NonZeroI64>> {
@@ -595,11 +681,24 @@ mod tests {
             .unwrap()
             .collect::<Result<Vec<_>>>()
             .unwrap();
+        let float_decoded = HistogramSamples::new(&bytes)
+            .unwrap()
+            .into_float_histograms()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
         assert_eq!(int_decoded.len(), 2);
-        for (actual_int, expected) in int_decoded.into_iter().zip(&raw_samples) {
+        assert_eq!(float_decoded.len(), 2);
+        for ((actual_int, actual_float), expected) in
+            int_decoded.into_iter().zip(float_decoded).zip(&raw_samples)
+        {
             let mut expected_int = expected.value.clone();
             crate::histogram_projection::histogram(&mut expected_int).unwrap();
             assert_eq!(actual_int.value, expected_int);
+
+            let mut expected_float =
+                crate::histogram_projection::float_from_integer(&expected.value);
+            crate::histogram_projection::float_histogram(&mut expected_float).unwrap();
+            assert_eq!(actual_float.value, expected_float);
         }
 
         // Single-sample reserved-schema chunks skip building a ChunkProjection

@@ -1,6 +1,6 @@
 //! Project reserved histogram resolutions to the supported query schema.
 use crate::ErrorKind;
-use crate::{Histogram, Result, Span};
+use crate::{FloatHistogram, Histogram, Result, Span};
 
 pub(crate) fn known_schema(schema: i32) -> bool {
     (-9..=52).contains(&schema) || schema == -53
@@ -21,6 +21,63 @@ pub(crate) fn histogram(value: &mut Histogram) -> Result<()> {
         value.schema = 8;
     }
     Ok(())
+}
+
+pub(crate) fn float_histogram(value: &mut FloatHistogram) -> Result<()> {
+    if (9..=52).contains(&value.schema) {
+        reduce(
+            &mut value.positive_spans,
+            &mut value.positive_buckets,
+            value.schema,
+        )?;
+        reduce(
+            &mut value.negative_spans,
+            &mut value.negative_buckets,
+            value.schema,
+        )?;
+        value.schema = 8;
+    }
+    Ok(())
+}
+
+// Reference conversions for tests; decoders convert while projecting.
+#[cfg(test)]
+pub(crate) fn absolute_float_buckets(deltas: &[i64]) -> Vec<f64> {
+    let mut count = 0i64;
+    deltas
+        .iter()
+        .map(|delta| {
+            count = count.wrapping_add(*delta);
+            count as f64
+        })
+        .collect()
+}
+
+// Like `absolute_float_buckets`, reusing the output's allocation.
+pub(crate) fn absolute_float_buckets_into(deltas: &[i64], into: &mut Vec<f64>) {
+    let mut count = 0i64;
+    into.clear();
+    into.extend(deltas.iter().map(|delta| {
+        count = count.wrapping_add(*delta);
+        count as f64
+    }));
+}
+
+#[cfg(test)]
+pub(crate) fn float_from_integer(value: &Histogram) -> FloatHistogram {
+    FloatHistogram {
+        counter_reset_hint: value.counter_reset_hint,
+        schema: value.schema,
+        zero_threshold: value.zero_threshold,
+        zero_count: value.zero_count as f64,
+        count: value.count as f64,
+        sum: value.sum,
+        positive_spans: value.positive_spans.clone(),
+        negative_spans: value.negative_spans.clone(),
+        positive_buckets: absolute_float_buckets(&value.positive_buckets),
+        negative_buckets: absolute_float_buckets(&value.negative_buckets),
+        custom_values: value.custom_values.clone(),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +301,91 @@ impl SideProjection {
             }
         }
     }
+
+    /// Converts delta-encoded integer buckets to absolute floats and reduces
+    /// them into `out` in a single pass, reusing `out`'s capacity.
+    pub(crate) fn apply_deltas_as_floats(&self, buckets: &[i64], out: &mut Vec<f64>) {
+        debug_assert_eq!(buckets.len(), self.input_len);
+        out.clear();
+        out.reserve(self.output_len);
+        let mut running = 0i64;
+        match &self.plan {
+            BucketPlan::Groups(groups) => {
+                let mut pos = 0usize;
+                for &group in groups {
+                    let len = group as usize;
+                    let slice = &buckets[pos..pos + len];
+                    pos += len;
+                    running = running.wrapping_add(slice[0]);
+                    let mut acc = running as f64;
+                    for &delta in &slice[1..] {
+                        running = running.wrapping_add(delta);
+                        acc += running as f64;
+                    }
+                    out.push(acc);
+                }
+            }
+            BucketPlan::Steps(steps) => {
+                for (&step, &delta) in steps.iter().zip(buckets) {
+                    running = running.wrapping_add(delta);
+                    let value = running as f64;
+                    match step {
+                        BucketStep::New => out.push(value),
+                        BucketStep::Merge => {
+                            *out.last_mut().expect("merge follows new") += value;
+                        }
+                        BucketStep::Drop => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reduces absolute floating-point buckets into `out`, reusing its capacity.
+    pub(crate) fn apply_floats(&self, buckets: &[f64], out: &mut Vec<f64>) {
+        debug_assert_eq!(buckets.len(), self.input_len);
+        out.clear();
+        out.reserve(self.output_len);
+        match &self.plan {
+            BucketPlan::Groups(groups) => {
+                let mut pos = 0usize;
+                for &group in groups {
+                    let len = group as usize;
+                    let slice = &buckets[pos..pos + len];
+                    pos += len;
+                    let mut acc = slice[0];
+                    for &value in &slice[1..] {
+                        acc = add_float_bucket(acc, value);
+                    }
+                    out.push(acc);
+                }
+            }
+            BucketPlan::Steps(steps) => {
+                for (&step, &value) in steps.iter().zip(buckets) {
+                    match step {
+                        BucketStep::New => out.push(value),
+                        BucketStep::Merge => {
+                            let last = out.last_mut().expect("merge follows new");
+                            *last = add_float_bucket(*last, value);
+                        }
+                        BucketStep::Drop => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Adds two float bucket populations while matching pinned Go's left-to-right
+/// amd64 `ADDSD` NaN propagation (retaining the first NaN's payload and
+/// quietening signaling NaNs regardless of build optimization level).
+#[inline]
+fn add_float_bucket(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        f64::from_bits(a.to_bits() | 0x0008_0000_0000_0000)
+    } else {
+        a + b
+    }
 }
 
 trait Bucket: Copy + Default {
@@ -260,6 +402,16 @@ impl Bucket for i64 {
         self.wrapping_sub(other)
     }
 }
+impl Bucket for f64 {
+    const DELTA: bool = false;
+    fn add(self, other: Self) -> Self {
+        add_float_bucket(self, other)
+    }
+    fn sub(self, other: Self) -> Self {
+        self - other
+    }
+}
+
 // The output never overtakes unread input, so both vectors can be compacted
 // in place without allocating temporary spans or buckets.
 fn reduce<B: Bucket>(spans: &mut Vec<Span>, buckets: &mut Vec<B>, schema: i32) -> Result<()> {
@@ -411,9 +563,18 @@ mod tests {
         }];
         assert_eq!(h.positive_spans, kept);
         assert_eq!(h.positive_buckets, [3, 4]);
+        let mut f = FloatHistogram {
+            schema: 9,
+            positive_spans: wrap,
+            positive_buckets: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            ..Default::default()
+        };
+        float_histogram(&mut f)?;
+        assert_eq!(f.positive_spans, kept);
+        assert_eq!(f.positive_buckets, [3.0, 7.0]);
 
         // A dropped bucket followed by a kept one: Go's delta path does not
-        // accumulate the dropped delta.
+        // accumulate the dropped delta, so integer and float results differ.
         let spans = vec![
             Span {
                 offset: i32::MAX - 1,
@@ -438,30 +599,39 @@ mod tests {
         }];
         let mut h = Histogram {
             schema: 52,
-            positive_spans: spans,
+            positive_spans: spans.clone(),
             positive_buckets: vec![1, 2, 3, 4, 5],
             ..Default::default()
         };
         histogram(&mut h)?;
         assert_eq!(h.positive_spans, one);
         assert_eq!(h.positive_buckets, [23]);
+        let mut f = FloatHistogram {
+            schema: 52,
+            positive_spans: spans,
+            positive_buckets: vec![1.0, 3.0, 6.0, 10.0, 15.0],
+            ..Default::default()
+        };
+        float_histogram(&mut f)?;
+        assert_eq!(f.positive_spans, one);
+        assert_eq!(f.positive_buckets, [29.0]);
         Ok(())
     }
 
     #[test]
     fn inconsistent_large_spans_fail_without_expansion() {
-        let mut h = Histogram {
+        let mut h = FloatHistogram {
             schema: 52,
             positive_spans: vec![Span {
                 offset: 0,
                 length: u32::MAX,
             }],
-            positive_buckets: vec![1],
+            positive_buckets: vec![1.0],
             ..Default::default()
         };
         let pointer = h.positive_buckets.as_ptr();
         assert!(matches!(
-            (histogram(&mut h)).as_ref().map_err(|e| e.kind()),
+            (float_histogram(&mut h)).as_ref().map_err(|e| e.kind()),
             Err(ErrorKind::InvalidData(_))
         ));
         assert_eq!(h.positive_buckets.as_ptr(), pointer);
@@ -513,11 +683,20 @@ mod tests {
                 let (pos, _) = projection.sides()?;
 
                 let mut int_out = Vec::with_capacity(16);
-                let pointer = int_out.as_ptr();
+                let mut float_out = Vec::with_capacity(16);
+                let mut int_as_float_out = Vec::with_capacity(16);
+                let ptrs = (
+                    int_out.as_ptr(),
+                    float_out.as_ptr(),
+                    int_as_float_out.as_ptr(),
+                );
 
                 for sample_idx in 0..4i64 {
                     let deltas: Vec<i64> = (0..count as i64)
                         .map(|i| (i + 1) * (sample_idx + 1) - (i % 2))
+                        .collect();
+                    let floats: Vec<f64> = (0..count)
+                        .map(|i| (i + 1) as f64 * 0.5 + sample_idx as f64)
                         .collect();
 
                     let mut expected_int = Histogram {
@@ -530,8 +709,35 @@ mod tests {
                     pos.apply_deltas(&deltas, &mut int_out);
                     assert_eq!(pos.spans, expected_int.positive_spans);
                     assert_eq!(int_out, expected_int.positive_buckets);
+
+                    let mut expected_float = FloatHistogram {
+                        schema,
+                        positive_spans: spans.clone(),
+                        positive_buckets: floats.clone(),
+                        ..Default::default()
+                    };
+                    float_histogram(&mut expected_float)?;
+                    pos.apply_floats(&floats, &mut float_out);
+                    assert_eq!(float_out, expected_float.positive_buckets);
+
+                    let mut expected_int_as_float = FloatHistogram {
+                        schema,
+                        positive_spans: spans.clone(),
+                        positive_buckets: absolute_float_buckets(&deltas),
+                        ..Default::default()
+                    };
+                    float_histogram(&mut expected_int_as_float)?;
+                    pos.apply_deltas_as_floats(&deltas, &mut int_as_float_out);
+                    assert_eq!(int_as_float_out, expected_int_as_float.positive_buckets);
                 }
-                assert_eq!(int_out.as_ptr(), pointer);
+                assert_eq!(
+                    (
+                        int_out.as_ptr(),
+                        float_out.as_ptr(),
+                        int_as_float_out.as_ptr()
+                    ),
+                    ptrs
+                );
             }
         }
         // Negative span gap is deferred to `sides()` rather than failing build().
@@ -551,6 +757,76 @@ mod tests {
             Err(ErrorKind::InvalidData(_))
         ));
         assert!(ChunkProjection::build(8, &bad, &[])?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn float_projection_preserves_first_nan_payload_like_go() -> Result<()> {
+        let cases = [
+            (
+                0x7ff8_0000_0000_0001u64,
+                0x7ff8_0000_0000_0002u64,
+                0x7ff8_0000_0000_0001u64,
+            ),
+            (
+                0x7ff8_0000_0000_0002u64,
+                0x7ff8_0000_0000_0001u64,
+                0x7ff8_0000_0000_0002u64,
+            ),
+            (
+                0xfff0_0000_0000_0100u64,
+                0x7ff8_0000_0000_0001u64,
+                0xfff8_0000_0000_0100u64,
+            ),
+            (
+                0x7ff0_0000_0000_0800u64,
+                0x7ff8_0000_0000_0002u64,
+                0x7ff8_0000_0000_0800u64,
+            ),
+        ];
+        // Normal grouping (offset 1, length 2 merges into target bucket 1) and
+        // wraparound stepping (offset i32::MAX - 1, length 4 merges first two
+        // and drops the wrapped two).
+        let span_cases = [
+            (
+                vec![Span {
+                    offset: 1,
+                    length: 2,
+                }],
+                false,
+            ),
+            (
+                vec![Span {
+                    offset: i32::MAX - 2,
+                    length: 5,
+                }],
+                true,
+            ),
+        ];
+        for (spans, wrapped) in span_cases {
+            let projection = ChunkProjection::build(9, &spans, &[])?.unwrap();
+            let (side, _) = projection.sides()?;
+            assert_eq!(matches!(side.plan, BucketPlan::Steps(_)), wrapped);
+            for (a, b, expected) in cases {
+                let buckets = if wrapped {
+                    vec![f64::from_bits(a), f64::from_bits(b), 1.0, 2.0, 3.0]
+                } else {
+                    vec![f64::from_bits(a), f64::from_bits(b)]
+                };
+                let mut in_place = FloatHistogram {
+                    schema: 9,
+                    positive_spans: spans.clone(),
+                    positive_buckets: buckets.clone(),
+                    ..Default::default()
+                };
+                float_histogram(&mut in_place)?;
+                assert_eq!(in_place.positive_buckets[0].to_bits(), expected);
+
+                let mut projected = Vec::new();
+                side.apply_floats(&buckets, &mut projected);
+                assert_eq!(projected[0].to_bits(), expected);
+            }
+        }
         Ok(())
     }
 }

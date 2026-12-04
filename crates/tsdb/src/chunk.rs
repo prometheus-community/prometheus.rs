@@ -2,7 +2,8 @@ use crate::ErrorKind;
 use std::{borrow::Cow, fmt, iter::FusedIterator};
 
 use crate::{
-    FloatChunkEncoding, HistogramSamples, Result, Sample, SampleValue, Xor2Samples, XorSamples,
+    FloatChunkEncoding, FloatHistogramSamples, HistogramSamples, Result, Sample, SampleValue,
+    Xor2Samples, XorSamples,
 };
 
 /// Wire encoding tag of a Prometheus chunk payload, like Go's `chunkenc.Encoding`.
@@ -14,10 +15,14 @@ pub enum ChunkEncoding {
     Xor = 1,
     /// Integer native histogram encoding (tag 2), without start timestamps.
     Histogram = 2,
+    /// Float native histogram encoding (tag 3), without start timestamps.
+    FloatHistogram = 3,
     /// XOR2 float encoding (tag 4), with start timestamps.
     Xor2 = 4,
     /// Integer native histogram encoding (tag 5), with start timestamps.
     HistogramSt = 5,
+    /// Float native histogram encoding (tag 6), with start timestamps.
+    FloatHistogramSt = 6,
 }
 
 impl ChunkEncoding {
@@ -29,7 +34,11 @@ impl ChunkEncoding {
     const fn header_length(self) -> usize {
         match self {
             Self::Xor => 2,
-            Self::Histogram | Self::Xor2 | Self::HistogramSt => 3,
+            Self::Histogram
+            | Self::FloatHistogram
+            | Self::Xor2
+            | Self::HistogramSt
+            | Self::FloatHistogramSt => 3,
         }
     }
 }
@@ -56,8 +65,10 @@ impl TryFrom<u8> for ChunkEncoding {
         match tag {
             1 => Ok(Self::Xor),
             2 => Ok(Self::Histogram),
+            3 => Ok(Self::FloatHistogram),
             4 => Ok(Self::Xor2),
             5 => Ok(Self::HistogramSt),
+            6 => Ok(Self::FloatHistogramSt),
             other => Err(ErrorKind::UnsupportedEncoding(other).into()),
         }
     }
@@ -68,21 +79,23 @@ impl fmt::Display for ChunkEncoding {
         match self {
             Self::Xor => f.write_str("XOR"),
             Self::Histogram => f.write_str("histogram"),
+            Self::FloatHistogram => f.write_str("floathistogram"),
             Self::Xor2 => f.write_str("XOR2"),
             Self::HistogramSt => f.write_str("histogramST"),
+            Self::FloatHistogramSt => f.write_str("floathistogramST"),
         }
     }
 }
 
 /// A fallible iterator over any supported Prometheus chunk payload.
 ///
-/// Accepts [`ChunkEncoding::Xor`] (1), [`ChunkEncoding::Histogram`] (2),
-/// [`ChunkEncoding::Xor2`] (4) and [`ChunkEncoding::HistogramSt`] (5). The
-/// payload includes its sample-count header, but excludes segment framing and
-/// CRC32C.
+/// Accepts all [`ChunkEncoding`] variants (tags 1 through 6). The payload
+/// includes its sample-count header, but excludes segment framing and CRC32C.
 #[derive(Clone, Debug)]
 pub struct ChunkSamples<'a> {
     decoder: Decoder<'a>,
+    // Yield integer histograms as float histograms.
+    float_histograms: bool,
 }
 
 // One variant per supported encoding family. Histogram decoders are boxed:
@@ -93,6 +106,7 @@ enum Decoder<'a> {
     Xor(XorSamples<'a>),
     Xor2(Xor2Samples<'a>),
     Histogram(Box<HistogramSamples<'a>>),
+    FloatHistogram(Box<FloatHistogramSamples<'a>>),
 }
 
 impl<'a> ChunkSamples<'a> {
@@ -107,12 +121,35 @@ impl<'a> ChunkSamples<'a> {
             ChunkEncoding::Histogram => Decoder::Histogram(Box::new(
                 HistogramSamples::from_storage(data, offset, false)?,
             )),
+            ChunkEncoding::FloatHistogram => Decoder::FloatHistogram(Box::new(
+                FloatHistogramSamples::from_storage(data, offset, false)?,
+            )),
             ChunkEncoding::Xor2 => Decoder::Xor2(Xor2Samples::from_storage(data, offset)?),
             ChunkEncoding::HistogramSt => Decoder::Histogram(Box::new(
                 HistogramSamples::from_storage(data, offset, true)?,
             )),
+            ChunkEncoding::FloatHistogramSt => Decoder::FloatHistogram(Box::new(
+                FloatHistogramSamples::from_storage(data, offset, true)?,
+            )),
         };
-        Ok(Self { decoder })
+        Ok(Self {
+            decoder,
+            float_histograms: false,
+        })
+    }
+
+    /// Decode scalars and floating-point histograms, converting integer chunks.
+    ///
+    /// Like Go's `AtFloatHistogram(nil)`, conversion accumulates integer
+    /// buckets first and reduces reserved schemas afterwards, in float space.
+    /// Scalars are unchanged.
+    pub fn with_float_histograms(encoding: ChunkEncoding, data: &'a [u8]) -> Result<Self> {
+        Ok(Self::new(encoding, data)?.project_float_histograms())
+    }
+
+    fn project_float_histograms(mut self) -> Self {
+        self.float_histograms = true;
+        self
     }
 
     /// Detach the remaining decoder state from its borrowed payload.
@@ -122,8 +159,12 @@ impl<'a> ChunkSamples<'a> {
             Decoder::Xor(it) => Decoder::Xor(it.into_owned()),
             Decoder::Xor2(it) => Decoder::Xor2(it.into_owned()),
             Decoder::Histogram(it) => Decoder::Histogram(Box::new(it.into_owned())),
+            Decoder::FloatHistogram(it) => Decoder::FloatHistogram(Box::new(it.into_owned())),
         };
-        ChunkSamples { decoder }
+        ChunkSamples {
+            decoder,
+            float_histograms: self.float_histograms,
+        }
     }
 }
 
@@ -135,9 +176,17 @@ impl Iterator for ChunkSamples<'_> {
         match &mut self.decoder {
             Decoder::Xor(it) => Some(it.next()?.map(|sample| sample.map(SampleValue::Float))),
             Decoder::Xor2(it) => Some(it.next()?.map(|sample| sample.map(SampleValue::Float))),
+            Decoder::Histogram(it) if self.float_histograms => Some(
+                it.next_float_histogram()?
+                    .map(|sample| sample.map(|value| SampleValue::FloatHistogram(Box::new(value)))),
+            ),
             Decoder::Histogram(it) => Some(
                 it.next()?
                     .map(|sample| sample.map(|value| SampleValue::Histogram(Box::new(value)))),
+            ),
+            Decoder::FloatHistogram(it) => Some(
+                it.next()?
+                    .map(|sample| sample.map(|value| SampleValue::FloatHistogram(Box::new(value)))),
             ),
         }
     }
@@ -147,6 +196,7 @@ impl Iterator for ChunkSamples<'_> {
             Decoder::Xor(it) => it.size_hint(),
             Decoder::Xor2(it) => it.size_hint(),
             Decoder::Histogram(it) => it.size_hint(),
+            Decoder::FloatHistogram(it) => it.size_hint(),
         }
     }
 }
@@ -182,6 +232,25 @@ impl<'a> EncodedChunk<'a> {
                 ChunkEncoding::Histogram
             },
             crate::histogram_encode::encode_integer(samples, with_start_timestamps)?,
+        )
+    }
+
+    /// Encode one floating-point histogram chunk with append-only semantics.
+    ///
+    /// Uses the same layout, timestamp and capacity rules as
+    /// [`Self::from_histogram_samples`], preserving floating-point count bits.
+    /// Encoding 6 stores start timestamps; encoding 3 does not.
+    pub fn from_float_histogram_samples(
+        samples: &[Sample<crate::FloatHistogram>],
+        with_start_timestamps: bool,
+    ) -> Result<EncodedChunk<'static>> {
+        EncodedChunk::from_bytes(
+            if with_start_timestamps {
+                ChunkEncoding::FloatHistogramSt
+            } else {
+                ChunkEncoding::FloatHistogram
+            },
+            crate::histogram_encode::encode_float(samples, with_start_timestamps)?,
         )
     }
 
@@ -236,12 +305,17 @@ impl<'a> EncodedChunk<'a> {
     pub fn num_samples(&self) -> usize {
         let bytes = self.bytes();
         let count = u16::from_be_bytes([bytes[0], bytes[1]]);
-        // Encoding 5 keeps the counter-reset hint in the top two bits.
-        usize::from(if self.encoding == ChunkEncoding::HistogramSt {
-            count & 0x3fff
-        } else {
-            count
-        })
+        // Encodings 5 and 6 keep the counter-reset hint in the top two bits.
+        usize::from(
+            if matches!(
+                self.encoding,
+                ChunkEncoding::HistogramSt | ChunkEncoding::FloatHistogramSt
+            ) {
+                count & 0x3fff
+            } else {
+                count
+            },
+        )
     }
 
     /// Decode independently while borrowing this chunk's bytes.
@@ -249,9 +323,19 @@ impl<'a> EncodedChunk<'a> {
         ChunkSamples::new(self.encoding, self.bytes())
     }
 
+    /// Decode with integer histograms projected to floating counts.
+    pub fn float_histogram_samples(&self) -> Result<ChunkSamples<'_>> {
+        ChunkSamples::with_float_histograms(self.encoding, self.bytes())
+    }
+
     /// Consume this chunk and move its storage into a decoder without copying.
     pub fn into_samples(self) -> Result<ChunkSamples<'a>> {
         ChunkSamples::from_storage(self.encoding, self.data, self.offset)
+    }
+
+    /// Consume this chunk and decode floating histograms without copying its storage.
+    pub fn into_float_histogram_samples(self) -> Result<ChunkSamples<'a>> {
+        Ok(self.into_samples()?.project_float_histograms())
     }
 
     /// Detach borrowed bytes; already owned storage is moved.

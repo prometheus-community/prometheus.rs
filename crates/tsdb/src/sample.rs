@@ -39,6 +39,8 @@ pub enum SampleValue {
     /// Boxed so float samples stay small: an inline histogram would make every
     /// sample, scalars included, as large as the histogram struct.
     Histogram(Box<Histogram>),
+    /// Native histogram with floating-point absolute counts, boxed likewise.
+    FloatHistogram(Box<FloatHistogram>),
 }
 
 impl SampleValue {
@@ -55,6 +57,7 @@ impl SampleValue {
         let value = match self {
             Self::Float(value) => *value,
             Self::Histogram(value) => value.sum,
+            Self::FloatHistogram(value) => value.sum,
         };
         value.to_bits() == STALE_NAN
     }
@@ -108,6 +111,35 @@ pub struct Histogram {
     pub positive_buckets: Vec<i64>,
     /// Bucket counts: first absolute, then deltas from the preceding count.
     pub negative_buckets: Vec<i64>,
+    /// Custom bucket upper bounds for schema -53.
+    pub custom_values: Vec<f64>,
+}
+
+/// A native histogram with floating-point counts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FloatHistogram {
+    /// Reset information relative to the preceding sample.
+    pub counter_reset_hint: CounterResetHint,
+    /// Encoded exponential schema (-9 through 52), or -53 for custom bounds.
+    ///
+    /// Decoders project reserved resolutions 9 through 52 to schema 8.
+    pub schema: i32,
+    /// Width of the zero bucket; unused for custom bounds.
+    pub zero_threshold: f64,
+    /// Observations in the zero bucket.
+    pub zero_count: f64,
+    /// Total observations.
+    pub count: f64,
+    /// Sum of observations, or a stale NaN.
+    pub sum: f64,
+    /// Spans of positive buckets, or custom buckets for schema -53.
+    pub positive_spans: Vec<Span>,
+    /// Spans of negative buckets.
+    pub negative_spans: Vec<Span>,
+    /// Absolute positive bucket counts.
+    pub positive_buckets: Vec<f64>,
+    /// Absolute negative bucket counts.
+    pub negative_buckets: Vec<f64>,
     /// Custom bucket upper bounds for schema -53.
     pub custom_values: Vec<f64>,
 }
