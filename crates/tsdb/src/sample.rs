@@ -53,4 +53,4 @@ impl SampleValue {
 }
 
 /// Bits of the Prometheus stale marker, Go `value.StaleNaN`.
-const STALE_NAN: u64 = 0x7ff0_0000_0000_0002;
+pub(crate) const STALE_NAN: u64 = 0x7ff0_0000_0000_0002;

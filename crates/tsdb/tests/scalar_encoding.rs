@@ -43,14 +43,13 @@ fn encoded_bytes_match_go_for_replay_and_encoding_boundaries() -> Result<()> {
         "../../../testdata/tsdb/scalar-encoding.json.zst"
     )))
     .unwrap();
-    // The fixture also holds XOR2 (encoding 4) cases, for a later codec.
-    let cases: Vec<_> = cases
-        .into_iter()
-        .filter(|case| case.encoding == 1)
-        .collect();
-    assert_eq!(cases.len(), 32);
+    assert_eq!(cases.len(), 64);
     for case in cases {
-        let encoding = FloatChunkEncoding::Xor;
+        let encoding = match case.encoding {
+            1 => FloatChunkEncoding::Xor,
+            4 => FloatChunkEncoding::Xor2,
+            other => panic!("{}: encoding {other}", case.name),
+        };
         let points: Vec<_> = case
             .points
             .iter()
@@ -85,7 +84,16 @@ fn encoded_bytes_match_go_for_replay_and_encoding_boundaries() -> Result<()> {
                 "{} sample={index}",
                 case.name
             );
-            assert_eq!(actual.start_timestamp, None, "{} sample={index}", case.name);
+            assert_eq!(
+                actual.start_timestamp,
+                if case.encoding == 1 {
+                    None
+                } else {
+                    expected.start_timestamp
+                },
+                "{} sample={index}",
+                case.name
+            );
             let Some(value) = actual.value.as_float() else {
                 panic!("{} sample={index} is not a float", case.name);
             };
@@ -102,8 +110,7 @@ fn encoded_bytes_match_go_for_replay_and_encoding_boundaries() -> Result<()> {
 
 #[test]
 fn invalid_scalar_inputs_fail_without_reading_the_remaining_iterator() {
-    {
-        let encoding = FloatChunkEncoding::Xor;
+    for encoding in [FloatChunkEncoding::Xor, FloatChunkEncoding::Xor2] {
         let sample = |timestamp| Sample {
             timestamp,
             start_timestamp: None,

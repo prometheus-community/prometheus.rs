@@ -158,7 +158,8 @@ impl<'a> Bits<'a> {
     #[inline]
     pub(crate) fn read(&mut self, width: u8) -> Result<u64> {
         let width = u32::from(width);
-        // A zero-width read consumes nothing.
+        // Zero-width varbit values are the common case in histograms and
+        // start timestamps.
         if width == 0 {
             return Ok(0);
         }
@@ -229,10 +230,52 @@ impl<'a> Bits<'a> {
         Err(ErrorKind::InvalidData("bitstream varint overflow").into())
     }
 
-    #[cfg(test)]
+    #[inline]
     pub(crate) fn varint(&mut self) -> Result<i64> {
         let encoded = self.uvarint()?;
         Ok(((encoded >> 1) as i64) ^ -((encoded & 1) as i64))
+    }
+
+    #[inline]
+    fn varbit_width(&mut self) -> Result<u8> {
+        // The prefix is up to eight one bits ended by a zero; count them at once.
+        // Refilling only below 8 bits is faster than keeping room for the
+        // payload too: zero-width values dominate, and a payload read refills
+        // on its own when it needs more bits.
+        if self.valid < 8 {
+            self.refill();
+        }
+        if self.valid >= 8 {
+            let ones = self.buffer.leading_ones().min(8);
+            let consumed = ones + u32::from(ones < 8);
+            self.buffer <<= consumed;
+            self.valid -= consumed;
+            return Ok([0, 3, 6, 9, 12, 18, 25, 56, 64][ones as usize]);
+        }
+        self.read_varbit_width_slow()
+    }
+
+    fn read_varbit_width_slow(&mut self) -> Result<u8> {
+        let mut ones = 0;
+        while ones < 8 && self.read(1)? != 0 {
+            ones += 1;
+        }
+        Ok([0, 3, 6, 9, 12, 18, 25, 56, 64][ones])
+    }
+
+    #[inline]
+    pub(crate) fn varbit_int(&mut self) -> Result<i64> {
+        let width = self.varbit_width()?;
+        let bits = self.read(width)?;
+        if width == 0 || width == 64 {
+            return Ok(bits as i64);
+        }
+        // These signed buckets use a positive midpoint, unlike two's complement.
+        Ok(if bits > (1u64 << (width - 1)) {
+            (bits as i64) - (1i64 << width)
+        } else {
+            bits as i64
+        })
     }
 }
 
@@ -419,6 +462,84 @@ mod tests {
     }
 
     #[test]
+    fn every_varbit_bucket_has_the_expected_payload_width() {
+        // Prefix followed by an all-one payload; trailing zeroes are byte padding.
+        let cases: &[(&[u8], u64, usize)] = &[
+            (&[0x00], 0, 1),
+            (&[0xb8], 7, 5),
+            (&[0xdf, 0x80], 63, 9),
+            (&[0xef, 0xf8], 511, 13),
+            (&[0xf7, 0xff, 0x80], 4095, 17),
+            (&[0xfb, 0xff, 0xff], 262143, 24),
+            (&[0xfd, 0xff, 0xff, 0xff], 33554431, 32),
+            (
+                &[0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+                72057594037927935,
+                64,
+            ),
+            (&[0xff; 9], u64::MAX, 72),
+        ];
+        for &(bytes, expected, consumed) in cases {
+            let mut bits = Bits::new(bytes);
+            let width = bits.varbit_width().unwrap();
+            assert_eq!(bits.read(width).unwrap(), expected);
+            assert_eq!(bits.remaining_bits(), bytes.len() * 8 - consumed);
+            assert_eq!(
+                Bits::new(bytes).varbit_int().unwrap(),
+                if expected == 0 { 0 } else { -1 }
+            );
+        }
+    }
+
+    #[test]
+    fn signed_varbit_midpoints_are_positive_in_every_short_bucket() {
+        // The exact midpoint is positive; the next bit pattern is the negative minimum.
+        let cases: &[(&[u8], &[u8], i64, i64)] = &[
+            (&[0xa0], &[0xa8], 4, -3),
+            (&[0xd0, 0x00], &[0xd0, 0x80], 32, -31),
+            (&[0xe8, 0x00], &[0xe8, 0x08], 256, -255),
+            (&[0xf4, 0x00, 0x00], &[0xf4, 0x00, 0x80], 2048, -2047),
+            (&[0xfa, 0x00, 0x00], &[0xfa, 0x00, 0x01], 131072, -131071),
+            (
+                &[0xfd, 0x00, 0x00, 0x00],
+                &[0xfd, 0x00, 0x00, 0x01],
+                16777216,
+                -16777215,
+            ),
+            (
+                &[0xfe, 0x80, 0, 0, 0, 0, 0, 0],
+                &[0xfe, 0x80, 0, 0, 0, 0, 0, 1],
+                36028797018963968,
+                -36028797018963967,
+            ),
+        ];
+        for &(positive, negative, maximum, minimum) in cases {
+            assert_eq!(Bits::new(positive).varbit_int().unwrap(), maximum);
+            assert_eq!(Bits::new(negative).varbit_int().unwrap(), minimum);
+        }
+    }
+
+    #[test]
+    fn varbit_payload_truncation_is_an_error_at_every_longer_width() {
+        for bytes in [
+            &[0xc0][..],
+            &[0xe0],
+            &[0xf0, 0],
+            &[0xf8, 0],
+            &[0xfc, 0, 0],
+            &[0xfe, 0, 0, 0, 0, 0, 0],
+            &[0xff, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            assert!(matches!(
+                (Bits::new(bytes).varbit_int())
+                    .as_ref()
+                    .map_err(|e| e.kind()),
+                Err(ErrorKind::UnexpectedEof)
+            ));
+        }
+    }
+
+    #[test]
     fn unaligned_reads_and_bounds() {
         let mut bits = Bits::new(&[0b10110101, 0b11001100]);
         assert_eq!(bits.read(3).unwrap(), 5);
@@ -426,5 +547,125 @@ mod tests {
         assert_eq!(bits.remaining_bits(), 6);
         assert!(bits.read(7).is_err());
         assert!(Bits::new(&[0; 9]).read(65).is_err());
+    }
+
+    #[test]
+    fn asymmetric_varbits_and_full_width() {
+        assert_eq!(Bits::new(&[0b10100000]).varbit_int().unwrap(), 4);
+        assert_eq!(Bits::new(&[0b10101000]).varbit_int().unwrap(), -3);
+        let mut encoded = vec![255];
+        encoded.extend(i64::MIN.to_be_bytes());
+        assert_eq!(Bits::new(&encoded).varbit_int().unwrap(), i64::MIN);
+        assert_eq!(Bits::new(&[0]).varbit_int().unwrap(), 0);
+    }
+
+    // Encodes `value` like Go's putVarbitInt, as a list of bits.
+    fn varbit_int_bits(value: i64) -> Vec<bool> {
+        let (ones, width): (usize, u32) = match value {
+            0 => (0, 0),
+            -3..=4 => (1, 3),
+            -31..=32 => (2, 6),
+            -255..=256 => (3, 9),
+            -2047..=2048 => (4, 12),
+            -131071..=131072 => (5, 18),
+            -16777215..=16777216 => (6, 25),
+            -36028797018963967..=36028797018963968 => (7, 56),
+            _ => (8, 64),
+        };
+        // Up to eight one bits, ended by a zero unless there are eight.
+        let mut bits = vec![true; ones];
+        if ones < 8 {
+            bits.push(false);
+        }
+        let encoded = if width == 64 {
+            value as u64
+        } else {
+            (value as u64) & ((1u64 << width) - 1)
+        };
+        bits.extend((0..width).rev().map(|bit| (encoded >> bit) & 1 == 1));
+        bits
+    }
+
+    #[test]
+    fn varbit_sequences_match_the_encoder_at_every_buffer_fill_level() {
+        // Every bucket's extremes, read after leading fields that leave every
+        // possible number of bits in the buffer, so both refill thresholds and
+        // the tail path are exercised.
+        let values = [
+            0i64,
+            1,
+            -3,
+            4,
+            -31,
+            32,
+            -255,
+            256,
+            -2047,
+            2048,
+            -131071,
+            131072,
+            -16777215,
+            16777216,
+            -36028797018963967,
+            36028797018963968,
+            i64::MIN,
+            i64::MAX,
+        ];
+        for lead in 0..64u8 {
+            for padding in [0usize, 16] {
+                let mut stream = vec![true; usize::from(lead)];
+                for value in values {
+                    stream.extend(varbit_int_bits(value));
+                }
+                stream.extend(std::iter::repeat_n(false, padding));
+                let mut bytes = vec![0u8; stream.len().div_ceil(8)];
+                for (i, bit) in stream.iter().enumerate() {
+                    bytes[i / 8] |= u8::from(*bit) << (7 - i % 8);
+                }
+                let mut bits = Bits::new(&bytes);
+                if lead > 0 {
+                    bits.read(lead).unwrap();
+                }
+                let mut position = usize::from(lead);
+                for value in values {
+                    assert_eq!(
+                        bits.varbit_int().unwrap(),
+                        value,
+                        "lead {lead} padding {padding}"
+                    );
+                    position += varbit_int_bits(value).len();
+                    assert_eq!(bits.remaining_bits(), bytes.len() * 8 - position);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn varbit_prefix_fast_path_matches_bitwise_reads() {
+        // Padding past eight bytes takes the single-load path; short input does not.
+        for offset in 0..8u8 {
+            for ones in 0..=8usize {
+                let mut bits = vec![false; usize::from(offset)];
+                bits.extend(std::iter::repeat_n(true, ones));
+                bits.extend([false, true, false, true]);
+                let mut bytes = vec![0u8; bits.len().div_ceil(8)];
+                for (i, bit) in bits.iter().enumerate() {
+                    bytes[i / 8] |= u8::from(*bit) << (7 - i % 8);
+                }
+                let mut short = Bits::new(&bytes);
+                short.read(offset).unwrap();
+                let expected = short.read_varbit_width_slow();
+                let mut padded_bytes = bytes.clone();
+                padded_bytes.extend([0u8; 9]);
+                let mut padded = Bits::new(&padded_bytes);
+                padded.read(offset).unwrap();
+                assert_eq!(padded.varbit_width().unwrap(), expected.unwrap());
+                assert_eq!(
+                    padded.remaining_bits() - 72,
+                    short.remaining_bits(),
+                    "offset {offset} ones {ones}"
+                );
+            }
+        }
     }
 }

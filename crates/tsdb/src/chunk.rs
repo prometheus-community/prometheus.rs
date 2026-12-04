@@ -1,12 +1,12 @@
 use crate::ErrorKind;
 use std::{borrow::Cow, iter::FusedIterator};
 
-use crate::{Result, Sample, SampleValue, XorSamples};
+use crate::{Result, Sample, SampleValue, Xor2Samples, XorSamples};
 
 /// A fallible iterator over any supported Prometheus chunk payload.
 ///
-/// Accepts encoding tag 1 (XOR). The payload includes its sample-count
-/// header, but excludes segment framing and CRC32C.
+/// Accepts encoding tags 1 (XOR) and 4 (XOR2). The payload includes its
+/// sample-count header, but excludes segment framing and CRC32C.
 #[derive(Clone, Debug)]
 pub struct ChunkSamples<'a> {
     decoder: Decoder<'a>,
@@ -16,6 +16,7 @@ pub struct ChunkSamples<'a> {
 #[derive(Clone, Debug)]
 enum Decoder<'a> {
     Xor(XorSamples<'a>),
+    Xor2(Xor2Samples<'a>),
 }
 
 impl<'a> ChunkSamples<'a> {
@@ -27,6 +28,7 @@ impl<'a> ChunkSamples<'a> {
     fn from_storage(encoding: u8, data: Cow<'a, [u8]>, offset: usize) -> Result<Self> {
         let decoder = match encoding {
             1 => Decoder::Xor(XorSamples::from_storage(data, offset)?),
+            4 => Decoder::Xor2(Xor2Samples::from_storage(data, offset)?),
             other => return Err(ErrorKind::UnsupportedEncoding(other).into()),
         };
         Ok(Self { decoder })
@@ -37,6 +39,7 @@ impl<'a> ChunkSamples<'a> {
     pub fn into_owned(self) -> ChunkSamples<'static> {
         let decoder = match self.decoder {
             Decoder::Xor(it) => Decoder::Xor(it.into_owned()),
+            Decoder::Xor2(it) => Decoder::Xor2(it.into_owned()),
         };
         ChunkSamples { decoder }
     }
@@ -49,12 +52,14 @@ impl Iterator for ChunkSamples<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.decoder {
             Decoder::Xor(it) => Some(it.next()?.map(|sample| sample.map(SampleValue::Float))),
+            Decoder::Xor2(it) => Some(it.next()?.map(|sample| sample.map(SampleValue::Float))),
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         match &self.decoder {
             Decoder::Xor(it) => it.size_hint(),
+            Decoder::Xor2(it) => it.size_hint(),
         }
     }
 }
@@ -75,7 +80,7 @@ impl<'a> EncodedChunk<'a> {
     /// Encode up to 65,535 scalar samples in nondecreasing timestamp order.
     ///
     /// Equal timestamps and exact floating-point bits are retained. XOR ignores
-    /// start timestamps. An empty input produces an empty chunk. Reversed
+    /// start timestamps; XOR2 stores them, treating zero as unknown. An empty input produces an empty chunk. Reversed
     /// timestamps and excess samples return errors without producing a partial
     /// chunk.
     pub fn from_float_samples(
@@ -85,6 +90,7 @@ impl<'a> EncodedChunk<'a> {
         let bytes = crate::scalar_chunk::encode(encoding, samples)?;
         let tag = match encoding {
             crate::FloatChunkEncoding::Xor => 1,
+            crate::FloatChunkEncoding::Xor2 => 4,
         };
         EncodedChunk::from_bytes(tag, bytes)
     }
@@ -103,6 +109,7 @@ impl<'a> EncodedChunk<'a> {
     fn from_storage(encoding: u8, data: Cow<'a, [u8]>, offset: usize) -> Result<Self> {
         let header_length = match encoding {
             1 => 2,
+            4 => 3,
             other => return Err(ErrorKind::UnsupportedEncoding(other).into()),
         };
         data.get(offset..)

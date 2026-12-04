@@ -7,12 +7,9 @@ Do not edit them by hand.
 
 | Fixture | Generator | Used by |
 | --- | --- | --- |
-| `codec-edges.json` | `generate-codec-edge-fixtures.go` | `src/xor.rs` unit tests |
+| `codec-edges.json` | `generate-codec-edge-fixtures.go` | `src/xor.rs` and `src/xor2.rs` unit tests |
 | `scalar-encoding.json.zst` | `generate-scalar-encoding-fixtures.go` ([details](SCALAR-ENCODING.md)) | `tests/scalar_encoding.rs` |
 | `scalar-replay/sizes.json.zst` | `generate-scalar-replay-fixtures.go`, not imported yet | `src/scalar_chunk.rs` unit tests, and input of `generate-scalar-encoding-fixtures.go` |
-
-The fixtures also hold XOR2 (encoding 4) cases. The tests skip them until the
-XOR2 codec lands.
 
 ## Compressed JSON
 

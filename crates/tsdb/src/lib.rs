@@ -1,9 +1,10 @@
 //! Prometheus TSDB data in native Rust types and iterators.
 //!
-//! This first version encodes and decodes classic XOR float chunks (encoding
-//! tag 1) byte for byte like Prometheus. [`EncodedChunk`] holds one chunk
-//! payload, [`ChunkSamples`] decodes any supported payload and
-//! [`XorSamples`] decodes XOR without dispatch. Other chunk encodings, blocks,
+//! This version encodes and decodes float chunks byte for byte like
+//! Prometheus: classic XOR (encoding tag 1) and XOR2 (tag 4), which also
+//! stores start timestamps. [`EncodedChunk`] holds one chunk payload,
+//! [`ChunkSamples`] decodes any supported payload, and [`XorSamples`] and
+//! [`Xor2Samples`] decode one encoding without dispatch. Other chunk encodings, blocks,
 //! the WAL and the head are added separately.
 //!
 //! ```
@@ -29,13 +30,16 @@ mod encode;
 mod error;
 mod sample;
 mod scalar_chunk;
+mod st;
 mod xor;
+mod xor2;
 
 pub use chunk::{ChunkSamples, EncodedChunk};
 pub use error::{Error, ErrorKind, Result};
 pub use sample::{Sample, SampleValue};
 pub use scalar_chunk::FloatChunkEncoding;
 pub use xor::XorSamples;
+pub use xor2::Xor2Samples;
 
 #[cfg(test)]
 #[path = "../tests/support/zst.rs"]
