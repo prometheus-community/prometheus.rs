@@ -1,0 +1,11 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "generated": "2026-11-10",
+  "cases": 4032,
+  "known_differences": 0,
+  "sha256": {
+    "tools/generate-search-fixtures.go": "23506acf3308b781905ae38c1053e4b148511fb67f4895e8532b8788a8c5efd0",
+    "testdata/tsdb/search.json": "504a24bb15e7f767fb1f932b1913a494ac4d905b5dcd16ec8f52715e5dca7740",
+    "testdata/tsdb/SEARCH.md": "d1b33d5e2315ade9d61ed38ca5fbdd7e53c6f0947ec9b0eff3143ef8851538a2"
+  }
+}

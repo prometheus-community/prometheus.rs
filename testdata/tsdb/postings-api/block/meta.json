@@ -1,0 +1,17 @@
+{
+	"compaction": {
+		"level": 1,
+		"sources": [
+			"00000000000000000000000004"
+		]
+	},
+	"maxTime": 11,
+	"minTime": 10,
+	"stats": {
+		"numChunks": 12,
+		"numSamples": 12,
+		"numSeries": 12
+	},
+	"ulid": "00000000000000000000000004",
+	"version": 1
+}

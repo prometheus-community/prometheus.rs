@@ -1,0 +1,12 @@
+{
+  "maxTime": 21,
+  "minTime": 0,
+  "stats": {
+    "numChunks": 6,
+    "numSamples": 17,
+    "numSeries": 6,
+    "numTombstones": 2
+  },
+  "ulid": "00000000000000000000000003",
+  "version": 1
+}

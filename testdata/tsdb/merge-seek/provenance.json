@@ -1,0 +1,77 @@
+{
+  "date": "2026-11-16",
+  "prometheus_revision": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "go_version": "go1.26.11 linux/amd64",
+  "generator_command": "go run /path/to/tsdb.rs/tools/generate-merge-seek-fixtures.go /tmp/merge-seek",
+  "compress_command": "zstd -19 /tmp/merge-seek/cases.jsonl -o cases.jsonl.zst",
+  "independent_runs_byte_identical": true,
+  "compressed_round_trip_verified": true,
+  "raw_sha256": {
+    "cases": "88b256330dde008586595d85009d1dba9b1c2b6d8452ba388c66678466518c6d"
+  },
+  "repeat_raw_sha256": {
+    "cases": "88b256330dde008586595d85009d1dba9b1c2b6d8452ba388c66678466518c6d"
+  },
+  "counts": {
+    "cases": 1474,
+    "head_cases": 239,
+    "cases_with_reversed": 1289,
+    "policies": 2948,
+    "opener_checks": 4183,
+    "queries": 47168,
+    "series": 127944,
+    "samples": 1032410,
+    "ops": 13690008,
+    "consuming_seeks": 5501592,
+    "op_samples": 7008861,
+    "layouts": 4,
+    "block_pool_intervals": 14,
+    "block_sequences": 211,
+    "head_sequences": 15,
+    "windows": 8,
+    "op_sequences": 11
+  },
+  "mutation_checks": {
+    "block_consuming_seek": {
+      "change": "src/sample_merge.rs: Some(t) if positioned => samples.seek(t)",
+      "failed_opener_checks": 264,
+      "failed_cases": 93
+    },
+    "head_advance": {
+      "change": "src/sample_merge.rs: seek.filter(|_| positioned && false)",
+      "failed_opener_checks": 15,
+      "failed_cases": 15
+    },
+    "note": "Run on a copy of the repository with the buffered backend; the real src/ was not modified."
+  },
+  "sha256": {
+    "tools/generate-merge-seek-fixtures.go": "d420f34a25f6e511ceebae46e68558e85590555a3f1aa7ca22553278133686d2",
+    "tests/merge_seek.rs": "7b24791ec835fb36716736a399cc4bc39d7fdb22b2642bf78e972b7228614e98",
+    "tests/support/chunk_encoding.rs": "29129b778f785c0575856cc3b6e62fd630d294a3fa89eebe34c3d278df0f3872",
+    "testdata/tsdb/merge-seek/cases.jsonl.zst": "44e1484ddde9393ba30395167c53b655294e9f4ababc18bd60d5db96e21070a6",
+    "testdata/tsdb/merge-seek/README.md": "daaf22bc8d041ec0fd94ed1fa1d5a57eacb6e2db793fe6966bd8c5390b4e2f39"
+  },
+  "prometheus_sha256": {
+    "storage/merge.go": "8591dce77b14e25a40d3e3e89e0c66ebd725f471b87437d414e01b31ef6b4b68",
+    "tsdb/querier.go": "0d946b878a09e1b441bbf38076c9786b80d78a27a17e3b4a60f0e247da2ccb18",
+    "tsdb/tombstones/tombstones.go": "19c94713c451bec1a863578ca1369868eef14bbe9c0af7508d998982738e9f44",
+    "tsdb/head_read.go": "87d4be4a728c42ddfbc2896b119a5b183bcf803b80a0e995d869f51182e0a796",
+    "tsdb/head_wal.go": "a8d4012825428e5ede12fbdec96589f7ccc2896e8db0f6e585ca76f95f201fa3",
+    "tsdb/db.go": "ec6c5421c56bf9dc318c218133640888778fe4c8380c1cb1adac5a8670722532",
+    "tsdb/block.go": "6c3080cf8e5af17136f8702ef92146f63b5e4c118957f6545b0f90237830527c"
+  },
+  "notes": [
+    "Inputs are written by actual Go index, chunk, tombstone and wlog writers; files are stored as hex without trailing zero bytes.",
+    "MemTombstones iterates a map, so the generator writes tombstone records in reference order through tombstones.WriteFile.",
+    "read-only reopens OpenDBReadOnly per query; db uses tsdb.Open on a disposable copy with compactions disabled.",
+    "Counts are per Rust backend (buffered and mmap). Each consuming seek is Go Next followed by Seek on the merged iterator.",
+    "No Go open, query or iteration errors occurred.",
+    "Relevant tracked Go source files have no worktree diff. Unrelated untracked Go test files do not participate in go run."
+  ],
+  "validation": {
+    "rust_toolchain": "1.99.1",
+    "default_features": "cargo test --test merge_seek: 1 passed (419.9 s debug)",
+    "all_features": "cargo test --all-features --test merge_seek: 2 passed (421.3 s debug); clippy --all-targets --all-features -D warnings clean; rustfmt --check and gofmt -l clean",
+    "note": "Run against the working tree including the concurrent src/ positioned-seek fix; src hashes are not pinned here."
+  }
+}

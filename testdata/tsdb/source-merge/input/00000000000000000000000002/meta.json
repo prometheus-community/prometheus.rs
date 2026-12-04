@@ -1,0 +1,20 @@
+{
+  "compaction": {
+    "hints": [
+      "from-out-of-order"
+    ],
+    "level": 1,
+    "sources": [
+      "00000000000000000000000002"
+    ]
+  },
+  "maxTime": 241,
+  "minTime": -90,
+  "stats": {
+    "numChunks": 28,
+    "numSamples": 98,
+    "numSeries": 14
+  },
+  "ulid": "00000000000000000000000002",
+  "version": 1
+}

@@ -1,0 +1,12 @@
+{
+  "compaction": {
+    "hints": null,
+    "parents": null,
+    "sources": null
+  },
+  "maxTime": 9223372036854775807,
+  "minTime": -9223372036854775808,
+  "stats": null,
+  "ulid": "00000000000000000000000001",
+  "version": 1
+}

@@ -1,0 +1,587 @@
+{
+  "queries": [
+    {
+      "case": "deletable-parent",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "deletable-parent",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "deletable-parent",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "missing-wal",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "missing-wal",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "missing-wal",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "wal-cutoff",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "wal-cutoff",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": [
+        [
+          150,
+          150
+        ]
+      ]
+    },
+    {
+      "case": "wal-cutoff",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": [
+        [
+          150,
+          150
+        ],
+        [
+          200,
+          200
+        ]
+      ]
+    },
+    {
+      "case": "empty-wal",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "empty-wal",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "empty-wal",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "bad-wal",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "bad-wal",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "bad-wal",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-zero",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-zero",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-zero",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-short",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-short",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-short",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-zero-sequence",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-zero-sequence",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-zero-sequence",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-magic",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-magic",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-magic",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-version",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-version",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-version",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-reserved",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-reserved",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-reserved",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-gap",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-gap",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-gap",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": true,
+      "tail": []
+    },
+    {
+      "case": "head-last-zero",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-last-zero",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-last-zero",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-alias",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-alias",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-alias",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-alias-directory",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-alias-directory",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-alias-directory",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-overflow",
+      "read_only": true,
+      "end_inclusive": 149,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-overflow",
+      "read_only": true,
+      "end_inclusive": 150,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    },
+    {
+      "case": "head-overflow",
+      "read_only": true,
+      "end_inclusive": 201,
+      "blocks": [
+        "00000000000000000000000001",
+        "00000000000000000000000002"
+      ],
+      "query_error": false,
+      "tail": []
+    }
+  ],
+  "last_ids": [
+    {
+      "entries": [],
+      "id": "",
+      "error": true
+    },
+    {
+      "entries": [
+        "00000000000000000000000001"
+      ],
+      "id": "",
+      "error": true
+    },
+    {
+      "entries": [
+        "0000000001000000000000000a",
+        "0000000001000000000000000b",
+        "0000000000000000000000000z",
+        "80000000000000000000000000",
+        "000000000I0000000000000000"
+      ],
+      "id": "0000000001000000000000000a",
+      "error": false
+    },
+    {
+      "entries": [
+        "7ZZZZZZZZZ0000000000000000",
+        "00000000010000000000000000"
+      ],
+      "id": "7ZZZZZZZZZ0000000000000000",
+      "error": false
+    },
+    {
+      "entries": [
+        "01arz3ndektsv4rrffq69g5fav",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+      ],
+      "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "error": false
+    }
+  ]
+}

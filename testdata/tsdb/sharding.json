@@ -1,0 +1,8290 @@
+{
+  "hashes": [
+    {
+      "labels": {},
+      "hash": "ef46db3751d8e999"
+    },
+    {
+      "labels": {
+        "hello": "world"
+      },
+      "hash": "347c8ee7a9e29708"
+    },
+    {
+      "labels": {
+        "__name__": "metric",
+        "label": "value"
+      },
+      "hash": "cbab40540f26097d"
+    },
+    {
+      "labels": {
+        "a": "",
+        "b": "東京\u0000\n",
+        "é": "🙂"
+      },
+      "hash": "404ee0b54f0826a4"
+    },
+    {
+      "labels": {
+        "a": "x",
+        "b": "end"
+      },
+      "hash": "7615f3b805652a2c"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxx",
+        "b": "end"
+      },
+      "hash": "13a8224259360bdb"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxx",
+        "b": "end"
+      },
+      "hash": "84adb9e9ee697cca"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "654bf8fa752901f6"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "285f989399d6399c"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "ab86b23ac1a37dcb"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "987acfe9783e33a9"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "b6f734980d96ee41"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "9c0f6a3c81c08f75"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "059204dd0128ecb6"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "abbdeb7005c26570"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "005e8e73d63eb090"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "ab57df27f688daf3"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "9da0139314535611"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "c4fc4d1ad99af430"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "828f14387bd838bd"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "e06aa91467433214"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "5b1a0ad393850b02"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "4501a78e77926c64"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "6380f2d7f5b7206e"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "b380d121f0e966fc"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "8987155b543fa92a"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "f5e0a044f2c40275"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "e13e0e7cf3861e9f"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "f84892495b42b406"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "b1fa9f46044bf06e"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "805644e2f6fd1c10"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "1016c44cdc768f3b"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "6bfad4f8d12c9f78"
+    },
+    {
+      "labels": {
+        "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "b": "end"
+      },
+      "hash": "490f0013e58e6b85"
+    },
+    {
+      "labels": {
+        "__name__": "query_metric",
+        "deleted_only": "yes",
+        "id": "deleted",
+        "opt": "gone"
+      },
+      "hash": "a70400ff7a6c3d15"
+    },
+    {
+      "labels": {
+        "__name__": "query_metric",
+        "id": "empty",
+        "opt": ""
+      },
+      "hash": "aa3b009ad127370a"
+    },
+    {
+      "labels": {
+        "__name__": "query_metric",
+        "id": "missing"
+      },
+      "hash": "5a56347ead2af833"
+    },
+    {
+      "labels": {
+        "__name__": "query_metric",
+        "id": "newline",
+        "opt": "line\nbreak"
+      },
+      "hash": "9328a09ae6b32e8b"
+    },
+    {
+      "labels": {
+        "__name__": "query_metric",
+        "id": "unicode",
+        "opt": "東京",
+        "region": "eu"
+      },
+      "hash": "cb979dbada3e2107"
+    },
+    {
+      "labels": {
+        "__name__": "query_metric",
+        "id": "value",
+        "opt": "prod"
+      },
+      "hash": "8794be68cb9396d1"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "4",
+        "mode": "absent"
+      },
+      "hash": "02a275d0c31a4aea"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "4",
+        "mode": "initial"
+      },
+      "hash": "5bfe1f8c1568391c"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "4",
+        "mode": "known_unknown"
+      },
+      "hash": "4ce753df145340f4"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "4",
+        "mode": "late"
+      },
+      "hash": "b8c2449cf4696218"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "5",
+        "mode": "absent"
+      },
+      "hash": "1d6bb7281aad1acd"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "5",
+        "mode": "initial"
+      },
+      "hash": "7f6793437f7ff388"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "5",
+        "mode": "known_unknown"
+      },
+      "hash": "7bc7d7dd467f3668"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "5",
+        "mode": "late"
+      },
+      "hash": "be35c47389c82a28"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "6",
+        "mode": "absent"
+      },
+      "hash": "76cc2a572de72568"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "6",
+        "mode": "initial"
+      },
+      "hash": "db783206d6254572"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "6",
+        "mode": "known_unknown"
+      },
+      "hash": "d6fa69cc4f18d7ab"
+    },
+    {
+      "labels": {
+        "__name__": "long_start_timestamps",
+        "encoding": "6",
+        "mode": "late"
+      },
+      "hash": "2aa498138d00287c"
+    },
+    {
+      "labels": {
+        "__name__": "mixed_encodings",
+        "city": "Zürich",
+        "zone": "東京"
+      },
+      "hash": "9e55c74fabc1ca11"
+    },
+    {
+      "labels": {
+        "bar": "0"
+      },
+      "hash": "8225cbd39dcd8121"
+    },
+    {
+      "labels": {
+        "bar": "1"
+      },
+      "hash": "d456eb1f4d1f51cc"
+    },
+    {
+      "labels": {
+        "bar": "10"
+      },
+      "hash": "b9f7b45142058934"
+    },
+    {
+      "labels": {
+        "bar": "11"
+      },
+      "hash": "7a4499a0b9cd8966"
+    },
+    {
+      "labels": {
+        "bar": "12"
+      },
+      "hash": "875108bb8fd436b3"
+    },
+    {
+      "labels": {
+        "bar": "13"
+      },
+      "hash": "ff68bac48892d52c"
+    },
+    {
+      "labels": {
+        "bar": "14"
+      },
+      "hash": "e645b2fa201ea03c"
+    },
+    {
+      "labels": {
+        "bar": "15"
+      },
+      "hash": "098165b9e52bf457"
+    },
+    {
+      "labels": {
+        "bar": "16"
+      },
+      "hash": "fca260b6d7655443"
+    },
+    {
+      "labels": {
+        "bar": "17"
+      },
+      "hash": "4f0eabc20de9ec3a"
+    },
+    {
+      "labels": {
+        "bar": "18"
+      },
+      "hash": "5d93aed4f18b9756"
+    },
+    {
+      "labels": {
+        "bar": "19"
+      },
+      "hash": "dbcac7c610c175c4"
+    },
+    {
+      "labels": {
+        "bar": "2"
+      },
+      "hash": "2fe5368e5d61ce08"
+    },
+    {
+      "labels": {
+        "bar": "20"
+      },
+      "hash": "6e1d59bca1931d08"
+    },
+    {
+      "labels": {
+        "bar": "21"
+      },
+      "hash": "0c0575d615abb0f5"
+    },
+    {
+      "labels": {
+        "bar": "22"
+      },
+      "hash": "630de8b93ca47c76"
+    },
+    {
+      "labels": {
+        "bar": "23"
+      },
+      "hash": "dcef7eb40f300ee6"
+    },
+    {
+      "labels": {
+        "bar": "24"
+      },
+      "hash": "784144ff1aa2273d"
+    },
+    {
+      "labels": {
+        "bar": "25"
+      },
+      "hash": "57cdf492d756a7de"
+    },
+    {
+      "labels": {
+        "bar": "26"
+      },
+      "hash": "b005f6830ead5748"
+    },
+    {
+      "labels": {
+        "bar": "27"
+      },
+      "hash": "981a1ec66957b04a"
+    },
+    {
+      "labels": {
+        "bar": "28"
+      },
+      "hash": "82b5ea05d84bd1c0"
+    },
+    {
+      "labels": {
+        "bar": "29"
+      },
+      "hash": "f97a432509cae0b6"
+    },
+    {
+      "labels": {
+        "bar": "3"
+      },
+      "hash": "e22c92975e398c73"
+    },
+    {
+      "labels": {
+        "bar": "30"
+      },
+      "hash": "569f9f666951646c"
+    },
+    {
+      "labels": {
+        "bar": "31"
+      },
+      "hash": "cb376af419e8947b"
+    },
+    {
+      "labels": {
+        "bar": "32"
+      },
+      "hash": "fea742fdc8a6804f"
+    },
+    {
+      "labels": {
+        "bar": "33"
+      },
+      "hash": "8d38c077c21ade6e"
+    },
+    {
+      "labels": {
+        "bar": "34"
+      },
+      "hash": "d150c6d6f98b3b5c"
+    },
+    {
+      "labels": {
+        "bar": "35"
+      },
+      "hash": "5940ec948720e8a8"
+    },
+    {
+      "labels": {
+        "bar": "36"
+      },
+      "hash": "d956b0a66ab448e5"
+    },
+    {
+      "labels": {
+        "bar": "37"
+      },
+      "hash": "0852726fc06bf409"
+    },
+    {
+      "labels": {
+        "bar": "38"
+      },
+      "hash": "4a77231f1dc921c1"
+    },
+    {
+      "labels": {
+        "bar": "39"
+      },
+      "hash": "3e318e5ce4e1a37f"
+    },
+    {
+      "labels": {
+        "bar": "4"
+      },
+      "hash": "46c1d57b9ca7aeb4"
+    },
+    {
+      "labels": {
+        "bar": "40"
+      },
+      "hash": "ac8a4e01ce6feb76"
+    },
+    {
+      "labels": {
+        "bar": "41"
+      },
+      "hash": "78b6a7354a4f93cf"
+    },
+    {
+      "labels": {
+        "bar": "42"
+      },
+      "hash": "13e8af1f6d7e2eef"
+    },
+    {
+      "labels": {
+        "bar": "43"
+      },
+      "hash": "32c8106578304061"
+    },
+    {
+      "labels": {
+        "bar": "44"
+      },
+      "hash": "4fbf2cbf2ab0bc6c"
+    },
+    {
+      "labels": {
+        "bar": "45"
+      },
+      "hash": "d9bb57fb9f602cb8"
+    },
+    {
+      "labels": {
+        "bar": "46"
+      },
+      "hash": "d27531e09aa19238"
+    },
+    {
+      "labels": {
+        "bar": "47"
+      },
+      "hash": "8249601e435e7d5d"
+    },
+    {
+      "labels": {
+        "bar": "48"
+      },
+      "hash": "840e0e58ba2bcd95"
+    },
+    {
+      "labels": {
+        "bar": "49"
+      },
+      "hash": "f1530a867878e54c"
+    },
+    {
+      "labels": {
+        "bar": "5"
+      },
+      "hash": "984bc7c2af3849e0"
+    },
+    {
+      "labels": {
+        "bar": "50"
+      },
+      "hash": "9fa38c7e5caad656"
+    },
+    {
+      "labels": {
+        "bar": "51"
+      },
+      "hash": "64114e0c2cf97c37"
+    },
+    {
+      "labels": {
+        "bar": "52"
+      },
+      "hash": "6f422bbb45553407"
+    },
+    {
+      "labels": {
+        "bar": "53"
+      },
+      "hash": "210440b64570bc14"
+    },
+    {
+      "labels": {
+        "bar": "54"
+      },
+      "hash": "23827ad6004d202a"
+    },
+    {
+      "labels": {
+        "bar": "55"
+      },
+      "hash": "3ee8599e6cbad31b"
+    },
+    {
+      "labels": {
+        "bar": "56"
+      },
+      "hash": "a9fe69c5947d485f"
+    },
+    {
+      "labels": {
+        "bar": "57"
+      },
+      "hash": "399f266bcd509b41"
+    },
+    {
+      "labels": {
+        "bar": "58"
+      },
+      "hash": "2faeea4154451c21"
+    },
+    {
+      "labels": {
+        "bar": "59"
+      },
+      "hash": "73c71a83c2c04877"
+    },
+    {
+      "labels": {
+        "bar": "6"
+      },
+      "hash": "c95bb5f9ea433c3d"
+    },
+    {
+      "labels": {
+        "bar": "60"
+      },
+      "hash": "40019a9b671058df"
+    },
+    {
+      "labels": {
+        "bar": "61"
+      },
+      "hash": "c28dab1b379f0512"
+    },
+    {
+      "labels": {
+        "bar": "62"
+      },
+      "hash": "c746978fbce27cea"
+    },
+    {
+      "labels": {
+        "bar": "63"
+      },
+      "hash": "8997a72c7b5eb47a"
+    },
+    {
+      "labels": {
+        "bar": "64"
+      },
+      "hash": "c316d1728378ad8b"
+    },
+    {
+      "labels": {
+        "bar": "65"
+      },
+      "hash": "8511ca41db8ddd7f"
+    },
+    {
+      "labels": {
+        "bar": "66"
+      },
+      "hash": "f8cecff60365940b"
+    },
+    {
+      "labels": {
+        "bar": "67"
+      },
+      "hash": "0c6f21a0673ce1b9"
+    },
+    {
+      "labels": {
+        "bar": "68"
+      },
+      "hash": "ec671345fb0b29d3"
+    },
+    {
+      "labels": {
+        "bar": "69"
+      },
+      "hash": "9b606cabdf1329af"
+    },
+    {
+      "labels": {
+        "bar": "7"
+      },
+      "hash": "f6b44d272a5b35ae"
+    },
+    {
+      "labels": {
+        "bar": "70"
+      },
+      "hash": "912287dd4a6af849"
+    },
+    {
+      "labels": {
+        "bar": "71"
+      },
+      "hash": "b8b0dd057060b842"
+    },
+    {
+      "labels": {
+        "bar": "72"
+      },
+      "hash": "86ecd9f44808f755"
+    },
+    {
+      "labels": {
+        "bar": "73"
+      },
+      "hash": "7028d1b9f8ecea86"
+    },
+    {
+      "labels": {
+        "bar": "74"
+      },
+      "hash": "e8d4cc83ddb31222"
+    },
+    {
+      "labels": {
+        "bar": "75"
+      },
+      "hash": "831747bfcf6b4458"
+    },
+    {
+      "labels": {
+        "bar": "76"
+      },
+      "hash": "21084dadbd7d18aa"
+    },
+    {
+      "labels": {
+        "bar": "77"
+      },
+      "hash": "839eb8482e79cc36"
+    },
+    {
+      "labels": {
+        "bar": "78"
+      },
+      "hash": "10cfad44521d5e5e"
+    },
+    {
+      "labels": {
+        "bar": "79"
+      },
+      "hash": "b4f7b812f2ccb866"
+    },
+    {
+      "labels": {
+        "bar": "8"
+      },
+      "hash": "02751908cb9a7a55"
+    },
+    {
+      "labels": {
+        "bar": "80"
+      },
+      "hash": "aad51e74159cbbd3"
+    },
+    {
+      "labels": {
+        "bar": "81"
+      },
+      "hash": "ecb870df0f2f4950"
+    },
+    {
+      "labels": {
+        "bar": "82"
+      },
+      "hash": "daef1df2158f11a1"
+    },
+    {
+      "labels": {
+        "bar": "83"
+      },
+      "hash": "97aea6608cfc7eda"
+    },
+    {
+      "labels": {
+        "bar": "84"
+      },
+      "hash": "04666bf8bf98620e"
+    },
+    {
+      "labels": {
+        "bar": "85"
+      },
+      "hash": "dd03be40e6b18f02"
+    },
+    {
+      "labels": {
+        "bar": "86"
+      },
+      "hash": "e5a96738d4b03462"
+    },
+    {
+      "labels": {
+        "bar": "87"
+      },
+      "hash": "448bb84e8763a170"
+    },
+    {
+      "labels": {
+        "bar": "88"
+      },
+      "hash": "f60ffe2a3471bf36"
+    },
+    {
+      "labels": {
+        "bar": "89"
+      },
+      "hash": "b9645b3ca412bbea"
+    },
+    {
+      "labels": {
+        "bar": "9"
+      },
+      "hash": "f244cc783a05d1c8"
+    },
+    {
+      "labels": {
+        "bar": "90"
+      },
+      "hash": "a6630b6f37c826c3"
+    },
+    {
+      "labels": {
+        "bar": "91"
+      },
+      "hash": "7016592e54146a9d"
+    },
+    {
+      "labels": {
+        "bar": "92"
+      },
+      "hash": "c53e657d61e22f42"
+    },
+    {
+      "labels": {
+        "bar": "93"
+      },
+      "hash": "a3e692a4249882fb"
+    },
+    {
+      "labels": {
+        "bar": "94"
+      },
+      "hash": "35c44e2dcd8f48a3"
+    },
+    {
+      "labels": {
+        "bar": "95"
+      },
+      "hash": "89f094637291b8a3"
+    },
+    {
+      "labels": {
+        "bar": "96"
+      },
+      "hash": "f0a1bdf85154fe89"
+    },
+    {
+      "labels": {
+        "bar": "97"
+      },
+      "hash": "94e692840eddcbfe"
+    },
+    {
+      "labels": {
+        "bar": "98"
+      },
+      "hash": "dcd15facd2e989e4"
+    },
+    {
+      "labels": {
+        "bar": "99"
+      },
+      "hash": "b239caffac2a1f8b"
+    },
+    {
+      "labels": {
+        "foo": "bar"
+      },
+      "hash": "090eb45def17f924"
+    },
+    {
+      "labels": {
+        "foo": "baz"
+      },
+      "hash": "bfea0ef65d7f4a94"
+    },
+    {
+      "labels": {
+        "__name__": "counter_total",
+        "instance": "localhost:9090"
+      },
+      "hash": "98ace08d954839e6"
+    },
+    {
+      "labels": {
+        "__name__": "special_values",
+        "job": "test"
+      },
+      "hash": "8e4423130023343d"
+    },
+    {
+      "labels": {
+        "__name__": "温度_celsius",
+        "city": "Zürich",
+        "zone": "東京"
+      },
+      "hash": "5d6fdaab3b7eb3cf"
+    },
+    {
+      "labels": {
+        "__name__": "custom_float",
+        "region": "東京"
+      },
+      "hash": "176da01843f9d2bb"
+    },
+    {
+      "labels": {
+        "__name__": "custom_integer",
+        "region": "東京"
+      },
+      "hash": "16565ff651db2181"
+    },
+    {
+      "labels": {
+        "__name__": "float_histogram",
+        "region": "東京"
+      },
+      "hash": "8735e3bcb9509e1f"
+    },
+    {
+      "labels": {
+        "__name__": "integer",
+        "region": "東京"
+      },
+      "hash": "1dd48cdfbc4c9075"
+    },
+    {
+      "labels": {
+        "__name__": "scalar",
+        "region": "東京"
+      },
+      "hash": "2fd81b96213e9ec0"
+    },
+    {
+      "labels": {
+        "__name__": "custom_float",
+        "region": "東京"
+      },
+      "hash": "176da01843f9d2bb"
+    },
+    {
+      "labels": {
+        "__name__": "custom_integer",
+        "region": "東京"
+      },
+      "hash": "16565ff651db2181"
+    },
+    {
+      "labels": {
+        "__name__": "float_histogram",
+        "region": "東京"
+      },
+      "hash": "8735e3bcb9509e1f"
+    },
+    {
+      "labels": {
+        "__name__": "integer",
+        "region": "東京"
+      },
+      "hash": "1dd48cdfbc4c9075"
+    },
+    {
+      "labels": {
+        "__name__": "scalar",
+        "region": "東京"
+      },
+      "hash": "2fd81b96213e9ec0"
+    },
+    {
+      "labels": {
+        "__name__": "aliased",
+        "region": "東京"
+      },
+      "hash": "31468b200a0a8d36"
+    },
+    {
+      "labels": {
+        "__name__": "counter_float",
+        "scenario": "not_reset"
+      },
+      "hash": "e27425d00d7ea806"
+    },
+    {
+      "labels": {
+        "__name__": "counter_float",
+        "scenario": "reset"
+      },
+      "hash": "72d8ac9a6ad6d95b"
+    },
+    {
+      "labels": {
+        "__name__": "counter_float",
+        "scenario": "unknown"
+      },
+      "hash": "8332b3f0471a2490"
+    },
+    {
+      "labels": {
+        "__name__": "counter_integer",
+        "scenario": "not_reset"
+      },
+      "hash": "e2d61108c09984d6"
+    },
+    {
+      "labels": {
+        "__name__": "counter_integer",
+        "scenario": "reset"
+      },
+      "hash": "5ce293d2876a636a"
+    },
+    {
+      "labels": {
+        "__name__": "counter_integer",
+        "scenario": "unknown"
+      },
+      "hash": "6116de48613ec520"
+    },
+    {
+      "labels": {
+        "__name__": "semantic_0"
+      },
+      "hash": "01a74f477c00a403"
+    },
+    {
+      "labels": {
+        "__name__": "semantic_1"
+      },
+      "hash": "94a643579345efbf"
+    },
+    {
+      "labels": {
+        "__name__": "semantic_2"
+      },
+      "hash": "633b7d0ad2009057"
+    },
+    {
+      "labels": {
+        "__name__": "semantic_3"
+      },
+      "hash": "9f5c7ed17a15f1b1"
+    }
+  ],
+  "shards": [
+    {
+      "fixture": "query",
+      "index": 0,
+      "count": 1,
+      "refs": [
+        10,
+        12,
+        13,
+        14,
+        15,
+        17
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "empty",
+            "opt": ""
+          },
+          "timestamps": [
+            0,
+            10,
+            20
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "missing"
+          },
+          "timestamps": [
+            0,
+            20
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "newline",
+            "opt": "line\nbreak"
+          },
+          "timestamps": [
+            0,
+            10,
+            20
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "unicode",
+            "opt": "東京",
+            "region": "eu"
+          },
+          "timestamps": [
+            0,
+            10,
+            20
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "value",
+            "opt": "prod"
+          },
+          "timestamps": [
+            0,
+            20
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "query",
+      "index": 0,
+      "count": 2,
+      "refs": [
+        12
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "empty",
+            "opt": ""
+          },
+          "timestamps": [
+            0,
+            10,
+            20
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "query",
+      "index": 1,
+      "count": 2,
+      "refs": [
+        10,
+        13,
+        14,
+        15,
+        17
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "missing"
+          },
+          "timestamps": [
+            0,
+            20
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "newline",
+            "opt": "line\nbreak"
+          },
+          "timestamps": [
+            0,
+            10,
+            20
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "unicode",
+            "opt": "東京",
+            "region": "eu"
+          },
+          "timestamps": [
+            0,
+            10,
+            20
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "value",
+            "opt": "prod"
+          },
+          "timestamps": [
+            0,
+            20
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "query",
+      "index": 0,
+      "count": 7,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "query",
+      "index": 3,
+      "count": 7,
+      "refs": [
+        12,
+        15
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "empty",
+            "opt": ""
+          },
+          "timestamps": [
+            0,
+            10,
+            20
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "query_metric",
+            "id": "unicode",
+            "opt": "東京",
+            "region": "eu"
+          },
+          "timestamps": [
+            0,
+            10,
+            20
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "query",
+      "index": 6,
+      "count": 7,
+      "refs": [
+        10
+      ],
+      "series": []
+    },
+    {
+      "fixture": "query",
+      "index": 0,
+      "count": 64,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "query",
+      "index": 32,
+      "count": 64,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "query",
+      "index": 63,
+      "count": 64,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "query",
+      "index": 0,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "query",
+      "index": 9223372036854775807,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "query",
+      "index": 18446744073709551614,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "encodings",
+      "index": 0,
+      "count": 1,
+      "refs": [
+        9,
+        11,
+        13,
+        15,
+        17,
+        19,
+        21,
+        23,
+        25,
+        27,
+        29,
+        31,
+        33
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "4",
+            "mode": "absent"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "4",
+            "mode": "initial"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "4",
+            "mode": "known_unknown"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "4",
+            "mode": "late"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "5",
+            "mode": "absent"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "5",
+            "mode": "initial"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "5",
+            "mode": "known_unknown"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "5",
+            "mode": "late"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "6",
+            "mode": "absent"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "6",
+            "mode": "initial"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "6",
+            "mode": "known_unknown"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "6",
+            "mode": "late"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "mixed_encodings",
+            "city": "Zürich",
+            "zone": "東京"
+          },
+          "timestamps": [
+            -1000,
+            -800,
+            -700,
+            0,
+            100,
+            200,
+            300,
+            1000,
+            1200,
+            1300,
+            2000,
+            2100,
+            2200,
+            2300,
+            3000,
+            3200,
+            3300,
+            4000,
+            4200,
+            4300,
+            5000,
+            5100,
+            5200,
+            6000,
+            6100,
+            6200,
+            7000,
+            7100,
+            7200,
+            8000,
+            8100,
+            8200,
+            9000,
+            9100,
+            9200,
+            10000,
+            10100,
+            10200
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "encodings",
+      "index": 0,
+      "count": 2,
+      "refs": [
+        9,
+        11,
+        13,
+        15,
+        19,
+        21,
+        23,
+        25,
+        27,
+        31
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "4",
+            "mode": "absent"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "4",
+            "mode": "initial"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "4",
+            "mode": "known_unknown"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "4",
+            "mode": "late"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "5",
+            "mode": "initial"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "5",
+            "mode": "known_unknown"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "5",
+            "mode": "late"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "6",
+            "mode": "absent"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "6",
+            "mode": "initial"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "6",
+            "mode": "late"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "encodings",
+      "index": 1,
+      "count": 2,
+      "refs": [
+        17,
+        29,
+        33
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "5",
+            "mode": "absent"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "6",
+            "mode": "known_unknown"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "mixed_encodings",
+            "city": "Zürich",
+            "zone": "東京"
+          },
+          "timestamps": [
+            -1000,
+            -800,
+            -700,
+            0,
+            100,
+            200,
+            300,
+            1000,
+            1200,
+            1300,
+            2000,
+            2100,
+            2200,
+            2300,
+            3000,
+            3200,
+            3300,
+            4000,
+            4200,
+            4300,
+            5000,
+            5100,
+            5200,
+            6000,
+            6100,
+            6200,
+            7000,
+            7100,
+            7200,
+            8000,
+            8100,
+            8200,
+            9000,
+            9100,
+            9200,
+            10000,
+            10100,
+            10200
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "encodings",
+      "index": 0,
+      "count": 7,
+      "refs": [
+        29
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "6",
+            "mode": "known_unknown"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "encodings",
+      "index": 3,
+      "count": 7,
+      "refs": [
+        11,
+        21,
+        31
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "4",
+            "mode": "initial"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "5",
+            "mode": "known_unknown"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "6",
+            "mode": "late"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "encodings",
+      "index": 6,
+      "count": 7,
+      "refs": [
+        27,
+        33
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "long_start_timestamps",
+            "encoding": "6",
+            "mode": "initial"
+          },
+          "timestamps": [
+            10000,
+            10100,
+            10200,
+            10300,
+            10400,
+            10500,
+            10600,
+            10700,
+            10800,
+            10900,
+            11000,
+            11100,
+            11200,
+            11300,
+            11400,
+            11500,
+            11600,
+            11700,
+            11800,
+            11900,
+            12000,
+            12100,
+            12200,
+            12300,
+            12400,
+            12500,
+            12600,
+            12700,
+            12800,
+            12900,
+            13000,
+            13100,
+            13200,
+            13300,
+            13400,
+            13500,
+            13600,
+            13700,
+            13800,
+            13900,
+            14000,
+            14100,
+            14200,
+            14300,
+            14400,
+            14500,
+            14600,
+            14700,
+            14800,
+            14900,
+            15000,
+            15100,
+            15200,
+            15300,
+            15400,
+            15500,
+            15600,
+            15700,
+            15800,
+            15900,
+            16000,
+            16100,
+            16200,
+            16300,
+            16400,
+            16500,
+            16600,
+            16700,
+            16800,
+            16900,
+            17000,
+            17100,
+            17200,
+            17300,
+            17400,
+            17500,
+            17600,
+            17700,
+            17800,
+            17900,
+            18000,
+            18100,
+            18200,
+            18300,
+            18400,
+            18500,
+            18600,
+            18700,
+            18800,
+            18900,
+            19000,
+            19100,
+            19200,
+            19300,
+            19400,
+            19500,
+            19600,
+            19700,
+            19800,
+            19900,
+            20000,
+            20100,
+            20200,
+            20300,
+            20400,
+            20500,
+            20600,
+            20700,
+            20800,
+            20900,
+            21000,
+            21100,
+            21200,
+            21300,
+            21400,
+            21500,
+            21600,
+            21700,
+            21800,
+            21900,
+            22000,
+            22100,
+            22200,
+            22300,
+            22400,
+            22500,
+            22600,
+            22700,
+            22800,
+            22900
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "mixed_encodings",
+            "city": "Zürich",
+            "zone": "東京"
+          },
+          "timestamps": [
+            -1000,
+            -800,
+            -700,
+            0,
+            100,
+            200,
+            300,
+            1000,
+            1200,
+            1300,
+            2000,
+            2100,
+            2200,
+            2300,
+            3000,
+            3200,
+            3300,
+            4000,
+            4200,
+            4300,
+            5000,
+            5100,
+            5200,
+            6000,
+            6100,
+            6200,
+            7000,
+            7100,
+            7200,
+            8000,
+            8100,
+            8200,
+            9000,
+            9100,
+            9200,
+            10000,
+            10100,
+            10200
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "encodings",
+      "index": 0,
+      "count": 64,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "encodings",
+      "index": 32,
+      "count": 64,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "encodings",
+      "index": 63,
+      "count": 64,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "encodings",
+      "index": 0,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "encodings",
+      "index": 9223372036854775807,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "encodings",
+      "index": 18446744073709551614,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 0,
+      "count": 1,
+      "refs": [
+        323,
+        336,
+        349,
+        362,
+        375,
+        388,
+        401,
+        414,
+        428,
+        442,
+        456,
+        470,
+        484,
+        498,
+        512,
+        526,
+        540,
+        554,
+        568,
+        582,
+        596,
+        610,
+        624,
+        638,
+        652,
+        666,
+        680,
+        694,
+        708,
+        722,
+        736,
+        750,
+        764,
+        778,
+        792,
+        806,
+        820,
+        834,
+        848,
+        862,
+        876,
+        891,
+        906,
+        921,
+        936,
+        951,
+        966,
+        981,
+        996,
+        1011,
+        1026,
+        1041,
+        1056,
+        1071,
+        1086,
+        1101,
+        1116,
+        1131,
+        1146,
+        1161,
+        1176,
+        1191,
+        1206,
+        1221,
+        1236,
+        1251,
+        1266,
+        1281,
+        1296,
+        1311,
+        1326,
+        1341,
+        1356,
+        1371,
+        1386,
+        1401,
+        1416,
+        1431,
+        1446,
+        1461,
+        1476,
+        1491,
+        1506,
+        1521,
+        1536,
+        1551,
+        1566,
+        1581,
+        1596,
+        1611,
+        1626,
+        1641,
+        1656,
+        1671,
+        1686,
+        1701,
+        1716,
+        1731,
+        1746,
+        1761,
+        1776,
+        1791
+      ],
+      "series": [
+        {
+          "labels": {
+            "bar": "0"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "1"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "10"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "11"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "12"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "13"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "14"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "15"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "16"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "17"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "18"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "19"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "2"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "20"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "21"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "22"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "23"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "24"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "25"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "26"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "27"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "28"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "29"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "3"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "30"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "31"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "32"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "33"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "34"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "35"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "36"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "37"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "38"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "39"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "4"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "40"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "41"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "42"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "43"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "44"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "45"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "46"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "47"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "48"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "49"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "5"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "50"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "51"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "52"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "53"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "54"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "55"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "56"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "57"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "58"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "59"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "6"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "60"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "61"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "62"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "63"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "64"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "65"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "66"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "67"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "68"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "69"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "7"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "70"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "71"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "72"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "73"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "74"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "75"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "76"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "77"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "78"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "79"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "8"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "80"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "81"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "82"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "83"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "84"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "85"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "86"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "87"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "88"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "89"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "9"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "90"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "91"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "92"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "93"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "94"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "95"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "96"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "97"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "98"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "99"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "foo": "bar"
+          },
+          "timestamps": [
+            1
+          ]
+        },
+        {
+          "labels": {
+            "foo": "baz"
+          },
+          "timestamps": [
+            3
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 0,
+      "count": 2,
+      "refs": [
+        336,
+        349,
+        362,
+        388,
+        401,
+        442,
+        456,
+        470,
+        484,
+        498,
+        526,
+        540,
+        568,
+        582,
+        596,
+        610,
+        624,
+        652,
+        694,
+        708,
+        722,
+        792,
+        806,
+        862,
+        876,
+        891,
+        936,
+        951,
+        966,
+        1011,
+        1026,
+        1146,
+        1161,
+        1176,
+        1281,
+        1311,
+        1341,
+        1356,
+        1371,
+        1386,
+        1401,
+        1416,
+        1431,
+        1476,
+        1506,
+        1521,
+        1536,
+        1551,
+        1566,
+        1581,
+        1596,
+        1611,
+        1656,
+        1731,
+        1746,
+        1776,
+        1791
+      ],
+      "series": [
+        {
+          "labels": {
+            "bar": "1"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "10"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "11"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "13"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "14"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "17"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "18"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "19"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "2"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "20"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "22"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "23"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "25"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "26"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "27"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "28"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "29"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "30"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "33"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "34"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "35"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "4"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "40"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "44"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "45"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "46"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "49"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "5"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "50"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "53"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "54"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "61"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "62"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "63"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "7"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "71"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "73"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "74"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "75"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "76"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "77"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "78"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "79"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "81"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "83"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "84"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "85"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "86"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "87"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "88"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "89"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "9"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "92"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "97"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "98"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "foo": "bar"
+          },
+          "timestamps": [
+            1
+          ]
+        },
+        {
+          "labels": {
+            "foo": "baz"
+          },
+          "timestamps": [
+            3
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 1,
+      "count": 2,
+      "refs": [
+        323,
+        375,
+        414,
+        428,
+        512,
+        554,
+        638,
+        666,
+        680,
+        736,
+        750,
+        764,
+        778,
+        820,
+        834,
+        848,
+        906,
+        921,
+        981,
+        996,
+        1041,
+        1056,
+        1071,
+        1086,
+        1101,
+        1116,
+        1131,
+        1191,
+        1206,
+        1221,
+        1236,
+        1251,
+        1266,
+        1296,
+        1326,
+        1446,
+        1461,
+        1491,
+        1626,
+        1641,
+        1671,
+        1686,
+        1701,
+        1716,
+        1761
+      ],
+      "series": [
+        {
+          "labels": {
+            "bar": "0"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "12"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "15"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "16"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "21"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "24"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "3"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "31"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "32"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "36"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "37"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "38"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "39"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "41"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "42"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "43"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "47"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "48"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "51"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "52"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "55"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "56"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "57"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "58"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "59"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "6"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "60"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "64"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "65"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "66"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "67"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "68"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "69"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "70"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "72"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "8"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "80"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "82"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "90"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "91"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "93"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "94"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "95"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "96"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "99"
+          },
+          "timestamps": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 0,
+      "count": 7,
+      "refs": [
+        414,
+        484,
+        554,
+        610,
+        624,
+        722,
+        750,
+        764,
+        921,
+        951,
+        1026,
+        1056,
+        1146,
+        1251,
+        1461,
+        1536,
+        1731
+      ],
+      "series": [
+        {
+          "labels": {
+            "bar": "15"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "2"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "24"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "28"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "29"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "35"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "37"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "38"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "48"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "5"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "54"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "56"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "61"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "68"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "80"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "85"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "97"
+          },
+          "timestamps": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 3,
+      "count": 7,
+      "refs": [
+        362,
+        442,
+        540,
+        906,
+        966,
+        1116,
+        1176,
+        1236,
+        1446,
+        1566,
+        1656,
+        1746,
+        1761
+      ],
+      "series": [
+        {
+          "labels": {
+            "bar": "11"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "17"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "23"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "47"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "50"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "6"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "63"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "67"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "8"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "87"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "92"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "98"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "99"
+          },
+          "timestamps": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 6,
+      "count": 7,
+      "refs": [
+        388,
+        582,
+        680,
+        708,
+        736,
+        792,
+        981,
+        996,
+        1011,
+        1341,
+        1356,
+        1491,
+        1521,
+        1581,
+        1686,
+        1776
+      ],
+      "series": [
+        {
+          "labels": {
+            "bar": "13"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "26"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "32"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "34"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "36"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "4"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "51"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "52"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "53"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "73"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "74"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "82"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "84"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "88"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "94"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "foo": "bar"
+          },
+          "timestamps": [
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 0,
+      "count": 64,
+      "refs": [
+        610
+      ],
+      "series": [
+        {
+          "labels": {
+            "bar": "28"
+          },
+          "timestamps": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 32,
+      "count": 64,
+      "refs": [
+        951
+      ],
+      "series": [
+        {
+          "labels": {
+            "bar": "5"
+          },
+          "timestamps": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 63,
+      "count": 64,
+      "refs": [
+        778,
+        1206
+      ],
+      "series": [
+        {
+          "labels": {
+            "bar": "39"
+          },
+          "timestamps": [
+            0
+          ]
+        },
+        {
+          "labels": {
+            "bar": "65"
+          },
+          "timestamps": [
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 0,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 9223372036854775807,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v1",
+      "index": 18446744073709551614,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 0,
+      "count": 1,
+      "refs": [
+        8,
+        10,
+        11
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "counter_total",
+            "instance": "localhost:9090"
+          },
+          "timestamps": [
+            -1000,
+            -699,
+            -400,
+            0,
+            100,
+            301,
+            1000
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "special_values",
+            "job": "test"
+          },
+          "timestamps": [
+            -10,
+            0,
+            10,
+            20,
+            31,
+            42,
+            53
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "温度_celsius",
+            "city": "Zürich",
+            "zone": "東京"
+          },
+          "timestamps": [
+            -500,
+            -300,
+            0,
+            500
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 0,
+      "count": 2,
+      "refs": [
+        8
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "counter_total",
+            "instance": "localhost:9090"
+          },
+          "timestamps": [
+            -1000,
+            -699,
+            -400,
+            0,
+            100,
+            301,
+            1000
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 1,
+      "count": 2,
+      "refs": [
+        10,
+        11
+      ],
+      "series": [
+        {
+          "labels": {
+            "__name__": "special_values",
+            "job": "test"
+          },
+          "timestamps": [
+            -10,
+            0,
+            10,
+            20,
+            31,
+            42,
+            53
+          ]
+        },
+        {
+          "labels": {
+            "__name__": "温度_celsius",
+            "city": "Zürich",
+            "zone": "東京"
+          },
+          "timestamps": [
+            -500,
+            -300,
+            0,
+            500
+          ]
+        }
+      ]
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 0,
+      "count": 7,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 3,
+      "count": 7,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 6,
+      "count": 7,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 0,
+      "count": 64,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 32,
+      "count": 64,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 63,
+      "count": 64,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 0,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 9223372036854775807,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    },
+    {
+      "fixture": "index-versions/v3",
+      "index": 18446744073709551614,
+      "count": 18446744073709551615,
+      "refs": [],
+      "series": []
+    }
+  ]
+}

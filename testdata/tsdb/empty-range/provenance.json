@@ -1,0 +1,52 @@
+{
+  "date": "2026-11-16",
+  "prometheus_revision": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "prometheus_checkout_note": "Unrelated uncommitted edits in model/relabel, scrape and promql test data; only model/relabel is a transitive dependency and TSDB reads do not use it.",
+  "go_version": "go1.26.11 linux/amd64",
+  "generator_command": "go run /path/to/tsdb.rs/tools/generate-empty-range-fixtures.go /path/to/tsdb.rs /tmp/empty-range.jsonl",
+  "compress_command": "zstd -19 /tmp/empty-range.jsonl -o testdata/tsdb/empty-range/expected.jsonl.zst",
+  "independent_runs_byte_identical": true,
+  "compressed_round_trip_verified": true,
+  "raw_sha256": "39552924f373a9822f1ae77594bbf3a033c9ca8175c772d2e6e345daeda48829",
+  "repeat_raw_sha256": "39552924f373a9822f1ae77594bbf3a033c9ca8175c772d2e6e345daeda48829",
+  "sha256": {
+    "tools/generate-empty-range-fixtures.go": "951cc78e21c842951f77aec0fd8479e075cf8ffe52b8df5225ec2b968a9c510b",
+    "testdata/tsdb/empty-range/expected.jsonl.zst": "3f4f10cb3553837208c72f487184d1fdf0b4e4eda4327e4af0322ab110cea7cf"
+  },
+  "counts": {
+    "records": 10225,
+    "sources": 12,
+    "select": 4550,
+    "chunks": 2600,
+    "labels": 2600,
+    "cost": 200,
+    "head": 200,
+    "exemplar": 74,
+    "setup": 1,
+    "reversed_or_empty_querier_records": 6630,
+    "reversed_or_empty_hint_records": 2260,
+    "reversed_selections_with_series": 2808,
+    "reversed_selections_with_samples_or_chunks": 1585,
+    "reversed_label_records_with_names": 1414,
+    "reversed_head_records_with_names": 98,
+    "read_only_open_errors": 144,
+    "cost_unsupported": 68,
+    "series": 17879,
+    "points": 39331,
+    "seek_results": 69072,
+    "chunks_compared": 3971,
+    "chunk_reader_lookups": 5166
+  },
+  "mutation_checks": [
+    "src/block.rs: restore range.is_empty() stop in Samples::next",
+    "src/tombstones.rs: restore !range.is_empty() trimming guard",
+    "src/head_query.rs: restore !window.range.is_empty() exposure guard",
+    "src/head_query.rs: restore !window.selection.is_empty() selection guard",
+    "src/head_index.rs: restore start < end discovery gate",
+    "src/head_index.rs: exclude empty windows in chunks()",
+    "src/store.rs: skip blocks for empty selection ranges",
+    "src/tsdb.rs: skip head cursor for empty selection ranges",
+    "src/tsdb.rs: restore !range.is_empty() head discovery gate",
+    "src/exemplar.rs: drop range.is_empty() early return (panics)"
+  ]
+}

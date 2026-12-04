@@ -1,0 +1,30 @@
+{
+  "series": [
+    {
+      "labels": {
+        "__name__": "aliased",
+        "region": "東京"
+      },
+      "samples": [
+        {
+          "kind": "float",
+          "start_timestamp": 10,
+          "timestamp": 120,
+          "value_bits": "4028000000000000"
+        },
+        {
+          "kind": "float",
+          "start_timestamp": 20,
+          "timestamp": 140,
+          "value_bits": "402c000000000000"
+        },
+        {
+          "kind": "float",
+          "start_timestamp": 30,
+          "timestamp": 150,
+          "value_bits": "402e000000000000"
+        }
+      ]
+    }
+  ]
+}

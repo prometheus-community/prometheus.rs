@@ -1,0 +1,29 @@
+{
+  "date": "2026-11-27",
+  "prometheus_revision": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "prometheus_tracked_sources_clean": "git archive export of the pinned commit with .prometheus-commit",
+  "go_version": "go1.26.11 linux/amd64",
+  "generator_command": "go run /abs/tsdb.rs/tools/generate-wal-repair-fixtures.go /abs/tsdb.rs /tmp/wal-repair",
+  "compress_command": "zstd -19 /tmp/wal-repair/cases.json -o testdata/tsdb/wal-repair/cases.json.zst",
+  "independent_runs_byte_identical": true,
+  "compressed_round_trip_verified": true,
+  "counts": {
+    "layouts": 41,
+    "db_open_successes": 36,
+    "db_open_failures": 5,
+    "db_open_repairs": 21,
+    "db_open_wbl_repairs": 4,
+    "db_reopen_keeps_appended_sample": 33,
+    "read_only_successes": 15,
+    "read_only_failures": 26,
+    "queries_per_backend": 204,
+    "series_per_backend": 582,
+    "samples_per_backend": 1340,
+    "chunks_per_backend": 467
+  },
+  "sha256": {
+    "tools/generate-wal-repair-fixtures.go": "21438dc735e486a50844d7ed2c64024379debffd09828082346fc197c1d0f06b",
+    "cases.json (uncompressed)": "c9b34b64477498883398bc1be800172157bef8e84fbe81aa0c096db4938a757e",
+    "testdata/tsdb/wal-repair/cases.json.zst": "2dbbb4679421bc538708f19eda55be18a9fafb252337f062d9c9b7e80a00928e"
+  }
+}
