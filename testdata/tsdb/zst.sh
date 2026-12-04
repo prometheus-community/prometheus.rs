@@ -7,6 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 files=(
+    histogram-replay/expected.json
     scalar-encoding.json
     scalar-replay/sizes.json
 )

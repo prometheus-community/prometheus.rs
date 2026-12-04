@@ -264,6 +264,12 @@ impl<'a> Bits<'a> {
     }
 
     #[inline]
+    pub(crate) fn varbit_uint(&mut self) -> Result<u64> {
+        let width = self.varbit_width()?;
+        self.read(width)
+    }
+
+    #[inline]
     pub(crate) fn varbit_int(&mut self) -> Result<i64> {
         let width = self.varbit_width()?;
         let bits = self.read(width)?;
@@ -481,8 +487,7 @@ mod tests {
         ];
         for &(bytes, expected, consumed) in cases {
             let mut bits = Bits::new(bytes);
-            let width = bits.varbit_width().unwrap();
-            assert_eq!(bits.read(width).unwrap(), expected);
+            assert_eq!(bits.varbit_uint().unwrap(), expected);
             assert_eq!(bits.remaining_bits(), bytes.len() * 8 - consumed);
             assert_eq!(
                 Bits::new(bytes).varbit_int().unwrap(),
@@ -531,6 +536,12 @@ mod tests {
             &[0xff, 0, 0, 0, 0, 0, 0, 0],
         ] {
             assert!(matches!(
+                (Bits::new(bytes).varbit_uint())
+                    .as_ref()
+                    .map_err(|e| e.kind()),
+                Err(ErrorKind::UnexpectedEof)
+            ));
+            assert!(matches!(
                 (Bits::new(bytes).varbit_int())
                     .as_ref()
                     .map_err(|e| e.kind()),
@@ -553,6 +564,7 @@ mod tests {
     fn asymmetric_varbits_and_full_width() {
         assert_eq!(Bits::new(&[0b10100000]).varbit_int().unwrap(), 4);
         assert_eq!(Bits::new(&[0b10101000]).varbit_int().unwrap(), -3);
+        assert_eq!(Bits::new(&[0b10111000]).varbit_uint().unwrap(), 7);
         let mut encoded = vec![255];
         encoded.extend(i64::MIN.to_be_bytes());
         assert_eq!(Bits::new(&encoded).varbit_int().unwrap(), i64::MIN);
