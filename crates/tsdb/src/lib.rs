@@ -1,9 +1,9 @@
 //! Prometheus TSDB data in native Rust types and iterators.
 //!
-//! This version encodes and decodes float chunks byte for byte like
-//! Prometheus: classic XOR (encoding tag 1) and XOR2 (tag 4), which also
-//! stores start timestamps. It decodes integer native histogram chunks
-//! (tags 2 and 5, the latter with start timestamps). [`EncodedChunk`] holds
+//! This version encodes and decodes chunks byte for byte like Prometheus:
+//! classic XOR (encoding tag 1), XOR2 (tag 4), which also stores start
+//! timestamps, and integer native histograms (tags 2 and 5, the latter with
+//! start timestamps). [`EncodedChunk`] holds
 //! one chunk payload, [`ChunkSamples`] decodes any supported payload, and
 //! [`XorSamples`], [`Xor2Samples`] and [`HistogramSamples`] decode one
 //! encoding without dispatch. Other chunk encodings, blocks,
@@ -32,6 +32,7 @@ mod encode;
 mod error;
 mod histogram;
 mod histogram_common;
+mod histogram_encode;
 mod histogram_projection;
 mod sample;
 mod scalar_chunk;

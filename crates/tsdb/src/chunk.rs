@@ -164,6 +164,27 @@ pub struct EncodedChunk<'a> {
 }
 
 impl<'a> EncodedChunk<'a> {
+    /// Encode one integer histogram chunk with Go's append-only semantics.
+    ///
+    /// Input timestamps must be nondecreasing. Schema changes, counter resets
+    /// and layouts requiring the existing chunk to grow return errors. Missing
+    /// zero-valued counter buckets are restored without modifying the input.
+    /// With start timestamps (encoding 5), capacity is 16,383 samples;
+    /// otherwise (encoding 2) it is 65,535. Empty input produces an empty chunk.
+    pub fn from_histogram_samples(
+        samples: &[Sample<crate::Histogram>],
+        with_start_timestamps: bool,
+    ) -> Result<EncodedChunk<'static>> {
+        EncodedChunk::from_bytes(
+            if with_start_timestamps {
+                ChunkEncoding::HistogramSt
+            } else {
+                ChunkEncoding::Histogram
+            },
+            crate::histogram_encode::encode_integer(samples, with_start_timestamps)?,
+        )
+    }
+
     /// Encode up to 65,535 scalar samples in nondecreasing timestamp order.
     ///
     /// Equal timestamps and exact floating-point bits are retained. XOR ignores

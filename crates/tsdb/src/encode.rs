@@ -64,6 +64,26 @@ impl BitBytes {
         self.uvarint(((value as u64) << 1) ^ ((value >> 63) as u64));
     }
 
+    /// Append a Go `putVarbitUint` value: a one-terminated prefix, then the
+    /// value in the smallest of the 0, 3, 6, 9, 12, 18, 25, 56 or 64 bit buckets.
+    #[inline]
+    pub(crate) fn varbit_uint(&mut self, value: u64) {
+        if value == 0 {
+            self.write(0, 1);
+            return;
+        }
+        for (index, width) in [3, 6, 9, 12, 18, 25, 56].into_iter().enumerate() {
+            if value < 1_u64 << width {
+                let prefix_width = index as u32 + 2;
+                let prefix = (1_u64 << prefix_width) - 2;
+                self.write((prefix << width) | value, prefix_width + width);
+                return;
+            }
+        }
+        self.write(255, 8);
+        self.write(value, 64);
+    }
+
     /// Append a Go `putVarbitInt` value: a one-terminated prefix, then the
     /// value in the smallest of the 0, 3, 6, 9, 12, 18, 25, 56 or 64 bit buckets.
     #[inline]
@@ -157,6 +177,39 @@ mod tests {
             }
             for &v in &signed {
                 assert_eq!(bits.varbit_int().unwrap(), v, "lead {lead} signed {v}");
+            }
+        }
+        let unsigned = [
+            0u64,
+            1,
+            7,
+            8,
+            63,
+            64,
+            511,
+            512,
+            4095,
+            4096,
+            262143,
+            262144,
+            33554431,
+            33554432,
+            (1u64 << 56) - 1,
+            1u64 << 56,
+            u64::MAX,
+        ];
+        for lead in 0..8u32 {
+            let mut sink = BitBytes::default();
+            sink.write(0xff, lead);
+            for &v in &unsigned {
+                sink.varbit_uint(v);
+            }
+            let mut bits = crate::bits::Bits::new(&sink.bytes);
+            if lead > 0 {
+                bits.read(lead as u8).unwrap();
+            }
+            for &v in &unsigned {
+                assert_eq!(bits.varbit_uint().unwrap(), v, "lead {lead} unsigned {v}");
             }
         }
     }

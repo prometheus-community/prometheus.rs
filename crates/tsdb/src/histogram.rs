@@ -526,4 +526,91 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn multi_sample_reserved_schema_projection_matches_in_place_reduce() {
+        let raw_samples = [
+            Sample {
+                timestamp: 100,
+                start_timestamp: None,
+                value: Histogram {
+                    counter_reset_hint: CounterResetHint::Gauge,
+                    schema: 12,
+                    zero_threshold: 0.001,
+                    zero_count: 1,
+                    count: 20,
+                    sum: 12.5,
+                    positive_spans: vec![
+                        Span {
+                            offset: -1,
+                            length: 4,
+                        },
+                        Span {
+                            offset: 2,
+                            length: 3,
+                        },
+                    ],
+                    negative_spans: vec![Span {
+                        offset: 0,
+                        length: 5,
+                    }],
+                    positive_buckets: vec![2, 1, -1, 3, 2, -1, 4],
+                    negative_buckets: vec![1, 2, -1, 3, -2],
+                    custom_values: Vec::new(),
+                },
+            },
+            Sample {
+                timestamp: 200,
+                start_timestamp: None,
+                value: Histogram {
+                    counter_reset_hint: CounterResetHint::Gauge,
+                    schema: 12,
+                    zero_threshold: 0.001,
+                    zero_count: 3,
+                    count: 35,
+                    sum: 25.0,
+                    positive_spans: vec![
+                        Span {
+                            offset: -1,
+                            length: 4,
+                        },
+                        Span {
+                            offset: 2,
+                            length: 3,
+                        },
+                    ],
+                    negative_spans: vec![Span {
+                        offset: 0,
+                        length: 5,
+                    }],
+                    positive_buckets: vec![4, 0, 2, -1, 3, 1, 2],
+                    negative_buckets: vec![3, -1, 2, 1, 0],
+                    custom_values: Vec::new(),
+                },
+            },
+        ];
+        let bytes = crate::histogram_encode::encode_integer(&raw_samples, false).unwrap();
+
+        let int_decoded = HistogramSamples::new(&bytes)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(int_decoded.len(), 2);
+        for (actual_int, expected) in int_decoded.into_iter().zip(&raw_samples) {
+            let mut expected_int = expected.value.clone();
+            crate::histogram_projection::histogram(&mut expected_int).unwrap();
+            assert_eq!(actual_int.value, expected_int);
+        }
+
+        // Single-sample reserved-schema chunks skip building a ChunkProjection
+        // plan and fall back to in-place reduction.
+        let single_bytes =
+            crate::histogram_encode::encode_integer(&raw_samples[..1], false).unwrap();
+        let mut single = HistogramSamples::new(&single_bytes).unwrap();
+        let decoded_single = single.next().unwrap().unwrap();
+        assert!(single.layout.projection.is_none());
+        let mut expected_single = raw_samples[0].value.clone();
+        crate::histogram_projection::histogram(&mut expected_single).unwrap();
+        assert_eq!(decoded_single.value, expected_single);
+    }
 }
