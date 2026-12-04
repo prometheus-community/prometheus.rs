@@ -13,8 +13,8 @@ use crate::error::{ErrorLocation, RuleError, RuleFailure, RulefmtError, Template
 use crate::metric::MetricTypeName;
 use crate::names::METRIC_NAME_LABEL;
 use crate::template;
-use crate::yaml::{Loaded, RuleSpans};
-use crate::{Position, Rule, RuleGroup};
+use crate::yaml::{GroupSpans, RuleSpans};
+use crate::{Position, Rule, RuleGroup, RuleGroups};
 
 const PRELUDE: &str = "\
 {{$labels := .Labels}}\
@@ -22,10 +22,17 @@ const PRELUDE: &str = "\
 {{$externalURL := .ExternalURL}}\
 {{$value := .Value}}";
 
-pub(crate) fn validate(loaded: &Loaded, parser: &Parser) -> Vec<RulefmtError> {
+/// `spans` may be shorter than `groups`, or empty: a group or rule with no
+/// span behind it reports `0:0`, which is the zero `yaml.Node` Go prints.
+pub(crate) fn validate(
+    groups: &RuleGroups,
+    spans: &[GroupSpans],
+    parser: &Parser,
+) -> Vec<RulefmtError> {
     let mut errors = Vec::new();
     let mut seen = BTreeSet::new();
-    for (group, spans) in loaded.groups.groups.iter().zip(&loaded.spans) {
+    for (index, group) in groups.groups.iter().enumerate() {
+        let spans = spans.get(index);
         if group.name.is_empty() {
             errors.push(RulefmtError::EmptyGroupName);
         }
@@ -40,9 +47,12 @@ pub(crate) fn validate(loaded: &Loaded, parser: &Parser) -> Vec<RulefmtError> {
             }
         }
         for (index, rule) in group.rules.iter().enumerate() {
-            let fallback = RuleSpans::empty();
-            let spans = spans.rules.get(index).unwrap_or(&fallback);
-            check_rule(group, (index + 1) as u32, rule, spans, parser, &mut errors);
+            let rule_spans = spans
+                .and_then(|spans| spans.rules.get(index))
+                .copied()
+                .unwrap_or(RuleSpans::EMPTY);
+            let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            check_rule(group, number, rule, &rule_spans, parser, &mut errors);
         }
     }
     errors

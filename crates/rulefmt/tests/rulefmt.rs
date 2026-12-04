@@ -5,7 +5,8 @@ use std::num::NonZero;
 use std::path::{Path, PathBuf};
 
 use prometheus_rulefmt::{
-    MetricType, MetricTypeName, ParseOptions, ParseResult, Parser, Warning, parse, parse_file,
+    MetricType, MetricTypeName, ParseOptions, ParseResult, Parser, Rule, RuleGroup, Warning, parse,
+    parse_file,
 };
 
 fn parser() -> Parser {
@@ -137,10 +138,7 @@ fn unknown_field_drops_groups() {
 #[test]
 fn unknown_field_is_kept_when_asked() {
     let parser = parser();
-    let options = ParseOptions {
-        ignore_unknown_fields: true,
-        parser: &parser,
-    };
+    let options = ParseOptions::new(&parser).ignore_unknown_fields(true);
     let result = parse(&fixture("bad_field.bad.yaml"), &options);
     assert!(result.errors.is_empty(), "{:?}", messages(&result));
     assert!(result.groups.is_some());
@@ -334,9 +332,284 @@ groups:
     for: 5m
 "#;
     let result = parse_utf8(yaml.as_bytes());
-    assert_eq!(messages(&result).len(), 2);
-    assert!(messages(&result).iter().all(|m| m.contains("parse error")));
-    assert_ne!(messages(&result)[0], messages(&result)[1]);
+    let messages = messages(&result);
+    assert_eq!(messages.len(), 2);
+    // Both `expr` values start in column 11, on their own lines.
+    assert!(
+        messages[0].starts_with("6:11: group \"example\", rule 1, \"InstanceDown\": "),
+        "{messages:?}"
+    );
+    assert!(
+        messages[1].starts_with("9:11: group \"example\", rule 2, \"InstanceUp\": "),
+        "{messages:?}"
+    );
+    assert!(messages.iter().all(|m| m.contains("parse error")));
+}
+
+#[test]
+fn group_labels_are_validated() {
+    let yaml = "
+groups:
+- name: example
+  labels:
+    __name__: nope
+    \"\": nope
+    team: ok
+  rules: []
+";
+    // Sorted by name, so the empty name comes first.
+    assert_eq!(
+        messages(&parse_utf8(yaml.as_bytes())),
+        ["invalid label name: ", "invalid label name: __name__"]
+    );
+}
+
+#[test]
+fn recording_rules_reject_alerting_only_fields() {
+    let yaml = "
+groups:
+- name: example
+  rules:
+  - record: job:up
+    expr: up
+    annotations:
+      summary: nope
+";
+    assert_eq!(
+        messages(&parse_utf8(yaml.as_bytes())),
+        [
+            "5:13: group \"example\", rule 1, \"job:up\": invalid field 'annotations' in recording rule"
+        ]
+    );
+}
+
+/// Prometheus can be run with `--name-validation-scheme=legacy`, which
+/// restricts names to `[a-zA-Z_:][a-zA-Z0-9_:]*`. This crate is UTF-8 only,
+/// so a name legacy mode would reject is accepted here. The Go harness still
+/// covers the legacy path.
+#[test]
+fn names_that_legacy_validation_would_reject_are_accepted() {
+    let yaml = "
+groups:
+- name: example
+  rules:
+  - record: my-metric
+    expr: up
+    labels:
+      a-label: value
+";
+    let result = parse_utf8(yaml.as_bytes());
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+}
+
+#[test]
+fn a_null_value_is_the_same_as_an_absent_field() {
+    let yaml = "
+groups:
+- name: example
+  interval:
+  query_offset:
+  limit:
+  rules:
+  - record: up
+    expr: up
+    for:
+    keep_firing_for:
+    labels:
+    annotations:
+    metadata:
+";
+    let result = parse_utf8(yaml.as_bytes());
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    let group = &result.groups.as_ref().expect("groups").groups[0];
+    assert_eq!(group.interval.to_string(), "0s");
+    assert_eq!(group.query_offset, None);
+    assert_eq!(group.limit, None);
+    let rule = &group.rules[0];
+    assert_eq!(rule.for_duration, None);
+    assert_eq!(rule.keep_firing_for, None);
+    assert!(rule.labels.is_empty());
+    assert!(rule.annotations.is_empty());
+    assert_eq!(rule.metadata, None);
+}
+
+#[test]
+fn a_scalar_keeps_the_text_the_file_wrote() {
+    let yaml = "
+groups:
+- name: example
+  rules:
+  - alert: Hi
+    expr: up
+    labels:
+      hex: 0x10
+      infinity: .inf
+      nan: .nan
+      yes_: yes
+      number: 010
+      quoted: \"0x10\"
+";
+    let result = parse_utf8(yaml.as_bytes());
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    let labels = &result.groups.as_ref().expect("groups").groups[0].rules[0].labels;
+    assert_eq!(labels["hex"], "0x10");
+    assert_eq!(labels["infinity"], ".inf");
+    assert_eq!(labels["nan"], ".nan");
+    assert_eq!(labels["yes_"], "yes");
+    assert_eq!(labels["number"], "010");
+    assert_eq!(labels["quoted"], "0x10");
+
+    // The same holds for `expr`, which is why `.inf` is rejected as PromQL
+    // rather than quietly becoming `inf`.
+    let bad = parse_utf8(b"groups:\n- name: example\n  rules:\n  - record: up\n    expr: .inf\n");
+    assert!(
+        messages(&bad)[0].contains("could not parse expression"),
+        "{:?}",
+        messages(&bad)
+    );
+}
+
+#[test]
+fn map_keys_and_tagged_values_decode_like_yaml_v3() {
+    let yaml = "
+groups:
+- name: example
+  rules:
+  - alert: Hi
+    expr: up
+    labels:
+      123: numeric key
+      true: boolean key
+      tagged: !custom value
+      \"<<\": a literal merge key
+";
+    let result = parse_utf8(yaml.as_bytes());
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    let labels = &result.groups.as_ref().expect("groups").groups[0].rules[0].labels;
+    assert_eq!(labels["123"], "numeric key");
+    assert_eq!(labels["true"], "boolean key");
+    assert_eq!(labels["tagged"], "value");
+    assert_eq!(labels["<<"], "a literal merge key");
+}
+
+#[test]
+fn a_tag_does_not_hide_an_unknown_field() {
+    let yaml = "
+groups:
+- name: example
+  rules:
+  - !custom
+    alert: Hi
+    expr: up
+    bogus: 1
+";
+    assert_eq!(
+        messages(&parse_utf8(yaml.as_bytes())),
+        ["yaml: unmarshal errors:\n  line 8: field bogus not found in type rulefmt.Rule"]
+    );
+}
+
+#[test]
+fn a_merge_value_must_be_a_mapping_or_a_sequence_of_mappings() {
+    const WANT: &str = "yaml: map merge requires map or sequence of maps as the value";
+    for yaml in [
+        "groups:\n- name: example\n  rules:\n  - <<: 1\n    alert: Hi\n    expr: up\n",
+        "groups:\n- name: example\n  rules:\n  - <<:\n    alert: Hi\n    expr: up\n",
+        "base: &base\n  expr: up\ngroups:\n- name: example\n  rules:\n  - <<: [[*base]]\n    alert: Hi\n",
+    ] {
+        let result = parse_utf8(yaml.as_bytes());
+        assert!(result.groups.is_none(), "{yaml}");
+        assert_eq!(messages(&result), [WANT], "{yaml}");
+    }
+}
+
+#[test]
+fn a_wrong_shape_is_one_unmarshal_error_block() {
+    let yaml = "
+groups:
+- name: example
+  limit: nope
+  rules:
+  - alert: Hi
+    expr: [1]
+    labels:
+      a: [1]
+";
+    let result = parse_utf8(yaml.as_bytes());
+    assert!(result.groups.is_none());
+    assert_eq!(
+        messages(&result),
+        ["yaml: unmarshal errors:\n  \
+             line 4: cannot unmarshal !!str `nope` into int\n  \
+             line 7: cannot unmarshal !!seq into string\n  \
+             line 9: cannot unmarshal !!seq into string"]
+    );
+}
+
+#[test]
+fn groups_can_be_validated_without_a_document() {
+    let yaml = b"groups:\n- name: example\n  rules:\n  - alert: Hi\n    expr: up ===== 0\n";
+    let result = parse_utf8(yaml);
+    // Parsing knows where `expr` is.
+    assert!(
+        messages(&result)[0].starts_with("5:11: "),
+        "{:?}",
+        messages(&result)
+    );
+
+    // Validating the groups on their own has no document to point at, so
+    // every position falls back to the zero node Go prints as `0:0`.
+    let errors: Vec<String> = result
+        .groups
+        .expect("groups")
+        .validate(&parser())
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0].starts_with("0:0: group \"example\", rule 1, \"Hi\": "),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn serializing_skips_what_go_tags_omitempty() {
+    let groups = parse_utf8(&fixture("test.yaml")).groups.expect("groups");
+    let json = serde_json::to_value(&groups).expect("serialize");
+
+    let group = &json["groups"][0];
+    assert_eq!(group["interval"], "30s");
+    for skipped in ["query_offset", "limit", "labels"] {
+        assert!(group.get(skipped).is_none(), "{skipped} should be skipped");
+    }
+
+    let alert = &json["groups"][0]["rules"][0];
+    assert_eq!(alert["alert"], "HighErrors");
+    assert_eq!(alert["for"], "5m");
+    for skipped in ["record", "keep_firing_for", "metadata"] {
+        assert!(alert.get(skipped).is_none(), "{skipped} should be skipped");
+    }
+
+    // Nothing set serializes to just the fields Go leaves untagged.
+    assert_eq!(
+        serde_json::to_value(RuleGroup::default()).expect("serialize"),
+        serde_json::json!({ "name": "", "rules": [] })
+    );
+    assert_eq!(
+        serde_json::to_value(Rule::default()).expect("serialize"),
+        serde_json::json!({ "expr": "" })
+    );
+}
+
+#[test]
+fn a_serialized_group_parses_back_to_the_same_groups() {
+    let before = parse_utf8(&fixture("test.yaml")).groups.expect("groups");
+    // JSON is a subset of YAML, so the parser reads it back directly.
+    let text = serde_json::to_string(&before).expect("serialize");
+    let after = parse_utf8(text.as_bytes());
+    assert!(after.errors.is_empty(), "{:?}", messages(&after));
+    assert_eq!(after.groups.expect("groups"), before);
 }
 
 #[test]

@@ -64,6 +64,28 @@ jobs:
       - name: Check PROM-116 dependency boundaries
         run: mise run check-deps
 
+  # The Go reference, run against the same `testdata/` the Rust tests read.
+  # A fixture that drifts from `prometheus/prometheus` fails here.
+  go-harness:
+    name: Go harness (rulefmt fixtures)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        uses: jdx/mise-action@v5
+        with:
+          version: "2026.11.14"
+          add_shims_to_path: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-harness-${{ hashFiles('crates/rulefmt/go-harness/go.sum') }}
+          restore-keys: go-harness-
+      - name: Run the Go harness
+        run: mise run test-go-harness
+
   msrv:
     name: MSRV (1.95)
     runs-on: ubuntu-latest

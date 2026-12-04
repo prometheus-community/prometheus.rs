@@ -9,23 +9,26 @@ description = "Parse and validate Prometheus recording and alerting rule files"
 readme = "README.md"
 keywords = ["prometheus", "rules", "alerting", "promql"]
 categories = ["config", "parser-implementations"]
+# The promql-rs dependencies are git revisions, which crates.io rejects. The
+# Go harness and the fixtures it shares with the Rust tests are not part of a
+# release either.
+publish = false
+exclude = ["go-harness/**", "testdata/**"]
 
 [dependencies]
-# prometheus-community/promql-rs. The crates.io crate named promql-parser is a
-# different project. Both packages come from this one commit so Cargo unifies
-# the parser's path dependency on promql-common.
-promql-common = { git = "https://github.com/prometheus-community/promql-rs", rev = "4c2c530ae2502b1f0163deb45bf0040ebb6dfae3" }
-promql-parser = { git = "https://github.com/prometheus-community/promql-rs", rev = "4c2c530ae2502b1f0163deb45bf0040ebb6dfae3" }
-# Same crates scrape.rs uses for Prometheus YAML. Aliases are resolved by
-# the parser. `<<` merge keys are applied on the value before deserialize,
-# because serde_yaml leaves them in the mapping.
-serde = { version = "1", features = ["derive"] }
-serde_yaml = "0.9"
-# Error text lives on `#[error]` attributes, as in scrape.rs.
-thiserror = "2"
-# Empty-matcher checks on PromQL selectors (`{foo=~".*"}`) need the same
-# match-the-empty-string test as Prometheus `labels.Matcher.Matches`.
-regex = "1.11"
+promql-common = { workspace = true }
+promql-parser = { workspace = true }
+regex = { workspace = true }
+saphyr = { workspace = true }
+saphyr-parser = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Exercises the `Serialize` impls. The crate ships no serializer of its own,
+# and a YAML one would put `serde_yaml` (RUSTSEC-2024-0320) back in the tree
+# just to check which fields are skipped, which JSON shows just as well.
+serde_json = "1"
 
 [lints]
 workspace = true
