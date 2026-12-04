@@ -10,46 +10,48 @@
 
 mod check;
 mod error;
+mod metric;
 mod names;
-mod quote;
 mod template;
 mod validate;
 mod yaml;
 
 use std::collections::BTreeMap;
+use std::num::NonZero;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub use error::{ErrorLocation, Position, RuleError, RulefmtError};
-pub use names::NameValidation;
+pub use error::{
+    ErrorLocation, Position, RuleError, RuleFailure, RulefmtError, TemplateKind, Warning,
+    YamlError, YamlProblem,
+};
+pub use metric::{MetricType, MetricTypeName};
 pub use promql_common::model::Duration;
 pub use promql_parser::Parser;
 
-/// How [`parse`] treats unknown YAML fields and which names it accepts.
+/// How [`parse`] treats unknown YAML fields.
 ///
 /// `ignore_unknown_fields` corresponds to the boolean Prometheus passes
 /// through from `rulefmt.Parse`. It defaults to false, which rejects a key
-/// the struct does not have.
+/// the struct does not have. Names are checked as UTF-8: any non-empty name
+/// is accepted, `__name__` is rejected as a label, and `{` or `}` in a
+/// recording-rule name is rejected.
 #[derive(Debug, Clone, Copy)]
 pub struct ParseOptions<'a> {
     /// Keep keys this crate does not know. False rejects them.
     pub ignore_unknown_fields: bool,
-    /// Character set for group labels, rule labels, annotations, and
-    /// recording-rule names.
-    pub name_validation: NameValidation,
     /// PromQL parser. Experimental gates stay at whatever this parser was
     /// built with. [`Parser::default`] matches stock Prometheus.
     pub parser: &'a Parser,
 }
 
 impl<'a> ParseOptions<'a> {
-    /// Reject unknown fields and check names as UTF-8.
+    /// Reject unknown fields.
     #[must_use]
     pub fn new(parser: &'a Parser) -> Self {
         Self {
             ignore_unknown_fields: false,
-            name_validation: NameValidation::Utf8,
             parser,
         }
     }
@@ -89,9 +91,13 @@ pub struct RuleGroup {
         skip_serializing_if = "Option::is_none"
     )]
     pub query_offset: Option<Duration>,
-    /// Alert series limit. `0` means the field was omitted.
-    #[serde(default)]
-    pub limit: i64,
+    /// Alert series limit. Omitted and `0` are both [`None`].
+    #[serde(
+        default,
+        deserialize_with = "crate::yaml::deserialize_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<NonZero<i64>>,
     /// Rules in file order.
     #[serde(default)]
     pub rules: Vec<Rule>,
@@ -128,21 +134,23 @@ pub struct Rule {
         deserialize_with = "crate::yaml::deserialize_string_or_scalar"
     )]
     pub expr: String,
-    /// `for`. Zero, including an explicit `0s`, means unset.
+    /// `for`. Omitted and zero, including an explicit `0s`, are both [`None`].
     #[serde(
         rename = "for",
-        default = "crate::yaml::zero_duration",
-        deserialize_with = "crate::yaml::deserialize_duration",
-        serialize_with = "crate::yaml::serialize_duration"
+        default,
+        deserialize_with = "crate::yaml::deserialize_unset_duration",
+        serialize_with = "crate::yaml::serialize_opt_duration",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub for_duration: Duration,
-    /// `keep_firing_for`. Zero means unset.
+    pub for_duration: Option<Duration>,
+    /// `keep_firing_for`. Omitted and zero are both [`None`].
     #[serde(
-        default = "crate::yaml::zero_duration",
-        deserialize_with = "crate::yaml::deserialize_duration",
-        serialize_with = "crate::yaml::serialize_duration"
+        default,
+        deserialize_with = "crate::yaml::deserialize_unset_duration",
+        serialize_with = "crate::yaml::serialize_opt_duration",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub keep_firing_for: Duration,
+    pub keep_firing_for: Option<Duration>,
     /// Alert and recording labels. Sorted by name, same as [`RuleGroup::labels`].
     #[serde(default, deserialize_with = "crate::yaml::deserialize_string_map")]
     pub labels: BTreeMap<String, String>,
@@ -157,9 +165,10 @@ pub struct Rule {
 
 /// `metadata` on a recording rule.
 ///
-/// `metric_type` is the raw string. An unknown type is still stored, and
-/// validation reports it. Help and unit are the decoded strings. YAML
-/// decode already rejected bytes that are not UTF-8, which is the check
+/// `metric_type` is absent when the file omits it or leaves it empty.
+/// [`MetricTypeName::Unrecognized`] keeps text that is not an OpenMetrics
+/// name, and validation reports it. Help and unit are the decoded strings.
+/// YAML decode already rejected bytes that are not UTF-8, which is the check
 /// `model.LabelValue.IsValid` performs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metadata {
@@ -169,13 +178,15 @@ pub struct Metadata {
         deserialize_with = "crate::yaml::deserialize_string_or_scalar"
     )]
     pub help: String,
-    /// Metric type. YAML key `type`. Empty is allowed.
+    /// Metric type. YAML key `type`. Empty and omitted are both [`None`].
     #[serde(
         default,
         rename = "type",
-        deserialize_with = "crate::yaml::deserialize_string_or_scalar"
+        deserialize_with = "crate::yaml::deserialize_metric_type",
+        serialize_with = "crate::yaml::serialize_metric_type",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub metric_type: String,
+    pub metric_type: Option<MetricTypeName>,
     /// Unit. YAML key `unit`.
     #[serde(
         default,
@@ -194,13 +205,10 @@ pub struct ParseResult {
     pub groups: Option<RuleGroups>,
     /// YAML failures and semantic errors, in the order Prometheus reports them.
     pub errors: Vec<RulefmtError>,
-    /// Warnings. A second YAML document produces one entry and does not
-    /// discard the first document.
-    pub warnings: Vec<String>,
+    /// Warnings. A second YAML document produces
+    /// [`Warning::MultipleDocuments`] and does not discard the first document.
+    pub warnings: Vec<Warning>,
 }
-
-const MULTI_DOC: &str =
-    "Multiple document yaml rules files are not supported, only the first document is processed";
 
 /// Parse `content` and validate it.
 ///
@@ -240,18 +248,14 @@ const MULTI_DOC: &str =
 /// assert_eq!(rule.alert, "InstanceDown");
 /// assert!(rule.record.is_empty());
 /// assert_eq!(rule.expr, "up == 0");
-/// assert_eq!(rule.for_duration.to_string(), "5m");
+/// assert_eq!(rule.for_duration.unwrap().to_string(), "5m");
 /// assert_eq!(rule.labels["severity"], "page");
 /// ```
 #[must_use]
 pub fn parse(content: &[u8], options: &ParseOptions<'_>) -> ParseResult {
     let text = match std::str::from_utf8(content) {
         Ok(text) => text,
-        Err(_) => {
-            return fail(RulefmtError::Message(
-                "yaml: input is not valid UTF-8".to_string(),
-            ));
-        }
+        Err(_) => return fail(RulefmtError::InvalidUtf8),
     };
     if text.trim().is_empty() {
         return ParseResult {
@@ -263,15 +267,15 @@ pub fn parse(content: &[u8], options: &ParseOptions<'_>) -> ParseResult {
 
     let outcome = match yaml::load(text, options.ignore_unknown_fields) {
         Ok(outcome) => outcome,
-        Err(message) => return fail(RulefmtError::Message(message)),
+        Err(error) => return fail(RulefmtError::Yaml(error)),
     };
     let loaded = outcome.loaded;
 
     let mut warnings = Vec::new();
     if outcome.extra_document {
-        warnings.push(MULTI_DOC.to_string());
+        warnings.push(Warning::MultipleDocuments);
     }
-    let errors = validate::validate(&loaded, options.name_validation, options.parser);
+    let errors = validate::validate(&loaded, options.parser);
     ParseResult {
         groups: Some(loaded.groups),
         errors,
@@ -292,7 +296,9 @@ pub fn parse_file(path: impl AsRef<Path>, options: &ParseOptions<'_>) -> ParseRe
         Err(err) => {
             return fail(in_file(
                 &path_string,
-                RulefmtError::Message(err.to_string()),
+                RulefmtError::Read {
+                    message: err.to_string(),
+                },
             ));
         }
     };

@@ -10,12 +10,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZero;
 
 use promql_common::model::Duration;
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serializer};
 use serde_yaml::{Mapping, Value};
 
+use crate::error::{YamlError, YamlProblem};
+use crate::metric::{MetricType, MetricTypeName};
 use crate::{Position, RuleGroup, RuleGroups};
 
 pub(crate) struct Outcome {
@@ -76,7 +79,7 @@ const RULE_FIELDS: &[&str] = &[
 ];
 const META_FIELDS: &[&str] = &["help", "type", "unit"];
 
-pub(crate) fn load(text: &str, ignore_unknown: bool) -> Result<Outcome, String> {
+pub(crate) fn load(text: &str, ignore_unknown: bool) -> Result<Outcome, YamlError> {
     let mut extra_document = false;
     let mut parsed = None;
     for document in serde_yaml::Deserializer::from_str(text) {
@@ -84,7 +87,7 @@ pub(crate) fn load(text: &str, ignore_unknown: bool) -> Result<Outcome, String> 
             extra_document = true;
             break;
         }
-        parsed = Some(Value::deserialize(document).map_err(format_yaml_error)?);
+        parsed = Some(Value::deserialize(document).map_err(yaml_decode)?);
     }
     let Some(mut value) = parsed else {
         return Ok(empty_outcome(false));
@@ -96,7 +99,7 @@ pub(crate) fn load(text: &str, ignore_unknown: bool) -> Result<Outcome, String> 
     if !ignore_unknown {
         check_unknown(text, &value)?;
     }
-    let groups: RuleGroups = serde_yaml::from_value(value).map_err(format_yaml_error)?;
+    let groups: RuleGroups = serde_yaml::from_value(value).map_err(yaml_decode)?;
     let spans = align_spans(&groups.groups, collect_spans(text));
     Ok(Outcome {
         loaded: Loaded { groups, spans },
@@ -114,13 +117,8 @@ fn empty_outcome(extra_document: bool) -> Outcome {
     }
 }
 
-fn format_yaml_error(err: serde_yaml::Error) -> String {
-    let msg = err.to_string();
-    if msg.starts_with("yaml:") {
-        msg
-    } else {
-        format!("yaml: unmarshal errors:\n  {msg}")
-    }
+fn yaml_decode(err: serde_yaml::Error) -> YamlError {
+    YamlError::Decode(err.to_string())
 }
 
 pub(crate) fn zero_duration() -> Duration {
@@ -133,6 +131,89 @@ where
 {
     let text = deserialize_string_or_scalar(deserializer)?;
     Duration::parse(&text).map_err(de::Error::custom)
+}
+
+/// `for` and `keep_firing_for`. Zero is unset, so it is [`None`].
+pub(crate) fn deserialize_unset_duration<'de, D>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let duration = deserialize_duration(deserializer)?;
+    Ok((duration.as_nanos_i64() != 0).then_some(duration))
+}
+
+/// Alert `limit`. Zero is omitted, so it is [`None`].
+pub(crate) fn deserialize_limit<'de, D>(deserializer: D) -> Result<Option<NonZero<i64>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Limit;
+
+    impl Visitor<'_> for Limit {
+        type Value = Option<NonZero<i64>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an integer limit")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(NonZero::new(value))
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            let value = i64::try_from(value).map_err(E::custom)?;
+            Ok(NonZero::new(value))
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            if value.is_empty() {
+                return Ok(None);
+            }
+            let value = value.parse::<i64>().map_err(E::custom)?;
+            Ok(NonZero::new(value))
+        }
+    }
+
+    deserializer.deserialize_any(Limit)
+}
+
+pub(crate) fn deserialize_metric_type<'de, D>(
+    deserializer: D,
+) -> Result<Option<MetricTypeName>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let text = deserialize_string_or_scalar(deserializer)?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(match MetricType::parse(&text) {
+        Some(metric_type) => MetricTypeName::Known(metric_type),
+        None => MetricTypeName::Unrecognized(text),
+    }))
+}
+
+pub(crate) fn serialize_metric_type<S>(
+    metric_type: &Option<MetricTypeName>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match metric_type {
+        Some(metric_type) => serializer.serialize_str(metric_type.as_str()),
+        None => serializer.serialize_none(),
+    }
 }
 
 pub(crate) fn deserialize_opt_duration<'de, D>(
@@ -285,42 +366,42 @@ fn scalar_string(value: &Value) -> Option<String> {
     }
 }
 
-fn check_unknown(text: &str, value: &Value) -> Result<(), String> {
-    let mut errs = Vec::new();
+fn check_unknown(text: &str, value: &Value) -> Result<(), YamlError> {
+    let mut problems = Vec::new();
     if let Value::Mapping(map) = value {
-        unknown_keys(text, map, &["groups"], "rulefmt.RuleGroups", &mut errs);
+        unknown_keys(text, map, &["groups"], "rulefmt.RuleGroups", &mut problems);
         if let Some(Value::Sequence(groups)) = mapping_get(map, "groups") {
             for group in groups {
-                check_group(text, group, &mut errs);
+                check_group(text, group, &mut problems);
             }
         }
     }
-    if errs.is_empty() {
+    if problems.is_empty() {
         Ok(())
     } else {
-        Err(format_unknown(&errs))
+        Err(YamlError::Problems(problems))
     }
 }
 
-fn check_group(text: &str, value: &Value, errs: &mut Vec<(u32, String)>) {
+fn check_group(text: &str, value: &Value, problems: &mut Vec<YamlProblem>) {
     let Value::Mapping(map) = value else {
         return;
     };
-    unknown_keys(text, map, GROUP_FIELDS, "rulefmt.RuleGroup", errs);
+    unknown_keys(text, map, GROUP_FIELDS, "rulefmt.RuleGroup", problems);
     if let Some(Value::Sequence(rules)) = mapping_get(map, "rules") {
         for rule in rules {
-            check_rule(text, rule, errs);
+            check_rule(text, rule, problems);
         }
     }
 }
 
-fn check_rule(text: &str, value: &Value, errs: &mut Vec<(u32, String)>) {
+fn check_rule(text: &str, value: &Value, problems: &mut Vec<YamlProblem>) {
     let Value::Mapping(map) = value else {
         return;
     };
-    unknown_keys(text, map, RULE_FIELDS, "rulefmt.Rule", errs);
+    unknown_keys(text, map, RULE_FIELDS, "rulefmt.Rule", problems);
     if let Some(Value::Mapping(meta)) = mapping_get(map, "metadata") {
-        unknown_keys(text, meta, META_FIELDS, "metadata.Metadata", errs);
+        unknown_keys(text, meta, META_FIELDS, "metadata.Metadata", problems);
     }
 }
 
@@ -329,36 +410,25 @@ fn unknown_keys(
     map: &Mapping,
     allowed: &[&str],
     type_name: &str,
-    errs: &mut Vec<(u32, String)>,
+    problems: &mut Vec<YamlProblem>,
 ) {
     for key in map.keys() {
         let Some(name) = key.as_str() else {
-            errs.push((0, "mapping key must be a string".to_owned()));
+            problems.push(YamlProblem::NonStringKey);
             continue;
         };
         if !allowed.contains(&name) {
-            errs.push((
-                key_line(text, name),
-                format!("field {name} not found in type {type_name}"),
-            ));
+            problems.push(YamlProblem::UnknownField {
+                line: key_line(text, name),
+                name: name.to_owned(),
+                type_name: type_name.to_owned(),
+            });
         }
     }
 }
 
 fn mapping_get<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
     map.get(Value::String(key.to_owned()))
-}
-
-fn format_unknown(errs: &[(u32, String)]) -> String {
-    let mut out = String::from("yaml: unmarshal errors:");
-    for (line, message) in errs {
-        if *line == 0 {
-            out.push_str(&format!("\n  {message}"));
-        } else {
-            out.push_str(&format!("\n  line {line}: {message}"));
-        }
-    }
-    out
 }
 
 fn key_line(text: &str, key: &str) -> u32 {
@@ -370,7 +440,7 @@ fn key_line(text: &str, key: &str) -> u32 {
     0
 }
 
-fn resolve_merges(value: &mut Value) -> Result<(), String> {
+fn resolve_merges(value: &mut Value) -> Result<(), YamlError> {
     match value {
         Value::Sequence(items) => {
             for item in items {
@@ -398,7 +468,7 @@ fn resolve_merges(value: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_merge(out: &mut Mapping, value: &Value) -> Result<(), String> {
+fn apply_merge(out: &mut Mapping, value: &Value) -> Result<(), YamlError> {
     match value {
         Value::Mapping(map) => {
             for (key, child) in map {
@@ -416,9 +486,7 @@ fn apply_merge(out: &mut Mapping, value: &Value) -> Result<(), String> {
         }
         Value::Null => Ok(()),
         Value::Tagged(tagged) => apply_merge(out, &tagged.value),
-        Value::Bool(_) | Value::Number(_) | Value::String(_) => {
-            Err("yaml: merge value must be a mapping or a sequence of mappings".to_owned())
-        }
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => Err(YamlError::BadMerge),
     }
 }
 
