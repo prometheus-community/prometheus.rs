@@ -1,0 +1,18 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "generated": "2026-11-10",
+  "cases": 3517,
+  "exact_payload_snapshots": 15861,
+  "append_only_failures": 232,
+  "capacity_cases": 4,
+  "compression": "zstd 1.5.7, default compression level",
+  "decompressed_bytes": 138402756,
+  "decompressed_sha256": "b0a33e9096e5797f2c7e407545968580662d147225558a0bff4931684a2f1e57",
+  "reproducibility": "Two independent Go generations and compressed outputs are byte-identical. Go chunkenc and model/histogram sources have no worktree diff. Generator imports were regrouped afterward; behavior is unchanged.",
+  "sha256": {
+    "testdata/tsdb/HISTOGRAM-ENCODING.md": "c7a95b210b3179a0b06392b6e0cab8e46193df3302bdf446cc9784d0b0e0bfd5",
+    "testdata/tsdb/histogram-encoding.jsonl.zst": "90ebb643b935e65638b90d9827cebcac722a6e5f21ff6ce97de7e0be8560b28b",
+    "testdata/tsdb/histogram-replay/expected.json": "7d02ee374ea61961809ce553c2010e888dadb2699703f48882a66390fd119384",
+    "tools/generate-histogram-encoding-fixtures.go": "e8eb191cb8c4cd172df1c64210ed090515be8ae9eb674df4d4d2ba430e122612"
+  }
+}
