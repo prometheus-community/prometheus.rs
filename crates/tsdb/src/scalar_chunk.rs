@@ -48,12 +48,10 @@ impl ScalarChunk {
     /// Append one sample, checking capacity and timestamp order first.
     pub(crate) fn append_checked(&mut self, sample: Sample<f64>) -> Result<()> {
         if self.count == usize::from(u16::MAX) {
-            return Err(ErrorKind::InvalidData("scalar chunk capacity exceeded").into());
+            return Err(ErrorKind::ChunkCapacityExceeded.into());
         }
         if self.count > 0 && sample.timestamp < self.timestamp {
-            return Err(
-                ErrorKind::InvalidData("scalar chunk timestamps must be nondecreasing").into(),
-            );
+            return Err(ErrorKind::OutOfOrderTimestamp.into());
         }
         // A sample needs at most 80 timestamp and 77 value bits.
         self.sink

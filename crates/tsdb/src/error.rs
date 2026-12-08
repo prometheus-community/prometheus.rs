@@ -49,6 +49,10 @@ pub enum ErrorKind {
     InvalidData(&'static str),
     /// This reader does not support the chunk encoding tag.
     UnsupportedEncoding(u8),
+    /// A chunk reached its maximum sample capacity (65,535 samples).
+    ChunkCapacityExceeded,
+    /// A sample timestamp was earlier than the preceding sample in the chunk.
+    OutOfOrderTimestamp,
 }
 
 /// Result of a TSDB operation.
@@ -67,6 +71,8 @@ impl fmt::Display for ErrorKind {
             Self::UnexpectedEof => f.write_str("truncated TSDB record"),
             Self::InvalidData(reason) => write!(f, "invalid TSDB data: {reason}"),
             Self::UnsupportedEncoding(tag) => write!(f, "unsupported chunk encoding {tag}"),
+            Self::ChunkCapacityExceeded => f.write_str("chunk capacity exceeded"),
+            Self::OutOfOrderTimestamp => f.write_str("chunk timestamps must be nondecreasing"),
         }
     }
 }
@@ -120,5 +126,18 @@ mod tests {
             unsupported.into_kind(),
             ErrorKind::UnsupportedEncoding(99)
         ));
+
+        let capacity = Error::from(ErrorKind::ChunkCapacityExceeded);
+        assert!(matches!(capacity.kind(), ErrorKind::ChunkCapacityExceeded));
+        assert_eq!(capacity.to_string(), "chunk capacity exceeded");
+        assert!(matches!(
+            capacity.into_kind(),
+            ErrorKind::ChunkCapacityExceeded
+        ));
+
+        let order = Error::from(ErrorKind::OutOfOrderTimestamp);
+        assert!(matches!(order.kind(), ErrorKind::OutOfOrderTimestamp));
+        assert_eq!(order.to_string(), "chunk timestamps must be nondecreasing");
+        assert!(matches!(order.into_kind(), ErrorKind::OutOfOrderTimestamp));
     }
 }

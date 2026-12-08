@@ -1,12 +1,67 @@
 use crate::ErrorKind;
-use std::{borrow::Cow, iter::FusedIterator};
+use std::{borrow::Cow, fmt, iter::FusedIterator};
 
-use crate::{Result, Sample, SampleValue, XorSamples};
+use crate::{FloatChunkEncoding, Result, Sample, SampleValue, XorSamples};
+
+/// Wire encoding tag of a Prometheus chunk payload, like Go's `chunkenc.Encoding`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+#[repr(u8)]
+pub enum ChunkEncoding {
+    /// Classic XOR float encoding (tag 1), without start timestamps.
+    Xor = 1,
+}
+
+impl ChunkEncoding {
+    /// Return the Prometheus wire encoding tag.
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    const fn header_length(self) -> usize {
+        match self {
+            Self::Xor => 2,
+        }
+    }
+}
+
+impl From<ChunkEncoding> for u8 {
+    fn from(encoding: ChunkEncoding) -> Self {
+        encoding.as_u8()
+    }
+}
+
+impl From<FloatChunkEncoding> for ChunkEncoding {
+    fn from(encoding: FloatChunkEncoding) -> Self {
+        match encoding {
+            FloatChunkEncoding::Xor => Self::Xor,
+        }
+    }
+}
+
+impl TryFrom<u8> for ChunkEncoding {
+    type Error = crate::Error;
+
+    fn try_from(tag: u8) -> Result<Self> {
+        match tag {
+            1 => Ok(Self::Xor),
+            other => Err(ErrorKind::UnsupportedEncoding(other).into()),
+        }
+    }
+}
+
+impl fmt::Display for ChunkEncoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Xor => f.write_str("XOR"),
+        }
+    }
+}
 
 /// A fallible iterator over any supported Prometheus chunk payload.
 ///
-/// Accepts encoding tag 1 (XOR). The payload includes its sample-count
-/// header, but excludes segment framing and CRC32C.
+/// Accepts [`ChunkEncoding::Xor`] (tag 1). The payload includes its
+/// sample-count header, but excludes segment framing and CRC32C.
 #[derive(Clone, Debug)]
 pub struct ChunkSamples<'a> {
     decoder: Decoder<'a>,
@@ -19,15 +74,14 @@ enum Decoder<'a> {
 }
 
 impl<'a> ChunkSamples<'a> {
-    /// Select a decoder by the chunk's on-disk encoding tag.
-    pub fn new(encoding: u8, data: &'a [u8]) -> Result<Self> {
+    /// Select a decoder by the chunk's validated encoding.
+    pub fn new(encoding: ChunkEncoding, data: &'a [u8]) -> Result<Self> {
         Self::from_storage(encoding, Cow::Borrowed(data), 0)
     }
 
-    fn from_storage(encoding: u8, data: Cow<'a, [u8]>, offset: usize) -> Result<Self> {
+    fn from_storage(encoding: ChunkEncoding, data: Cow<'a, [u8]>, offset: usize) -> Result<Self> {
         let decoder = match encoding {
-            1 => Decoder::Xor(XorSamples::from_storage(data, offset)?),
-            other => return Err(ErrorKind::UnsupportedEncoding(other).into()),
+            ChunkEncoding::Xor => Decoder::Xor(XorSamples::from_storage(data, offset)?),
         };
         Ok(Self { decoder })
     }
@@ -66,7 +120,7 @@ impl FusedIterator for ChunkSamples<'_> {}
 /// The chunk either borrows or owns its bytes.
 #[derive(Clone, Debug)]
 pub struct EncodedChunk<'a> {
-    encoding: u8,
+    encoding: ChunkEncoding,
     data: Cow<'a, [u8]>,
     offset: usize,
 }
@@ -79,32 +133,26 @@ impl<'a> EncodedChunk<'a> {
     /// timestamps and excess samples return errors without producing a partial
     /// chunk.
     pub fn from_float_samples(
-        encoding: crate::FloatChunkEncoding,
+        encoding: FloatChunkEncoding,
         samples: impl IntoIterator<Item = Sample<f64>>,
     ) -> Result<EncodedChunk<'static>> {
         let bytes = crate::scalar_chunk::encode(encoding, samples)?;
-        let tag = match encoding {
-            crate::FloatChunkEncoding::Xor => 1,
-        };
-        EncodedChunk::from_bytes(tag, bytes)
+        EncodedChunk::from_bytes(ChunkEncoding::from(encoding), bytes)
     }
 
-    /// Borrow a standalone payload, validating its encoding and sample header.
+    /// Borrow a standalone payload, validating its sample header.
     /// No segment checksum is available; sample bodies are validated lazily.
-    pub fn new(encoding: u8, data: &'a [u8]) -> Result<Self> {
+    pub fn new(encoding: ChunkEncoding, data: &'a [u8]) -> Result<Self> {
         Self::from_storage(encoding, Cow::Borrowed(data), 0)
     }
 
     /// Own a standalone payload without copying it, validating its sample header.
-    pub fn from_bytes(encoding: u8, data: Vec<u8>) -> Result<EncodedChunk<'static>> {
+    pub fn from_bytes(encoding: ChunkEncoding, data: Vec<u8>) -> Result<EncodedChunk<'static>> {
         EncodedChunk::from_storage(encoding, Cow::Owned(data), 0)
     }
 
-    fn from_storage(encoding: u8, data: Cow<'a, [u8]>, offset: usize) -> Result<Self> {
-        let header_length = match encoding {
-            1 => 2,
-            other => return Err(ErrorKind::UnsupportedEncoding(other).into()),
-        };
+    fn from_storage(encoding: ChunkEncoding, data: Cow<'a, [u8]>, offset: usize) -> Result<Self> {
+        let header_length = encoding.header_length();
         data.get(offset..)
             .and_then(|bytes| bytes.get(..header_length))
             .ok_or_else(|| crate::Error::from(ErrorKind::UnexpectedEof))?;
@@ -115,8 +163,8 @@ impl<'a> EncodedChunk<'a> {
         })
     }
 
-    /// Return the Prometheus wire encoding tag.
-    pub fn encoding(&self) -> u8 {
+    /// Return the chunk's encoding.
+    pub fn encoding(&self) -> ChunkEncoding {
         self.encoding
     }
 
@@ -154,7 +202,7 @@ impl<'a> EncodedChunk<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FloatChunkEncoding;
+    use std::num::NonZeroI64;
 
     fn sample_xor_chunk() -> (Vec<u8>, Vec<Sample<f64>>) {
         let input = vec![
@@ -180,7 +228,7 @@ mod tests {
         (encoded.bytes().to_vec(), input)
     }
 
-    fn collect_floats(iter: ChunkSamples<'_>) -> Vec<(i64, Option<i64>, u64)> {
+    fn collect_floats(iter: ChunkSamples<'_>) -> Vec<(i64, Option<NonZeroI64>, u64)> {
         iter.map(|item| {
             let sample = item.unwrap();
             (
@@ -193,6 +241,25 @@ mod tests {
     }
 
     #[test]
+    fn chunk_encoding_converts_wire_tags() {
+        assert_eq!(ChunkEncoding::try_from(1).unwrap(), ChunkEncoding::Xor);
+        assert_eq!(ChunkEncoding::Xor.as_u8(), 1);
+        assert_eq!(u8::from(ChunkEncoding::Xor), 1);
+        assert_eq!(
+            ChunkEncoding::from(FloatChunkEncoding::Xor),
+            ChunkEncoding::Xor
+        );
+        assert_eq!(ChunkEncoding::Xor.to_string(), "XOR");
+
+        for tag in [0u8, 255u8] {
+            assert!(matches!(
+                ChunkEncoding::try_from(tag).as_ref().map_err(|e| e.kind()),
+                Err(ErrorKind::UnsupportedEncoding(got)) if *got == tag
+            ));
+        }
+    }
+
+    #[test]
     fn encoded_chunk_new_samples_and_into_owned() {
         let (raw, input) = sample_xor_chunk();
         let expected: Vec<_> = input
@@ -201,15 +268,15 @@ mod tests {
             .collect();
 
         let owned_from_borrowed = {
-            let borrowed = EncodedChunk::new(1, &raw).unwrap();
-            assert_eq!(borrowed.encoding(), 1);
+            let borrowed = EncodedChunk::new(ChunkEncoding::Xor, &raw).unwrap();
+            assert_eq!(borrowed.encoding(), ChunkEncoding::Xor);
             assert_eq!(borrowed.num_samples(), 3);
             assert_eq!(borrowed.bytes(), raw.as_slice());
             assert_eq!(collect_floats(borrowed.samples().unwrap()), expected);
             borrowed.into_owned()
         };
         drop(raw);
-        assert_eq!(owned_from_borrowed.encoding(), 1);
+        assert_eq!(owned_from_borrowed.encoding(), ChunkEncoding::Xor);
         assert_eq!(owned_from_borrowed.num_samples(), 3);
         assert_eq!(
             collect_floats(owned_from_borrowed.samples().unwrap()),
@@ -227,7 +294,7 @@ mod tests {
     fn chunk_samples_new_and_into_owned_detach_mid_iteration() {
         let (raw, input) = sample_xor_chunk();
         let mut owned = {
-            let mut samples = ChunkSamples::new(1, &raw).unwrap();
+            let mut samples = ChunkSamples::new(ChunkEncoding::Xor, &raw).unwrap();
             assert_eq!(samples.size_hint(), (0, Some(3)));
             let first = samples.next().unwrap().unwrap();
             assert_eq!(first.timestamp, input[0].timestamp);
@@ -259,37 +326,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_encoding_and_short_headers() {
-        for tag in [0u8, 255u8] {
-            assert!(matches!(
-                EncodedChunk::new(tag, &[0, 0]).as_ref().map_err(|e| e.kind()),
-                Err(ErrorKind::UnsupportedEncoding(got)) if *got == tag
-            ));
-            assert!(matches!(
-                EncodedChunk::from_bytes(tag, vec![0, 0])
-                    .as_ref()
-                    .map_err(|e| e.kind()),
-                Err(ErrorKind::UnsupportedEncoding(got)) if *got == tag
-            ));
-            assert!(matches!(
-                ChunkSamples::new(tag, &[0, 0]).as_ref().map_err(|e| e.kind()),
-                Err(ErrorKind::UnsupportedEncoding(got)) if *got == tag
-            ));
-        }
-
+    fn rejects_short_headers() {
         for short in [&[][..], &[0]] {
             assert!(matches!(
-                EncodedChunk::new(1, short).as_ref().map_err(|e| e.kind()),
-                Err(ErrorKind::UnexpectedEof)
-            ));
-            assert!(matches!(
-                EncodedChunk::from_bytes(1, short.to_vec())
+                EncodedChunk::new(ChunkEncoding::Xor, short)
                     .as_ref()
                     .map_err(|e| e.kind()),
                 Err(ErrorKind::UnexpectedEof)
             ));
             assert!(matches!(
-                ChunkSamples::new(1, short).as_ref().map_err(|e| e.kind()),
+                EncodedChunk::from_bytes(ChunkEncoding::Xor, short.to_vec())
+                    .as_ref()
+                    .map_err(|e| e.kind()),
+                Err(ErrorKind::UnexpectedEof)
+            ));
+            assert!(matches!(
+                ChunkSamples::new(ChunkEncoding::Xor, short)
+                    .as_ref()
+                    .map_err(|e| e.kind()),
                 Err(ErrorKind::UnexpectedEof)
             ));
         }
@@ -298,7 +352,7 @@ mod tests {
     #[test]
     fn truncated_body_fails_lazily_and_fuses() {
         // Header claims 1 sample, body is empty: construction succeeds, iteration fails and fuses.
-        let chunk = EncodedChunk::new(1, &[0, 1]).unwrap();
+        let chunk = EncodedChunk::new(ChunkEncoding::Xor, &[0, 1]).unwrap();
         assert_eq!(chunk.num_samples(), 1);
         let mut samples = chunk.samples().unwrap();
         assert_eq!(samples.size_hint(), (0, Some(1)));
@@ -316,7 +370,7 @@ mod tests {
         // Truncated multi-sample body yields earlier samples, then UnexpectedEof, then fuses.
         let (raw, _) = sample_xor_chunk();
         let truncated = &raw[..raw.len() - 1];
-        let mut samples = ChunkSamples::new(1, truncated).unwrap();
+        let mut samples = ChunkSamples::new(ChunkEncoding::Xor, truncated).unwrap();
         let mut saw_eof = false;
         for item in samples.by_ref() {
             match item {

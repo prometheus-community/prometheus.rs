@@ -3,8 +3,9 @@
 mod zst;
 
 use prometheus_tsdb::ErrorKind;
-use prometheus_tsdb::{EncodedChunk, FloatChunkEncoding, Result, Sample};
+use prometheus_tsdb::{ChunkEncoding, EncodedChunk, FloatChunkEncoding, Result, Sample};
 use serde::Deserialize;
+use std::num::NonZeroI64;
 
 #[derive(Deserialize)]
 struct Point {
@@ -56,7 +57,7 @@ fn encoded_bytes_match_go_for_replay_and_encoding_boundaries() -> Result<()> {
             .iter()
             .map(|p| Sample {
                 timestamp: p.time,
-                start_timestamp: (p.start != 0).then_some(p.start),
+                start_timestamp: NonZeroI64::new(p.start),
                 value: f64::from_bits(u64::from_str_radix(&p.bits, 16).unwrap()),
             })
             .collect();
@@ -65,7 +66,8 @@ fn encoded_bytes_match_go_for_replay_and_encoding_boundaries() -> Result<()> {
                 encoding,
                 points[..snapshot.count].iter().copied(),
             )?;
-            assert_eq!(chunk.encoding(), case.encoding);
+            assert_eq!(chunk.encoding(), ChunkEncoding::try_from(case.encoding)?);
+            assert_eq!(chunk.encoding().as_u8(), case.encoding);
             assert_eq!(chunk.num_samples(), snapshot.count);
             assert_eq!(
                 chunk.bytes(),
@@ -116,9 +118,7 @@ fn invalid_scalar_inputs_fail_without_reading_the_remaining_iterator() {
             (EncodedChunk::from_float_samples(encoding, reversed))
                 .as_ref()
                 .map_err(|e| e.kind()),
-            Err(ErrorKind::InvalidData(
-                "scalar chunk timestamps must be nondecreasing"
-            ))
+            Err(ErrorKind::OutOfOrderTimestamp)
         ));
         let oversized = std::iter::repeat_n(sample(0), 65536)
             .chain(std::iter::from_fn(|| panic!("read after chunk capacity")));
@@ -126,7 +126,7 @@ fn invalid_scalar_inputs_fail_without_reading_the_remaining_iterator() {
             (EncodedChunk::from_float_samples(encoding, oversized))
                 .as_ref()
                 .map_err(|e| e.kind()),
-            Err(ErrorKind::InvalidData("scalar chunk capacity exceeded"))
+            Err(ErrorKind::ChunkCapacityExceeded)
         ));
     }
 }

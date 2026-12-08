@@ -266,7 +266,9 @@ fn timestamp_overflow() -> Error {
 }
 
 impl XorSamples<'_> {
-    pub(crate) fn into_owned(self) -> XorSamples<'static> {
+    /// Detach the remaining decoder state from its borrowed payload.
+    /// Already owned payloads are moved without copying.
+    pub fn into_owned(self) -> XorSamples<'static> {
         XorSamples {
             bits: self.bits.into_owned(),
             remaining: self.remaining,
@@ -307,7 +309,7 @@ mod tests {
 
     // Generated and checked with Prometheus bd517f6636ce1b6263dada9dfecb3fe92c84d96f.
     // crates/tsdb/tools/generate-codec-edge-fixtures.go records the upstream test for each case.
-    type ExpectedSample = (i64, Option<i64>, u64);
+    type ExpectedSample = (i64, Option<std::num::NonZeroI64>, u64);
 
     fn reference_case(name: &str) -> (Vec<u8>, Vec<ExpectedSample>) {
         let corpus: serde_json::Value =
@@ -335,7 +337,7 @@ mod tests {
                 let st = sample["start"].as_i64().unwrap();
                 (
                     sample["timestamp"].as_i64().unwrap(),
-                    (st != 0).then_some(st),
+                    std::num::NonZeroI64::new(st),
                     u64::from_str_radix(sample["bits"].as_str().unwrap(), 16).unwrap(),
                 )
             })

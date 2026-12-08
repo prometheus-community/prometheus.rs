@@ -3,6 +3,11 @@
 version = 4
 
 [[package]]
+name = "benchfmt"
+version = "0.1.0"
+source = "git+https://github.com/bwplotka/benchfmt.rs?rev=123162340c410ac7a051b98e6c3b8d44a4a0c8a4#123162340c410ac7a051b98e6c3b8d44a4a0c8a4"
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -27,6 +32,7 @@ dependencies = [
 name = "prometheus-tsdb"
 version = "0.1.0"
 dependencies = [
+ "benchfmt",
  "ruzstd",
  "serde",
  "serde_json",

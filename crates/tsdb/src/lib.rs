@@ -31,7 +31,7 @@ mod sample;
 mod scalar_chunk;
 mod xor;
 
-pub use chunk::{ChunkSamples, EncodedChunk};
+pub use chunk::{ChunkEncoding, ChunkSamples, EncodedChunk};
 pub use error::{Error, ErrorKind, Result};
 pub use sample::{Sample, SampleValue};
 pub use scalar_chunk::FloatChunkEncoding;

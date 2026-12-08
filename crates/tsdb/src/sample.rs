@@ -1,3 +1,5 @@
+use std::num::NonZeroI64;
+
 /// One sample and its optional start timestamp, in Unix milliseconds.
 ///
 /// The default value type is a scalar float. Chunk iteration uses
@@ -10,7 +12,7 @@ pub struct Sample<T = f64> {
     ///
     /// Prometheus encodes unknown start timestamps as zero. Codecs translate
     /// that sentinel to `None`; known negative start timestamps are preserved.
-    pub start_timestamp: Option<i64>,
+    pub start_timestamp: Option<NonZeroI64>,
     /// Decoded value, including exact scalar floating-point bits.
     pub value: T,
 }
@@ -88,14 +90,15 @@ mod tests {
 
     #[test]
     fn sample_map_and_as_float_preserve_timestamps_and_bits() {
+        assert_eq!(std::mem::size_of::<Sample<f64>>(), 24);
         let sample = Sample {
             timestamp: 42,
-            start_timestamp: Some(-10),
+            start_timestamp: NonZeroI64::new(-10),
             value: -0.0_f64,
         };
         let mapped = sample.map(SampleValue::Float);
         assert_eq!(mapped.timestamp, 42);
-        assert_eq!(mapped.start_timestamp, Some(-10));
+        assert_eq!(mapped.start_timestamp, NonZeroI64::new(-10));
         assert_eq!(
             mapped.value.as_float().unwrap().to_bits(),
             (-0.0_f64).to_bits()
