@@ -1,0 +1,25 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "generated": "2026-11-10",
+  "cases": 819,
+  "ordinary_cases": 735,
+  "consuming_seek_cases": 84,
+  "caps": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    32,
+    255
+  ],
+  "known_duplicate_value_differences": 0,
+  "sha256": {
+    "tools/generate-ooo-replay-fixtures.go": "9555324a0e4ca37ed70317e803779f9416fd5da280843d99e0dee12a985e9dd2",
+    "testdata/tsdb/ooo-replay/README.md": "fe47f27cdeed7925692fd59cb641832b5ffc67e6ef92edf03df76dbad1708de6",
+    "testdata/tsdb/ooo-replay/database/chunks_head/000001": "e4ad4cb9d73ba41497147363de474fdef1efe44a994b775e5e531075d40d9075",
+    "testdata/tsdb/ooo-replay/database/wal/00000000": "2c54a3c187ce21de2ca9e99597963f99693a908ebd0a56aea899f5761ca57037",
+    "testdata/tsdb/ooo-replay/database/wbl/00000000": "08cc60bb4f1d4c831ebaa99cc2b3c87cd5464ba6fd38f884d3bbebab7d925ac0",
+    "testdata/tsdb/ooo-replay/expected.json": "240edb81863b0500ccaa1ed9578474b469d3a4310a1f9619573b8eb7171f3abe"
+  }
+}

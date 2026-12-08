@@ -1,0 +1,17 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "generated": "2026-11-10",
+  "input_streams": 3526,
+  "exact_encoded_chunks": 5528,
+  "decoded_samples": 130088,
+  "compression": "zstd 1.5.7, default compression level",
+  "decompressed_bytes": 148813013,
+  "decompressed_sha256": "310bf4627eaa26c18116fb7ef104dcab96443ac6cfa8c9d2056937921d7d135c",
+  "reproducibility": "Two independent Go generations and compressed outputs are byte-identical. Relevant Go querier/chunkenc/model-histogram sources have no worktree diff.",
+  "sha256": {
+    "testdata/tsdb/SAMPLE-CHUNKS.md": "a9300591dc2c8f6b4fcbea4a23f428cf42500165478a0430e0cab6b7fb80455b",
+    "testdata/tsdb/histogram-encoding.jsonl.zst": "90ebb643b935e65638b90d9827cebcac722a6e5f21ff6ce97de7e0be8560b28b",
+    "testdata/tsdb/sample-chunks.jsonl.zst": "13fa738f7a6a76509d25a1bf2f0485f9949e9155f3c88e49aa107c71157ccd96",
+    "tools/generate-sample-chunk-fixtures.go": "c23b9190f5e29215c05ca7ea3084b47813d5f9d0e9eeb1f097363079830e5bae"
+  }
+}

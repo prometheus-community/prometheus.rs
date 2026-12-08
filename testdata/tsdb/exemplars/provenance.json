@@ -1,0 +1,20 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "generated": "2026-11-10",
+  "go_label_build": "default stringlabels",
+  "replay_configurations": 75,
+  "queries_per_backend": 4050,
+  "reproducibility": "Two final independent Go fixture trees were byte-identical.",
+  "sha256": {
+    "testdata/tsdb/exemplars/README.md": "7d3ee3caedf6d75deac9353039633242bcb28be558a1ee1c498f49cedede2de7",
+    "testdata/tsdb/exemplars/cutoff/wal/00000001": "563424da3384bfeb598315f5f74876575db6748309fe8716cffee46c7397b30a",
+    "testdata/tsdb/exemplars/cutoff/wal/checkpoint.00000000/00000000": "11c702431884c22b284567b8a07cda3c078fe7ca7718c65a82c3869f99a47a18",
+    "testdata/tsdb/exemplars/cutoff/wbl/00000000": "47ca87ba4c4036c800b889df5f79c156d0c7f09cbeb3370d195ab81d75434177",
+    "testdata/tsdb/exemplars/expected.json": "41f2867275f721c2143e82cf776ceced3209e0fd91a012cd0a98107d450010e4",
+    "testdata/tsdb/exemplars/mixed/wal/00000000": "563424da3384bfeb598315f5f74876575db6748309fe8716cffee46c7397b30a",
+    "testdata/tsdb/exemplars/mixed/wbl/00000000": "47ca87ba4c4036c800b889df5f79c156d0c7f09cbeb3370d195ab81d75434177",
+    "testdata/tsdb/exemplars/only/wal/00000000": "0f4a1ce9c0812663bb790a2b4c6b8fb08ffb22cc2d39818a9f1ba28b404e7125",
+    "testdata/tsdb/exemplars/only/wbl/00000000": "47ca87ba4c4036c800b889df5f79c156d0c7f09cbeb3370d195ab81d75434177",
+    "tools/generate-exemplar-fixtures.go": "d02cf5c4ea3638ac3aa9388cb2a9c3276ade5c21fd6b34f0d608114b564a9d2f"
+  }
+}

@@ -1,0 +1,48 @@
+[
+  {
+    "reference": 2,
+    "labels": {
+      "a": "1"
+    },
+    "chunks": [
+      {
+        "min_time": 0,
+        "max_time": 10,
+        "reference": 8
+      },
+      {
+        "min_time": 11,
+        "max_time": 20,
+        "reference": 8
+      },
+      {
+        "min_time": 21,
+        "max_time": 30,
+        "reference": 8
+      }
+    ]
+  },
+  {
+    "reference": 4,
+    "labels": {
+      "a": "2"
+    },
+    "chunks": [
+      {
+        "min_time": 0,
+        "max_time": 10,
+        "reference": 16
+      },
+      {
+        "min_time": 11,
+        "max_time": 20,
+        "reference": 16
+      },
+      {
+        "min_time": 21,
+        "max_time": 30,
+        "reference": 24
+      }
+    ]
+  }
+]

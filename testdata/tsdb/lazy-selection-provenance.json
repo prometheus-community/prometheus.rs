@@ -1,0 +1,12 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "generated": "2026-11-10",
+  "cases": 48,
+  "known_oracle_differences": 0,
+  "remaining_work": "Matcher postings remain materialized; broader corruption and fuzz coverage remain ongoing.",
+  "sha256": {
+    "tools/generate-lazy-selection-fixtures.go": "11b2376c962a8051e99a2fa4a67471b59df8d5467f480339971c53c9bbcfda73",
+    "testdata/tsdb/lazy-selection.json": "2e9f57a208f0658dd49a47adbd5b39bf3a63b47d9dc20ee57758a0ca46ad484f",
+    "testdata/tsdb/LAZY-SELECTION.md": "091edd609af7d78680c0f635cca20d1e3da7747bd594640ae5e068dda371e2fd"
+  }
+}

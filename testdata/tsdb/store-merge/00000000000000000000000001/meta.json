@@ -1,0 +1,11 @@
+{
+  "maxTime": 81,
+  "minTime": -100,
+  "stats": {
+    "numChunks": 7,
+    "numSamples": 7,
+    "numSeries": 1
+  },
+  "ulid": "00000000000000000000000001",
+  "version": 1
+}

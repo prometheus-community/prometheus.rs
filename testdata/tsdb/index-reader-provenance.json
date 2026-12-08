@@ -1,0 +1,12 @@
+{
+  "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "generated": "2026-11-10",
+  "cases": 291,
+  "known_oracle_differences": 0,
+  "differences_outside_oracle": "Rust consumes seek results, validates selected postings eagerly, propagates LabelNamesFor input errors and shards lazily. Go SortedPostings is identity for persisted indexes.",
+  "sha256": {
+    "tools/generate-index-reader-fixtures.go": "afbae8261b748ed68319bf6c7a66cc394bfae10fea7468ddeaa7ccd058e435b8",
+    "testdata/tsdb/index-reader.json": "95606da797857c69fdfd3511e82f3ac178944e2a1f4fa1b46fbe4ab904f775b0",
+    "testdata/tsdb/INDEX-READER.md": "eaaa36f9e85f95b226345a7d0b02c61e510b97853f862130fca64ca085a75585"
+  }
+}

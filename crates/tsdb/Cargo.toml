@@ -3,14 +3,66 @@ name = "prometheus-tsdb"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# Parts of src/ port Go standard library code; see LICENSE-Go.
+license = "Apache-2.0 AND BSD-3-Clause"
 repository.workspace = true
-description = "Experimental Prometheus TSDB crate (no-op skeleton)"
+description = "Rust reader and head writer for Prometheus TSDB data directories"
 readme = "README.md"
 keywords = ["prometheus", "tsdb", "metrics", "timeseries"]
-categories = ["database-implementations"]
+categories = ["database-implementations", "parser-implementations"]
+
+[features]
+default = []
+mmap = ["dep:memmap2"]
 
 [dependencies]
+crc32c = "=0.6.9"
+regex = "1.12"
+regex-syntax = "0.8"
+memmap2 = { version = "0.9.12", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+snap = "1.1.1"
+ruzstd = "0.9.0"
+twox-hash = { version = "2.1.2", default-features = false, features = ["xxhash64"] }
 
-[lints]
-workspace = true
+[dev-dependencies]
+benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", rev = "123162340c410ac7a051b98e6c3b8d44a4a0c8a4" }
+
+# Not `[lints] workspace = true`: the workspace forbids unsafe code, and the
+# optional `mmap` feature needs a few narrow `allow(unsafe_code)` entry points.
+# Default builds still contain no unsafe code.
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
+
+[[bench]]
+name = "reader"
+harness = false
+
+[[bench]]
+name = "workloads"
+harness = false
+
+[[bench]]
+name = "append"
+harness = false
+
+[[bench]]
+name = "compaction"
+harness = false
+
+[[bench]]
+name = "view_contention"
+harness = false
+
+[[bench]]
+name = "write_contention"
+harness = false
+
+[[bench]]
+name = "compaction_locks"
+harness = false

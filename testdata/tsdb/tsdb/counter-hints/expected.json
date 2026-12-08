@@ -1,0 +1,802 @@
+{
+  "series": [
+    {
+      "labels": {
+        "__name__": "counter_float",
+        "scenario": "not_reset"
+      },
+      "samples": [
+        {
+          "histogram": {
+            "count_bits": "4025000000000000",
+            "counter_reset_hint": 0,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "4025000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4024000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 100
+        },
+        {
+          "histogram": {
+            "count_bits": "4027000000000000",
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "4027000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4026000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 110
+        },
+        {
+          "histogram": {
+            "count_bits": "4029000000000000",
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "4029000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4028000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 120
+        },
+        {
+          "histogram": {
+            "count_bits": "402b000000000000",
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "402b000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "402a000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 130
+        },
+        {
+          "histogram": {
+            "count_bits": "402d000000000000",
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "402d000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "402c000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 140
+        }
+      ]
+    },
+    {
+      "labels": {
+        "__name__": "counter_float",
+        "scenario": "reset"
+      },
+      "samples": [
+        {
+          "histogram": {
+            "count_bits": "4025000000000000",
+            "counter_reset_hint": 0,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "4025000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4024000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 100
+        },
+        {
+          "histogram": {
+            "count_bits": "4027000000000000",
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "4027000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4026000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 110
+        },
+        {
+          "histogram": {
+            "count_bits": "4029000000000000",
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "4029000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4028000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 120
+        },
+        {
+          "histogram": {
+            "count_bits": "4016000000000000",
+            "counter_reset_hint": 0,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "4016000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4014000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 130
+        },
+        {
+          "histogram": {
+            "count_bits": "401a000000000000",
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "401a000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4018000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 140
+        }
+      ]
+    },
+    {
+      "labels": {
+        "__name__": "counter_float",
+        "scenario": "unknown"
+      },
+      "samples": [
+        {
+          "histogram": {
+            "count_bits": "4025000000000000",
+            "counter_reset_hint": 0,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "4025000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4024000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 100
+        },
+        {
+          "histogram": {
+            "count_bits": "4027000000000000",
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "4027000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4026000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 110
+        },
+        {
+          "histogram": {
+            "count_bits": "4029000000000000",
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "4029000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4028000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 120
+        },
+        {
+          "histogram": {
+            "count_bits": "402b000000000000",
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "402b000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "402a000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 130
+        },
+        {
+          "histogram": {
+            "count_bits": "402d000000000000",
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets_bits": [],
+            "negative_spans": [],
+            "positive_buckets_bits": [
+              "402d000000000000"
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "402c000000000000",
+            "zero_count_bits": "0000000000000000",
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "float_histogram",
+          "start_timestamp": 50,
+          "timestamp": 140
+        }
+      ]
+    },
+    {
+      "labels": {
+        "__name__": "counter_integer",
+        "scenario": "not_reset"
+      },
+      "samples": [
+        {
+          "histogram": {
+            "count": 10,
+            "counter_reset_hint": 0,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              10
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4024000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 100
+        },
+        {
+          "histogram": {
+            "count": 11,
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              11
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4026000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 110
+        },
+        {
+          "histogram": {
+            "count": 12,
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              12
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4028000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 120
+        },
+        {
+          "histogram": {
+            "count": 13,
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              13
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "402a000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 130
+        },
+        {
+          "histogram": {
+            "count": 14,
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              14
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "402c000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 140
+        }
+      ]
+    },
+    {
+      "labels": {
+        "__name__": "counter_integer",
+        "scenario": "reset"
+      },
+      "samples": [
+        {
+          "histogram": {
+            "count": 10,
+            "counter_reset_hint": 0,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              10
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4024000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 100
+        },
+        {
+          "histogram": {
+            "count": 11,
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              11
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4026000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 110
+        },
+        {
+          "histogram": {
+            "count": 12,
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              12
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4028000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 120
+        },
+        {
+          "histogram": {
+            "count": 5,
+            "counter_reset_hint": 0,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              5
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4014000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 130
+        },
+        {
+          "histogram": {
+            "count": 6,
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              6
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4018000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 140
+        }
+      ]
+    },
+    {
+      "labels": {
+        "__name__": "counter_integer",
+        "scenario": "unknown"
+      },
+      "samples": [
+        {
+          "histogram": {
+            "count": 10,
+            "counter_reset_hint": 0,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              10
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4024000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 100
+        },
+        {
+          "histogram": {
+            "count": 11,
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              11
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4026000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 110
+        },
+        {
+          "histogram": {
+            "count": 12,
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              12
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "4028000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 120
+        },
+        {
+          "histogram": {
+            "count": 13,
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              13
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "402a000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 130
+        },
+        {
+          "histogram": {
+            "count": 14,
+            "counter_reset_hint": 2,
+            "custom_values_bits": [],
+            "negative_buckets": [],
+            "negative_spans": [],
+            "positive_buckets": [
+              14
+            ],
+            "positive_spans": [
+              {
+                "length": 1,
+                "offset": 0
+              }
+            ],
+            "schema": 2,
+            "sum_bits": "402c000000000000",
+            "zero_count": 0,
+            "zero_threshold_bits": "0000000000000000"
+          },
+          "kind": "histogram",
+          "start_timestamp": 50,
+          "timestamp": 140
+        }
+      ]
+    }
+  ]
+}

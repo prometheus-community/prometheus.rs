@@ -1,0 +1,32 @@
+{
+  "date": "2026-11-16",
+  "prometheus_revision": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "go_version": "go1.26.11 linux/amd64",
+  "generator_command": "go run /abs/tsdb.rs/tools/generate-postings-api-fixtures.go /abs/tsdb.rs /tmp/postings-api",
+  "compress_command": "zstd -19 /tmp/postings-api/expected.json -o expected.json.zst",
+  "independent_runs_byte_identical": true,
+  "compressed_round_trip_verified": true,
+  "counts": {
+    "combinator_trees": 4013,
+    "combinator_calls": 25882,
+    "combinator_error_runs": 1260,
+    "go_stale_state_differences": 5,
+    "matcher_sets": 4932,
+    "block_matcher_sets": 3912,
+    "head_matcher_sets": 1020,
+    "matcher_errors": 174
+  },
+  "sha256": {
+    "tools/generate-postings-api-fixtures.go": "996ee38cfc2841464d04209a2322363ad8016c3c1d2e060243fa683302d66f66",
+    "expected.json (uncompressed)": "22e7dd63f2ab7a8efd52ad60d117e9ae2dd2c14be996cb1e75a1ab141f80089b",
+    "testdata/tsdb/postings-api/expected.json.zst": "f0aabad83373314c132851bd64c606b80966d4fbf0a59ff200ae3f4a89976844",
+    "testdata/tsdb/postings-api/block/index": "6b12603147226f0ae4b5fe5017fe9d0f097a39019fc78d7f34c270e68bf5cdcd",
+    "testdata/tsdb/postings-api/block/chunks/000001": "cc3cc39890b5e202eb0a1cf0fa6e271f0799777f929c6e59872fcf4c572ec714",
+    "testdata/tsdb/postings-api/block/meta.json": "37597c6d5f27abd6ac4e23c348e74d72c5e2edf64d4b1ec96e0e1dfc227ccdf9",
+    "testdata/tsdb/postings-api/block/tombstones": "abef5b6f54ecd8bf74c648edd3fd3f3044587f7f4539ad7eb283571b209914fb",
+    "testdata/tsdb/postings-api/head/wal/00000000": "8ff2f78df264cafcd9faa1a0d835b6f1cc8ca68ae7d407a396cfb078c437d89e",
+    "testdata/tsdb/query/index": "c83714e1277fdc2904bc618d32a7c51e89e6a1ad7c732b0fc7df51ad6ed34a9d",
+    "testdata/tsdb/index-versions/v1/index": "b775447cfdb8c5ed33508d7edfa6500523a3667f8cb329e5a29d796f9e0d715e",
+    "testdata/tsdb/index-versions/v3/index": "89b8004b415365b70dd53d19eb6f238ce92cd64bf09bbb6472378f7dfd08273e"
+  }
+}

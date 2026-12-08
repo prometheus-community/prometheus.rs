@@ -1,0 +1,97 @@
+{
+  "date": "2026-11-17",
+  "prometheus_revision": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "go_version": "go1.26.11 linux/amd64",
+  "generator_command": "go run /path/to/tsdb.rs/tools/generate-merge-errors-fixtures.go /tmp/merge-errors",
+  "compress_command": "zstd -19 /tmp/merge-errors/cases.jsonl -o cases.jsonl.zst",
+  "independent_runs_byte_identical": true,
+  "compressed_round_trip_verified": true,
+  "raw_sha256": {
+    "cases": "f9a6bdbd7f6698045217abf213246df87348f87361f4da2448c52e3b3953f5ce"
+  },
+  "repeat_raw_sha256": {
+    "cases": "f9a6bdbd7f6698045217abf213246df87348f87361f4da2448c52e3b3953f5ce"
+  },
+  "raw_bytes": 42635056,
+  "counts": {
+    "cases": 91,
+    "seek_cases": 39,
+    "error_cases": 52,
+    "error_layouts": 26,
+    "seek_queries": 10764,
+    "seek_series": 32292,
+    "seek_samples": 915300,
+    "seek_ops": 4165668,
+    "seek_op_samples": 3776818,
+    "error_queries": 1248,
+    "error_sample_series": 3744,
+    "error_samples": 62346,
+    "failing_sample_series": 520,
+    "error_ops": 152484,
+    "ops_ending_in_error": 4508,
+    "chunk_series": 3744,
+    "chunks": 21288,
+    "failing_chunk_series": 564,
+    "joined_chunk_errors": 120,
+    "rust_checks_per_backend": 24024,
+    "rust_strict_sample_series_per_backend": 296,
+    "rust_strict_ops_per_backend": 1936
+  },
+  "mutation_checks": {
+    "head_advance": {
+      "change": "src/sample_merge.rs: seek.filter(|_| positioned && false)",
+      "failed_seek_checks": 5406,
+      "by_policy": {
+        "read-only": 1086,
+        "db": 1788,
+        "db-wide": 2532
+      }
+    },
+    "block_consuming": {
+      "change": "src/sample_merge.rs: Some(t) if positioned => samples.seek(t)",
+      "failed_checks": 0,
+      "note": "covered by merge-seek"
+    },
+    "block_seek_chunk_skip": {
+      "change": "src/block.rs: skip chunks with max_time < seek target",
+      "failed_checks": 400
+    },
+    "head_stop_at_range_end": {
+      "change": "src/head_query.rs: return None at timestamp >= range.end",
+      "failed_checks": 8
+    },
+    "reversed_chunk_error_order": {
+      "change": "src/chunk_merge.rs: rev() over source errors",
+      "failed_checks": 216
+    },
+    "tombstones_ignore_chunk_bounds": {
+      "change": "src/block_chunks.rs: (i64::MIN, i64::MAX) bounds",
+      "failed_checks": 4
+    },
+    "note": "Run on a copy of the repository with the buffered backend; the real src/ was not modified."
+  },
+  "sha256": {
+    "tools/generate-merge-errors-fixtures.go": "6ab26cb46ef8e0e3cd435f647feb71a8c438521211886e2cd90dcc7f5aff342b",
+    "tests/merge_errors.rs": "2c38a4589b420b51a76fd4b78a498ad8dd280edd3a79d687376eacf86000bb86",
+    "tests/support/chunk_encoding.rs": "29129b778f785c0575856cc3b6e62fd630d294a3fa89eebe34c3d278df0f3872",
+    "testdata/tsdb/merge-errors/cases.jsonl.zst": "277fec6b0e19fdb8bc2098a5e0c6f7a11bcc109d213122a3f0b3e6513dd58cba",
+    "testdata/tsdb/merge-errors/README.md": "3259541457fcf45629d8e79d351e292d18a30aeef707ce3a02dabc262dfc7088"
+  },
+  "prometheus_sha256": {
+    "storage/merge.go": "8591dce77b14e25a40d3e3e89e0c66ebd725f471b87437d414e01b31ef6b4b68",
+    "tsdb/querier.go": "0d946b878a09e1b441bbf38076c9786b80d78a27a17e3b4a60f0e247da2ccb18",
+    "tsdb/head.go": "670902769252e2cca6e85c6012c4c79d5e8c546188a65be38f70e556f7ecdd53",
+    "tsdb/head_read.go": "87d4be4a728c42ddfbc2896b119a5b183bcf803b80a0e995d869f51182e0a796",
+    "tsdb/chunks/chunks.go": "fe204c4e94acb429a819d70d2f6ed68e615d97284f9c51b1f0d78da294d352db",
+    "tsdb/chunks/head_chunks.go": "0bbf6bfae8205c6109e6a4b3637a2563b2d2a2b739ad7d31bbe232e485e427d3",
+    "tsdb/db.go": "ec6c5421c56bf9dc318c218133640888778fe4c8380c1cb1adac5a8670722532"
+  },
+  "notes": [
+    "Inputs are written by actual Go index, chunk, tombstone, wlog and appender code; corruptions patch chunk records in place before files are recorded.",
+    "read-only reopens OpenDBReadOnly per query (separate handles for Querier and ChunkQuerier); db and db-wide use tsdb.Open on disposable copies with compactions disabled.",
+    "Errors are flattened from errors.Join and classed checksum, encoding or eof; raw texts are kept as go_errors.",
+    "Counts are Go records; rust_* counts are per Rust backend (buffered and mmap) over both Rust variants.",
+    "No Go open or select error occurred.",
+    "Relevant tracked Go source files are unmodified in the checkout. Unrelated untracked Go test files do not participate in go run."
+  ]
+}

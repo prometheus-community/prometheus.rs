@@ -1,0 +1,69 @@
+{
+  "date": "2026-11-16",
+  "prometheus_revision": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+  "go_version": "go1.26.11 linux/amd64",
+  "generator_command": "go run /path/to/tsdb.rs/tools/generate-wal-tombstone-fixtures.go /tmp/wal-tombstones",
+  "compress_command": "zstd -19 /tmp/wal-tombstones/cases.jsonl -o cases.jsonl.zst",
+  "independent_runs_byte_identical": true,
+  "compressed_round_trip_verified": true,
+  "raw_sha256": {
+    "cases": "2a34f7138d2f663ab67c676ec6180cbbbb4f2f0f2e4273bd58dc81c818b1b120"
+  },
+  "repeat_raw_sha256": {
+    "cases": "2a34f7138d2f663ab67c676ec6180cbbbb4f2f0f2e4273bd58dc81c818b1b120"
+  },
+  "counts": {
+    "cases": 1584,
+    "policies": 4752,
+    "tombstone_groups": 16426,
+    "queries": 47520,
+    "series": 322554,
+    "samples": 1217061,
+    "seeks": 5805972,
+    "seek_samples": 2193734,
+    "chunk_series": 322554,
+    "chunks": 376242,
+    "cases_with_reversed": 1140,
+    "layouts": 6,
+    "sequences_per_layout": 264,
+    "policies_per_case": 3,
+    "windows": 5,
+    "seek_sequences": 3
+  },
+  "sha256": {
+    "tools/generate-wal-tombstone-fixtures.go": "f12dc7f2d7bd1b4f111276c4fd49708db795c08308f443c41492a43905e09918",
+    "tests/wal_tombstones.rs": "f4bc66521cffb808b9fdfe371d4302d094047123edfbff84707646fa998532fd",
+    "tests/support/chunk_encoding.rs": "29129b778f785c0575856cc3b6e62fd630d294a3fa89eebe34c3d278df0f3872",
+    "testdata/tsdb/wal-tombstones/cases.jsonl.zst": "18bed37e6d526fc0882731c45d6a28f0fb34a28e34b33eab6c5927d8508a4b7d",
+    "testdata/tsdb/wal-tombstones/README.md": "a44f2f21d4a78d922d6d4af5317b7a8f7789f9bfd72b6ff2a9f132a143590d1e"
+  },
+  "prometheus_sha256": {
+    "tsdb/head_wal.go": "a8d4012825428e5ede12fbdec96589f7ccc2896e8db0f6e585ca76f95f201fa3",
+    "tsdb/head.go": "670902769252e2cca6e85c6012c4c79d5e8c546188a65be38f70e556f7ecdd53",
+    "tsdb/head_read.go": "87d4be4a728c42ddfbc2896b119a5b183bcf803b80a0e995d869f51182e0a796",
+    "tsdb/head_append.go": "afacf050265a0b84550ef7d06d9cb35d80dea993c0b8026290f72f828f2da923",
+    "tsdb/db.go": "ec6c5421c56bf9dc318c218133640888778fe4c8380c1cb1adac5a8670722532",
+    "tsdb/querier.go": "0d946b878a09e1b441bbf38076c9786b80d78a27a17e3b4a60f0e247da2ccb18",
+    "tsdb/tombstones/tombstones.go": "19c94713c451bec1a863578ca1369868eef14bbe9c0af7508d998982738e9f44",
+    "tsdb/record/record.go": "c311457ef815fd7e28ab6cabb8ec6141997112890830668ef90cc9d522a90a85",
+    "tsdb/wlog/wlog.go": "fa3196ce19bdd440b8b86c95b535555384fcda0a4c9743e89f7b429e1f3f58fb",
+    "tsdb/wlog/checkpoint.go": "28b4f10216a34bec3b3475af8d4c15af439e5a29e19e302c0bf983f36af5465c",
+    "tsdb/ooo_head_read.go": "cbdc064fd98f2773dde57833b870e8baeb20981994611a8354ed20f13f1362e3"
+  },
+  "notes": [
+    "Go 1.26.11 was used; earlier fixture generators used 1.26.10. The generator requires 1.26.11.",
+    "Inputs are written by actual Go record.Encoder, wlog, ChunkDiskMapper, wlog.Checkpoint and block writers; files are stored as hex without trailing zero bytes.",
+    "Default DB policies record head series and retained tombstones; read-only runs reopen OpenDBReadOnly per query and record queries only.",
+    "Counts are per Rust backend (buffered and mmap); seek_samples counts seeks returning a sample.",
+    "next_series_ref is recorded from a Go append after queries and is not compared: Rust has no append API.",
+    "No Go open, query or iteration errors and no orphan tombstone groups occurred.",
+    "A harness mutation check (altered sample bits, tombstone interval, seek result and chunk list) produced the expected six policy failures before restoring the fixture.",
+    "Relevant tracked Go source files have no worktree diff. Unrelated untracked Go test files do not participate in go run."
+  ],
+  "validation": {
+    "rust_toolchain": "1.99.1",
+    "default_features": "cargo test --test wal_tombstones: 1 passed",
+    "all_features": "cargo test --all-features --test wal_tombstones: 2 passed",
+    "note": "Run against the working tree including concurrent src/ changes accepting reversed WAL tombstones; src hashes are not pinned here."
+  }
+}

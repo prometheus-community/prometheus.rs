@@ -1,0 +1,16 @@
+{
+ "compaction_ops": 22105,
+ "compaction_scenarios": 18,
+ "deletion_ops": 4161,
+ "deletion_scenarios": 7,
+ "go_version": "go1.26.11 linux/amd64",
+ "ops": 4804,
+ "prometheus_commit": "bd517f6636ce1b6263dada9dfecb3fe92c84d96f",
+ "scenarios": 51,
+ "sha256": {
+  "testdata/tsdb/write-api/compaction.json": "f29cf3c11dd55f8d9fabe0828901b7dd3799ce8ebd1eba9d3f5845e39ea9bfcd",
+  "testdata/tsdb/write-api/deletion.json": "5f254bf1260e816ae5adeb89930c1e22fc71b4f6116b5b863ba768ccf41cd3ad",
+  "testdata/tsdb/write-api/scenarios.json": "3b14a96cfc894297e1a3a94e263357db93c01e2bf26a9766bcd1245be236277c",
+  "tools/generate-write-api-fixtures.go": "26d672803159e4020e4932198fbd402a41d638618b9c523754514e39c9f028a6"
+ }
+}

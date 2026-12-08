@@ -1,0 +1,178 @@
+{
+  "version": 3,
+  "index": [
+    {
+      "reference": 8,
+      "labels": {
+        "__name__": "counter_total",
+        "instance": "localhost:9090"
+      },
+      "chunks": [
+        {
+          "min_time": -1000,
+          "max_time": 0,
+          "reference": 8
+        },
+        {
+          "min_time": 100,
+          "max_time": 1000,
+          "reference": 44
+        }
+      ]
+    },
+    {
+      "reference": 10,
+      "labels": {
+        "__name__": "special_values",
+        "job": "test"
+      },
+      "chunks": [
+        {
+          "min_time": -10,
+          "max_time": 53,
+          "reference": 72
+        }
+      ]
+    },
+    {
+      "reference": 11,
+      "labels": {
+        "__name__": "温度_celsius",
+        "city": "Zürich",
+        "zone": "東京"
+      },
+      "chunks": [
+        {
+          "min_time": -500,
+          "max_time": 500,
+          "reference": 126
+        }
+      ]
+    }
+  ],
+  "series": [
+    {
+      "labels": {
+        "__name__": "counter_total",
+        "instance": "localhost:9090"
+      },
+      "samples": [
+        {
+          "timestamp": -1000,
+          "bits": "0000000000000000"
+        },
+        {
+          "timestamp": -699,
+          "bits": "4004000000000000"
+        },
+        {
+          "timestamp": -400,
+          "bits": "4008000000000000"
+        },
+        {
+          "timestamp": 0,
+          "bits": "4010000000000000"
+        },
+        {
+          "timestamp": 100,
+          "bits": "4014000000000000"
+        },
+        {
+          "timestamp": 301,
+          "bits": "401c000000000000"
+        },
+        {
+          "timestamp": 1000,
+          "bits": "4020000000000000"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "__name__": "special_values",
+        "job": "test"
+      },
+      "samples": [
+        {
+          "timestamp": -10,
+          "bits": "8000000000000000"
+        },
+        {
+          "timestamp": 0,
+          "bits": "0000000000000000"
+        },
+        {
+          "timestamp": 10,
+          "bits": "7ff0000000000000"
+        },
+        {
+          "timestamp": 20,
+          "bits": "fff0000000000000"
+        },
+        {
+          "timestamp": 31,
+          "bits": "7ff8000000000001"
+        },
+        {
+          "timestamp": 42,
+          "bits": "7ff0000000000002"
+        },
+        {
+          "timestamp": 53,
+          "bits": "0000000000000001"
+        }
+      ]
+    },
+    {
+      "labels": {
+        "__name__": "温度_celsius",
+        "city": "Zürich",
+        "zone": "東京"
+      },
+      "samples": [
+        {
+          "timestamp": -500,
+          "bits": "4035400000000000"
+        },
+        {
+          "timestamp": -300,
+          "bits": "4035800000000000"
+        },
+        {
+          "timestamp": 0,
+          "bits": "4034800000000000"
+        },
+        {
+          "timestamp": 500,
+          "bits": "4036000000000000"
+        }
+      ]
+    }
+  ],
+  "label_names": [
+    "__name__",
+    "city",
+    "instance",
+    "job",
+    "zone"
+  ],
+  "label_values": {
+    "__name__": [
+      "counter_total",
+      "special_values",
+      "温度_celsius"
+    ],
+    "city": [
+      "Zürich"
+    ],
+    "instance": [
+      "localhost:9090"
+    ],
+    "job": [
+      "test"
+    ],
+    "zone": [
+      "東京"
+    ]
+  }
+}
