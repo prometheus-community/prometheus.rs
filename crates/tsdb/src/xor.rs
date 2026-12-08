@@ -69,62 +69,7 @@ impl<'a> XorSamples<'a> {
         if let Some(window) = self.bits.window() {
             return self.decode_window(window);
         }
-        // A refilled buffer holds the control bits of a common sample: delta
-        // prefixes up to 1110 with their payloads take at most 24 bits.
-        let valid = self.bits.fill(32);
-        let buffer = self.bits.peek();
-        let ones = buffer.leading_ones();
-        if valid < 32 || ones >= 4 {
-            return self.decode_bitwise();
-        }
-        let mut used = 1;
-        if ones > 0 {
-            let width = 11 + 3 * ones;
-            let bits = (buffer << (ones + 1)) >> (64 - width);
-            used = ones + 1 + width;
-            // The midpoint denotes a positive value; this is not sign extension.
-            let dod = if bits > 1 << (width - 1) {
-                bits.wrapping_sub(1 << width)
-            } else {
-                bits
-            };
-            // The wire format represents delta differences modulo 2^64.
-            self.delta = self.delta.wrapping_add(dod);
-        }
-        self.advance_timestamp()?;
-        // At least eight buffered bits follow the delta.
-        let control = buffer << used;
-        if control >> 63 == 0 {
-            self.bits.consume(used + 1);
-            return Ok(());
-        }
-        if control >> 62 == 0b10 {
-            used += 2;
-        } else if used + 13 <= valid {
-            self.leading = (control >> 57) as u8 & 0x1f;
-            self.width = match (control >> 51) as u8 & 0x3f {
-                0 => 64,
-                width => width,
-            };
-            used += 13;
-            if self.leading + self.width > 64 {
-                self.bits.consume(used);
-                return Err(ErrorKind::InvalidData("invalid XOR value window").into());
-            }
-        } else {
-            self.bits.consume(used);
-            return self.read_value();
-        }
-        let trailing = 64 - self.leading - self.width;
-        let width = u32::from(self.width);
-        if used + width < 64 && used + width <= valid {
-            self.value ^= (buffer << used) >> (64 - width) << trailing;
-            self.bits.consume(used + width);
-        } else {
-            self.bits.consume(used);
-            self.value ^= self.bits.read(self.width)? << trailing;
-        }
-        Ok(())
+        self.decode_bitwise()
     }
 
     // `decode_state` for a sample read from one window of at least 121 bits.
@@ -620,8 +565,8 @@ mod tests {
         overflow.extend([1, 0]);
         inputs.push(overflow);
         // The third sample starts at bit offset 5 with a 20-bit dod (24 bits)
-        // followed by a `11` value header (13 bits = 37 > 35 valid bits when
-        // 5 bytes remain), exercising `decode_state`'s `read_value()` fallback.
+        // followed by a `11` value header and 1 value bit, exercising
+        // unaligned wide dods across the window/bitwise boundary.
         let mut state_fallback = crate::encode::BitBytes::default();
         state_fallback.write(3, 16);
         state_fallback.varint(0);

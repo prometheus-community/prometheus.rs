@@ -102,23 +102,6 @@ impl<'a> Bits<'a> {
         self.valid = self.end.saturating_sub(position) as u32;
     }
 
-    /// Refills unless `width` bits are buffered, then returns the number of
-    /// buffered bits, which is less than `width` only near the input's end.
-    #[inline]
-    pub(crate) fn fill(&mut self, width: u32) -> u32 {
-        if self.valid < width {
-            self.refill();
-        }
-        self.valid
-    }
-
-    /// Returns the buffered bits, most significant first, without consuming
-    /// them; the bits after the buffered ones are zero.
-    #[inline]
-    pub(crate) fn peek(&self) -> u64 {
-        self.buffer
-    }
-
     /// The next bits, most significant first, with at least 121 of them
     /// valid; None near the end of the input.
     #[inline]
@@ -137,14 +120,6 @@ impl<'a> Bits<'a> {
         self.end = self.end - self.valid as usize + width as usize;
         self.buffer = 0;
         self.valid = 0;
-    }
-
-    /// Drops `width` bits, which must be fewer than 64 and buffered.
-    #[inline]
-    pub(crate) fn consume(&mut self, width: u32) {
-        debug_assert!(width < 64 && width <= self.valid);
-        self.buffer <<= width;
-        self.valid -= width;
     }
 
     /// Takes `width` buffered bits, which must be between 1 and `valid`.
