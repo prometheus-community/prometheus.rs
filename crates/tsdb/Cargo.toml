@@ -5,12 +5,23 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Experimental Prometheus TSDB crate (no-op skeleton)"
+description = "Prometheus TSDB data in Rust: XOR, XOR2 and integer histogram chunk codecs"
 readme = "README.md"
 keywords = ["prometheus", "tsdb", "metrics", "timeseries"]
-categories = ["database-implementations"]
+categories = ["database-implementations", "encoding"]
 
 [dependencies]
 
+# Tests read Go-generated JSON fixtures, some zstd-compressed.
+[dev-dependencies]
+benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", rev = "123162340c410ac7a051b98e6c3b8d44a4a0c8a4" }
+ruzstd = "0.9.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [lints]
 workspace = true
+
+[[bench]]
+name = "xor_decode"
+harness = false
