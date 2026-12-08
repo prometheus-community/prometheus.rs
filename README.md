@@ -21,10 +21,10 @@ This is an early skeleton and folder layout may evolve as crates land.
 
 | Path | Scope |
 | :--- | :--- |
-| [`crates/tsdb`](./crates/tsdb) | `prometheus-tsdb` crate (currently a no-op skeleton). |
+| [`crates/tsdb`](./crates/tsdb) | `prometheus-tsdb` crate: XOR chunk encoding and decoding. |
 | [`monolith`](./monolith) | Single-node Prometheus binary and monolith-specific composition (placeholder). |
 | [`distributed`](./distributed) | Opt-in horizontally scalable components such as ingester, querier, compactor, and ruler (placeholder). |
-| [`testdata`](./testdata) | Shared test fixtures and reference data (placeholder). |
+| [`testdata`](./testdata) | Shared test fixtures and reference data. |
 | [`scripts`](./scripts) | Repository checks, including dependency direction enforcement (`check-deps.sh`). |
 
 ## Development and testing
