@@ -1,7 +1,8 @@
 # Exact scalar chunk encoding
 
-`tools/generate-scalar-encoding-fixtures.go` invokes the real XOR and XOR2
-appenders at Prometheus commit `bd517f6636ce1b6263dada9dfecb3fe92c84d96f`.
+`crates/tsdb/tools/generate-scalar-encoding-fixtures.go` invokes the real XOR
+and XOR2 appenders at Prometheus commit
+`bd517f6636ce1b6263dada9dfecb3fe92c84d96f`.
 Run from that Go checkout:
 
 ```sh
@@ -17,18 +18,14 @@ the maximum 65,535-sample count. Values include ordinary floats, signed zero,
 infinities, stale markers and other NaN payloads. The generator also asserts
 that Go panics when appending a 65,536th sample.
 
-`tests/scalar_encoding.rs` compares Rust bytes, encoding tags and sample counts
-at every recorded prefix. It also decodes complete outputs and checks exact
-float bits, timestamps and ST against input values; XOR has no ST field.
-Separate regressions verify that decreasing timestamps and excess samples
+`crates/tsdb/tests/scalar_encoding.rs` compares Rust bytes, encoding tags and
+sample counts at every recorded prefix. It also decodes complete outputs and
+checks exact float bits, timestamps and ST against input values; XOR has no ST
+field. Separate regressions verify that decreasing timestamps and excess samples
 return errors and stop consuming the caller's iterator. Rust deliberately
 rejects decreasing timestamps instead of encoding a malformed chronological
 chunk. Both encodings permit equal timestamps.
 
 Two independent generations are byte-identical. The JSON uses one case per
 line to reduce formatting overhead. `scalar-encoding-provenance.json` records
-the input, generator and output hashes. The existing replay size/cut/query
-oracles continue checking the allocation-free counter, which now shares its
-appender decisions with this encoder. This corpus establishes scalar payload
-encoding; histogram recoding, chunk-query adapters, segment/block writing and
-exhaustive fuzzing remain separate work.
+the input, generator and output hashes.

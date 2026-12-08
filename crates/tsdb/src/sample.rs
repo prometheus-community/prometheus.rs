@@ -54,3 +54,51 @@ impl SampleValue {
 
 /// Bits of the Prometheus stale marker, Go `value.StaleNaN`.
 const STALE_NAN: u64 = 0x7ff0_0000_0000_0002;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_stale_matches_only_prometheus_stale_nan() {
+        assert!(SampleValue::Float(f64::from_bits(STALE_NAN)).is_stale());
+
+        let non_stale = [
+            f64::NAN,
+            // Quiet NaN with the same payload (2).
+            f64::from_bits(0x7ff8_0000_0000_0002),
+            // Negative signaling NaN with payload 2 (negative stale NaN).
+            f64::from_bits(0xfff0_0000_0000_0002),
+            // Signaling NaN with a different payload.
+            f64::from_bits(0x7ff0_0000_0000_0001),
+            0.0,
+            -0.0,
+            1.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for value in non_stale {
+            assert!(
+                !SampleValue::Float(value).is_stale(),
+                "bits={:#018x} should not be stale",
+                value.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn sample_map_and_as_float_preserve_timestamps_and_bits() {
+        let sample = Sample {
+            timestamp: 42,
+            start_timestamp: Some(-10),
+            value: -0.0_f64,
+        };
+        let mapped = sample.map(SampleValue::Float);
+        assert_eq!(mapped.timestamp, 42);
+        assert_eq!(mapped.start_timestamp, Some(-10));
+        assert_eq!(
+            mapped.value.as_float().unwrap().to_bits(),
+            (-0.0_f64).to_bits()
+        );
+    }
+}

@@ -133,6 +133,7 @@ impl<'a> Bits<'a> {
     /// Drops `width` bits of a [`Self::window`]; the buffer refills after.
     #[inline]
     pub(crate) fn skip(&mut self, width: u32) {
+        debug_assert!(width as usize <= self.remaining_bits());
         self.end = self.end - self.valid as usize + width as usize;
         self.buffer = 0;
         self.valid = 0;
@@ -149,6 +150,7 @@ impl<'a> Bits<'a> {
     /// Takes `width` buffered bits, which must be between 1 and `valid`.
     #[inline]
     fn take(&mut self, width: u32) -> u64 {
+        debug_assert!((1..=self.valid).contains(&width));
         let value = self.buffer >> (64 - width);
         self.buffer = self.buffer.checked_shl(width).unwrap_or(0);
         self.valid -= width;
@@ -202,15 +204,10 @@ impl<'a> Bits<'a> {
         if width > self.valid {
             self.refill();
         }
-        if width <= self.valid {
-            return Ok(self.take(width));
-        }
-        // A refilled buffer holds at least 57 bits; load the rest separately.
-        let high_width = self.valid;
-        let high = self.take(high_width);
-        self.refill();
-        let low_width = width - high_width;
-        Ok((high << low_width) | self.take(low_width))
+        // Fewer than 9 bytes remain from `byte`, so refill loads every
+        // remaining bit into the 64-bit buffer.
+        debug_assert!(width <= self.valid);
+        Ok(self.take(width))
     }
 
     #[inline]
@@ -426,5 +423,31 @@ mod tests {
         assert_eq!(bits.remaining_bits(), 6);
         assert!(bits.read(7).is_err());
         assert!(Bits::new(&[0; 9]).read(65).is_err());
+    }
+
+    #[test]
+    fn read_slow_64_bits_at_exact_eight_byte_tail() {
+        let bytes = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        let mut bits = Bits::new(&bytes);
+        assert_eq!(bits.read(64).unwrap(), 0x0123_4567_89ab_cdef);
+        assert_eq!(bits.remaining_bits(), 0);
+        assert!(matches!(
+            bits.read(1).as_ref().map_err(|e| e.kind()),
+            Err(ErrorKind::UnexpectedEof)
+        ));
+
+        // Unaligned tail within 8 bytes: 3 bits + 61 bits = 64 bits.
+        let mut unaligned = Bits::new(&bytes);
+        assert_eq!(unaligned.read(3).unwrap(), 0);
+        assert_eq!(unaligned.read(61).unwrap(), 0x0123_4567_89ab_cdef);
+        assert_eq!(unaligned.remaining_bits(), 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn skip_past_remaining_bits_panics() {
+        let mut bits = Bits::new(&[0xff]);
+        bits.skip(9);
     }
 }

@@ -306,7 +306,7 @@ mod tests {
     use super::*;
 
     // Generated and checked with Prometheus bd517f6636ce1b6263dada9dfecb3fe92c84d96f.
-    // tools/generate-codec-edge-fixtures.go records the upstream test for each case.
+    // crates/tsdb/tools/generate-codec-edge-fixtures.go records the upstream test for each case.
     type ExpectedSample = (i64, Option<i64>, u64);
 
     fn reference_case(name: &str) -> (Vec<u8>, Vec<ExpectedSample>) {
@@ -563,6 +563,34 @@ mod tests {
             .collect()
     }
 
+    fn outcomes_bitwise(data: &[u8]) -> Vec<String> {
+        let mut samples = XorSamples::new(data).unwrap();
+        let mut results = Vec::new();
+        while samples.remaining > 0 {
+            let step = if samples.decoded < 2 {
+                samples.decode_leading_sample()
+            } else {
+                samples.decode_bitwise()
+            };
+            match step {
+                Ok(()) => {
+                    samples.remaining -= 1;
+                    samples.decoded += 1;
+                    results.push(format!("{} {:x}", samples.timestamp, samples.value));
+                }
+                Err(error) => {
+                    samples.remaining = 0;
+                    results.push(format!("{error:?}"));
+                }
+            }
+        }
+        results.push(format!(
+            "{:?}",
+            Error::from(ErrorKind::InvalidData("end of outcomes"))
+        ));
+        results
+    }
+
     #[test]
     fn buffered_fast_paths_match_bitwise_decoding_near_the_end() {
         let mut inputs: Vec<Vec<u8>> = [
@@ -575,6 +603,11 @@ mod tests {
         .map(|name| reference_case(name).0)
         .collect();
         inputs.push(SIMPLE.to_vec());
+        // Asymmetric 14/17/20/64-bit dod boundaries.
+        inputs.push(vec![
+            0, 9, 0, 64, 69, 0, 0, 0, 0, 0, 0, 192, 132, 61, 80, 0, 40, 0, 90, 0, 0, 208, 0, 23,
+            64, 0, 3, 160, 0, 5, 224, 0, 0, 0, 0, 1, 232, 72, 0,
+        ]);
         // The third sample has dod 0 and the invalid window 31 + 64.
         inputs.push(vec![0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x3f, 0x80]);
         // The third sample keeps the delta of one and overflows i64::MAX.
@@ -584,15 +617,90 @@ mod tests {
         overflow.extend([0; 8]);
         overflow.extend([1, 0]);
         inputs.push(overflow);
+        // The third sample starts at bit offset 5 with a 20-bit dod (24 bits)
+        // followed by a `11` value header (13 bits = 37 > 35 valid bits when
+        // 5 bytes remain), exercising `decode_state`'s `read_value()` fallback.
+        let mut state_fallback = crate::encode::BitBytes::default();
+        state_fallback.write(3, 16);
+        state_fallback.varint(0);
+        state_fallback.write(0, 64);
+        state_fallback.uvarint(100);
+        // 13 header bits + 8 payload bits = 21 bits -> bit offset 5.
+        state_fallback.write(0b11, 2);
+        state_fallback.write(0, 5);
+        state_fallback.write(8, 6);
+        state_fallback.write(0xaa, 8);
+        // Sample 2: 20-bit dod (0b1110 + 20 bits = 24 bits) + `11` header (13) + 1 value bit.
+        state_fallback.write(0b1110, 4);
+        state_fallback.write(100_000, 20);
+        state_fallback.write(0b11, 2);
+        state_fallback.write(0, 5);
+        state_fallback.write(1, 6);
+        state_fallback.write(1, 1);
+        inputs.push(state_fallback.bytes);
+
         for data in inputs {
-            let expected = outcomes(&data);
+            let expected = outcomes_bitwise(&data);
             assert!(expected.len() > 2);
-            for fill in [0x00, 0xa5, 0xff] {
-                let mut padded = data.clone();
-                padded.extend([fill; 16]);
-                assert_eq!(outcomes(&padded), expected);
+            assert_eq!(outcomes(&data), expected);
+            for pad in 1..=16 {
+                for fill in [0x00, 0xa5, 0xff] {
+                    let mut padded = data.clone();
+                    padded.extend(std::iter::repeat_n(fill, pad));
+                    assert_eq!(outcomes(&padded), expected, "pad={pad} fill={fill:#x}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn value_control_10_before_any_11_header_reuses_full_64_bit_window() {
+        let v0 = 0x3ff0_0000_0000_0000u64;
+        let xor_bits = 0x1234_5678_9abc_def0u64;
+
+        // Sample 2 uses control `10` before any `11` header (sample 1 is unchanged).
+        let mut three = crate::encode::BitBytes::default();
+        three.write(3, 16);
+        three.varint(100);
+        three.write(v0, 64);
+        three.uvarint(10);
+        three.write(0, 1);
+        three.write(0, 1);
+        three.write(0b10, 2);
+        three.write(xor_bits, 64);
+
+        let expected = [(100, v0), (110, v0), (120, v0 ^ xor_bits)];
+        for pad in 0..=16 {
+            for fill in [0x00, 0xff] {
+                let mut data = three.bytes.clone();
+                data.extend(std::iter::repeat_n(fill, pad));
+                let actual: Vec<_> = XorSamples::new(&data)
+                    .unwrap()
+                    .map(|sample| {
+                        let sample = sample.unwrap();
+                        (sample.timestamp, sample.value.to_bits())
+                    })
+                    .collect();
+                assert_eq!(actual, expected, "pad={pad} fill={fill:#x}");
+            }
+        }
+
+        // Sample 1 itself (decode_leading_sample) uses control `10` before any `11` header.
+        let mut two = crate::encode::BitBytes::default();
+        two.write(2, 16);
+        two.varint(50);
+        two.write(v0, 64);
+        two.uvarint(5);
+        two.write(0b10, 2);
+        two.write(xor_bits, 64);
+        let actual: Vec<_> = XorSamples::new(&two.bytes)
+            .unwrap()
+            .map(|sample| {
+                let sample = sample.unwrap();
+                (sample.timestamp, sample.value.to_bits())
+            })
+            .collect();
+        assert_eq!(actual, [(50, v0), (55, v0 ^ xor_bits)]);
     }
 
     #[test]

@@ -2,32 +2,38 @@ use std::fmt;
 
 /// A failure while encoding or decoding TSDB data.
 ///
-/// The cause is boxed, so `Result`s of small values stay register-sized on
-/// hot iteration paths. Match on [`Error::kind`].
-pub struct Error(Box<ErrorKind>);
+/// The cause is boxed (except [`ErrorKind::AllocationFailed`], which is stored
+/// inline as `None` so reporting OOM never allocates), so `Result`s of small
+/// values stay register-sized on hot iteration paths. Match on [`Error::kind`].
+pub struct Error(Option<Box<ErrorKind>>);
+
+static ALLOCATION_FAILED: ErrorKind = ErrorKind::AllocationFailed;
 
 impl Error {
     /// The cause of this error.
     pub fn kind(&self) -> &ErrorKind {
-        &self.0
+        self.0.as_deref().unwrap_or(&ALLOCATION_FAILED)
     }
 
     /// The cause of this error, by value.
     pub fn into_kind(self) -> ErrorKind {
-        *self.0
+        self.0.map_or(ErrorKind::AllocationFailed, |kind| *kind)
     }
 }
 
 impl From<ErrorKind> for Error {
     #[cold]
     fn from(kind: ErrorKind) -> Self {
-        Self(Box::new(kind))
+        match kind {
+            ErrorKind::AllocationFailed => Self(None),
+            other => Self(Some(Box::new(other))),
+        }
     }
 }
 
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.kind().fmt(f)
     }
 }
 
@@ -50,7 +56,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.kind().fmt(f)
     }
 }
 
@@ -68,3 +74,51 @@ impl fmt::Display for ErrorKind {
 impl std::error::Error for Error {}
 
 impl std::error::Error for ErrorKind {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_is_pointer_sized_and_allocation_failed_is_unboxed() {
+        assert_eq!(std::mem::size_of::<Error>(), std::mem::size_of::<usize>());
+        let a = Error::from(ErrorKind::AllocationFailed);
+        let b = Error::from(ErrorKind::AllocationFailed);
+        assert!(a.0.is_none());
+        assert!(std::ptr::eq(a.kind(), b.kind()));
+        assert!(matches!(a.kind(), ErrorKind::AllocationFailed));
+        assert_eq!(a.to_string(), "TSDB allocation failed");
+        assert_eq!(format!("{a:?}"), "AllocationFailed");
+        assert!(matches!(a.into_kind(), ErrorKind::AllocationFailed));
+    }
+
+    #[test]
+    fn boxed_error_kinds_preserve_payload_and_formatting() {
+        let eof = Error::from(ErrorKind::UnexpectedEof);
+        assert!(matches!(eof.kind(), ErrorKind::UnexpectedEof));
+        assert_eq!(eof.to_string(), "truncated TSDB record");
+        assert!(matches!(eof.into_kind(), ErrorKind::UnexpectedEof));
+
+        let invalid = Error::from(ErrorKind::InvalidData("bad record"));
+        assert!(matches!(
+            invalid.kind(),
+            ErrorKind::InvalidData("bad record")
+        ));
+        assert_eq!(invalid.to_string(), "invalid TSDB data: bad record");
+        assert!(matches!(
+            invalid.into_kind(),
+            ErrorKind::InvalidData("bad record")
+        ));
+
+        let unsupported = Error::from(ErrorKind::UnsupportedEncoding(99));
+        assert!(matches!(
+            unsupported.kind(),
+            ErrorKind::UnsupportedEncoding(99)
+        ));
+        assert_eq!(unsupported.to_string(), "unsupported chunk encoding 99");
+        assert!(matches!(
+            unsupported.into_kind(),
+            ErrorKind::UnsupportedEncoding(99)
+        ));
+    }
+}

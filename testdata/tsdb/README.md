@@ -20,9 +20,3 @@ Large JSON files are stored as `*.json.zst` (`zstd -19`). Generators read and
 write plain JSON, so run `./zst.sh unpack` before regenerating and
 `./zst.sh pack` afterwards. Hashes in provenance records are of the
 decompressed JSON.
-
-## Provenance hashes
-
-`scalar-encoding-provenance.json` was written in the standalone repository the
-crate comes from. The fixture and generator hashes are current; the hash of
-`SCALAR-ENCODING.md` is not.
