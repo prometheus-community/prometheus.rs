@@ -18,6 +18,10 @@ RUSTUP_AUTO_INSTALL = "0"
 [tools]
 # Explicit mbx invocations avoid duplicating the Rust version from rust-toolchain.toml.
 mr-boxington = "1.31.0"
+# For `test-go-harness`, which runs the upstream Prometheus tests against
+# this repo's fixtures. The `go` directive in each go.mod picks the exact
+# toolchain from here.
+go = "1.26"
 
 # These tasks leave out --workspace: this virtual workspace defaults to all
 # members, and --workspace would override a -p passed on the command line.
@@ -54,6 +58,14 @@ run = 'eval "set -- ${usage_cargo_args:-}"; mbx clippy --locked --all-targets --
 description = "Verify PROM-116 one-way dependency boundaries"
 run = "./scripts/check-deps.sh"
 
+# The Go harness runs the upstream Prometheus tests against the same
+# `testdata/` the Rust tests read, so a fixture that stops matching Go fails
+# here. `go test -C` because the module lives next to the crate, not at the
+# repo root.
+[tasks.test-go-harness]
+description = "Run the upstream Go tests against the shared testdata fixtures"
+run = "go test -C crates/rulefmt/go-harness ./..."
+
 [tasks.build-benches]
 description = "Compile benchmarks without running them"
 run = "mbx build --locked --all-features --benches"
@@ -84,6 +96,7 @@ run = [
     "mise run test",
     "mise run test-no-default",
     "mise run check-deps",
+    "mise run test-go-harness",
 ]
 
 [tasks.clean]
