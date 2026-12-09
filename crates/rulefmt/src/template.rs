@@ -1446,6 +1446,13 @@ fn unquote(s: &str) -> Result<Vec<u8>, ()> {
 /// back out as UTF-8 rather than as a single byte, and the rest.
 fn unquote_char(s: &[u8], quote: u8) -> Result<(u32, bool, &[u8]), ()> {
     let first = *s.first().ok_or(())?;
+    // An unescaped copy of the surrounding quote ends the literal, so it can
+    // never be one of its characters. Go rejects it before anything else,
+    // which is why `{{ '' }}` is `invalid syntax` and not a malformed
+    // character constant.
+    if first == quote && (quote == b'\'' || quote == b'"') {
+        return Err(());
+    }
     if first >= 0x80 {
         // The input came from a `&str`, so this is the start of a valid
         // multi-byte sequence.
@@ -1560,14 +1567,18 @@ fn check_number(text: &str, kind: Kind) -> Result<(), String> {
 
     // An imaginary constant, such as `3i`.
     if let Some(head) = text.strip_suffix('i')
-        && parse_go_float(head).is_some()
+        && is_go_float(head)
     {
         return Ok(());
     }
-    if parse_go_int(text).is_some() {
+    // `ParseUint` first, so an unsigned value above `i64::MAX` is an integer
+    // and not a float. It takes no sign, which is why `+18446744073709551615`
+    // falls through to the overflow branch below while the same digits on
+    // their own do not.
+    if parse_go_uint(text).is_some() || parse_go_int(text).is_some() {
         return Ok(());
     }
-    if parse_go_float(text).is_some() {
+    if is_go_float(text) {
         // A float that looks like an integer is an integer too big to hold.
         if !text.contains(['.', 'e', 'E', 'p', 'P']) {
             return Err(format!("integer overflow: {text:?}"));
@@ -1589,56 +1600,168 @@ fn parses_as_complex(text: &str) -> bool {
             && !matches!(bytes[index - 1], b'e' | b'E' | b'p' | b'P')
     });
     match split {
-        Some(index) => {
-            parse_go_float(&body[..index]).is_some() && parse_go_float(&body[index..]).is_some()
-        }
-        None => parse_go_float(body).is_some(),
+        Some(index) => is_go_float(&body[..index]) && is_go_float(&body[index..]),
+        None => is_go_float(body),
     }
 }
 
-/// Go `strconv.ParseInt(text, 0, 64)` widened by `ParseUint`, which is the
-/// pair `newNumber` tries. Base 0 reads `0x`, `0o`, `0b` and a bare leading
-/// zero as octal, and allows `_` between digits.
-fn parse_go_int(text: &str) -> Option<i128> {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let lower = digits.to_ascii_lowercase();
-    let (radix, body) = if let Some(rest) = lower.strip_prefix("0x") {
+/// Go `strconv.underscoreOK`: an underscore may only sit between two digits,
+/// or between a base prefix and a digit. `1_000` passes, `1__2` and `1_` do
+/// not.
+fn underscores_ok(text: &str) -> bool {
+    // The last thing seen: `^` nothing yet, `0` a digit or a base prefix,
+    // `_` an underscore, `!` anything else.
+    let mut saw = b'^';
+    let bytes = text.as_bytes();
+    let mut at = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let mut hex = false;
+    if bytes.len() >= at + 2
+        && bytes[at] == b'0'
+        && matches!(bytes[at + 1] | 0x20, b'b' | b'o' | b'x')
+    {
+        hex = bytes[at + 1] | 0x20 == b'x';
+        at += 2;
+        saw = b'0';
+    }
+    while at < bytes.len() {
+        let byte = bytes[at];
+        at += 1;
+        if byte.is_ascii_digit() || (hex && matches!(byte | 0x20, b'a'..=b'f')) {
+            saw = b'0';
+        } else if byte == b'_' {
+            if saw != b'0' {
+                return false;
+            }
+            saw = b'_';
+        } else if saw == b'_' {
+            return false;
+        } else {
+            saw = b'!';
+        }
+    }
+    saw != b'_'
+}
+
+/// The base a Go literal's prefix asks for, and the digits after it. Base 0
+/// reads `0x`, `0o`, `0b`, and a bare leading zero as octal.
+fn split_base(digits: &str) -> (u32, &str) {
+    if let Some(rest) = strip_prefix_either(digits, "0x", "0X") {
         (16, rest)
-    } else if let Some(rest) = lower.strip_prefix("0o") {
+    } else if let Some(rest) = strip_prefix_either(digits, "0o", "0O") {
         (8, rest)
-    } else if let Some(rest) = lower.strip_prefix("0b") {
+    } else if let Some(rest) = strip_prefix_either(digits, "0b", "0B") {
         (2, rest)
-    } else if lower.len() > 1 && lower.starts_with('0') {
-        (8, &lower[1..])
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        (8, &digits[1..])
     } else {
-        (10, lower.as_str())
-    };
-    let body = body.replace('_', "");
-    if body.is_empty() {
+        (10, digits)
+    }
+}
+
+fn strip_prefix_either<'a>(text: &'a str, a: &str, b: &str) -> Option<&'a str> {
+    text.strip_prefix(a).or_else(|| text.strip_prefix(b))
+}
+
+/// Digits only: `u64::from_str_radix` would otherwise accept a sign, so
+/// `0x+10` and `++10` have to be rejected here.
+fn digits_only(body: &str, radix: u32) -> bool {
+    !body.is_empty()
+        && body
+            .chars()
+            .all(|digit| digit.is_digit(radix) && digit.is_ascii())
+}
+
+/// Go `strconv.ParseUint(text, 0, 64)`. A sign prefix is not permitted.
+fn parse_go_uint(text: &str) -> Option<u64> {
+    if !underscores_ok(text) {
         return None;
     }
-    let magnitude = u64::from_str_radix(&body, radix).ok()?;
+    let plain = text.replace('_', "");
+    let (radix, body) = split_base(&plain);
+    if !digits_only(body, radix) {
+        return None;
+    }
+    u64::from_str_radix(body, radix).ok()
+}
+
+/// Go `strconv.ParseInt(text, 0, 64)`.
+fn parse_go_int(text: &str) -> Option<i64> {
+    if !underscores_ok(text) {
+        return None;
+    }
+    let plain = text.replace('_', "");
+    let (negative, digits) = match plain.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, plain.strip_prefix('+').unwrap_or(&plain)),
+    };
+    let (radix, body) = split_base(digits);
+    if !digits_only(body, radix) {
+        return None;
+    }
+    let magnitude = u64::from_str_radix(body, radix).ok()?;
     if negative {
-        let value = i128::from(magnitude);
-        (value <= i128::from(i64::MAX) + 1).then_some(-value)
+        // `i64::MIN` has no positive counterpart, so compare magnitudes.
+        (magnitude <= 1 << 63).then(|| (magnitude as i64).wrapping_neg())
     } else {
-        Some(i128::from(magnitude))
+        i64::try_from(magnitude).ok()
     }
 }
 
-/// Go `strconv.ParseFloat(text, 64)`, enough of it for a template literal.
-fn parse_go_float(text: &str) -> Option<f64> {
-    let plain = text.replace('_', "");
-    let lower = plain.to_ascii_lowercase();
-    // Rust does not parse Go's hexadecimal float literals. They cannot turn
-    // up in an alert template, and accepting them keeps a valid one valid.
-    if lower.contains("0x") && lower.contains('p') {
-        return Some(0.0);
+/// Whether Go's `strconv.ParseFloat(text, 64)` would succeed.
+///
+/// Only the answer matters: `newNumber` keeps the value, but nothing here
+/// reads it back. Overflow is a failure in Go (`1e309` is `ErrRange`), while
+/// underflow is not (`1e-9999` is a plain zero), so a decimal literal has to
+/// land on a finite `f64`.
+fn is_go_float(text: &str) -> bool {
+    if !underscores_ok(text) {
+        return false;
     }
-    plain.parse::<f64>().ok()
+    let plain = text.replace('_', "");
+    let body = plain.strip_prefix(['+', '-']).unwrap_or(&plain);
+    if let Some(mantissa) = strip_prefix_either(body, "0x", "0X") {
+        // Rust cannot parse a hexadecimal float, so this checks the shape
+        // and stops there. One in an alert template is unheard of, and
+        // accepting a valid one keeps a working template working.
+        return is_hex_float(mantissa);
+    }
+    is_decimal_float(body) && plain.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// `hexdigits [ "." hexdigits ] ("p"|"P") ["+"|"-"] decdigits`, with at least
+/// one mantissa digit and a mandatory exponent. `0xp` and `0x1p` are not
+/// floats; `0x1.8p1` is.
+fn is_hex_float(mantissa: &str) -> bool {
+    let Some((mantissa, exponent)) = mantissa.split_once(['p', 'P']) else {
+        return false;
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let hex_ok = |text: &str| text.bytes().all(|b| b.is_ascii_hexdigit());
+    if (whole.is_empty() && fraction.is_empty()) || !hex_ok(whole) || !hex_ok(fraction) {
+        return false;
+    }
+    let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+    !exponent.is_empty() && exponent.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `( digits [ "." [digits] ] | "." digits ) [ ("e"|"E") ["+"|"-"] digits ]`.
+fn is_decimal_float(body: &str) -> bool {
+    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (body, None),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let decimal_ok = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !decimal_ok(whole) || !decimal_ok(fraction) {
+        return false;
+    }
+    match exponent {
+        None => true,
+        Some(exponent) => {
+            let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+            !digits.is_empty() && decimal_ok(digits)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1775,7 +1898,96 @@ mod tests {
             at_line_1("illegal number syntax: \"+\"")
         );
         assert_eq!(err("{{ 0x }}"), at_line_1("illegal number syntax: \"0x\""));
+        assert_eq!(err("{{ 0b }}"), at_line_1("illegal number syntax: \"0b\""));
+        assert_eq!(err("{{ 0o }}"), at_line_1("illegal number syntax: \"0o\""));
         assert_eq!(err("{{ 089 }}"), at_line_1("integer overflow: \"089\""));
+    }
+
+    /// A hexadecimal float needs mantissa digits and an exponent.
+    #[test]
+    fn hexadecimal_floats_need_a_complete_exponent() {
+        ok("{{ 0x1p-2 }}");
+        ok("{{ 0X1P-2 }}");
+        ok("{{ 0x1.8p1 }}");
+        ok("{{ 0x1p1i }}");
+        assert_eq!(
+            err("{{ 0xp }}"),
+            at_line_1("illegal number syntax: \"0xp\"")
+        );
+        assert_eq!(
+            err("{{ 0x1p }}"),
+            at_line_1("illegal number syntax: \"0x1p\"")
+        );
+    }
+
+    /// Go's `strconv` only allows `_` between two digits, or between a base
+    /// prefix and a digit.
+    #[test]
+    fn underscores_only_separate_digits() {
+        ok("{{ 1_2 }}");
+        ok("{{ 1_000.5 }}");
+        ok("{{ 0b1_1 }}");
+        ok("{{ 0x_1f }}");
+        ok("{{ 0_1 }}");
+        ok("{{ 1_0e3 }}");
+        ok("{{ 1_000i }}");
+        assert_eq!(
+            err("{{ 1__2 }}"),
+            at_line_1("illegal number syntax: \"1__2\"")
+        );
+        assert_eq!(err("{{ 1_ }}"), at_line_1("illegal number syntax: \"1_\""));
+    }
+
+    /// `ParseFloat` fails on overflow and succeeds on underflow, so `1e309`
+    /// is not a number and `1e-9999` is a plain zero.
+    #[test]
+    fn a_float_that_overflows_is_not_a_number() {
+        ok("{{ 1e308 }}");
+        ok("{{ 1e-9999 }}");
+        assert_eq!(
+            err("{{ 1e309 }}"),
+            at_line_1("illegal number syntax: \"1e309\"")
+        );
+        assert_eq!(
+            err("{{ -1e9999 }}"),
+            at_line_1("illegal number syntax: \"-1e9999\"")
+        );
+        assert_eq!(
+            err("{{ 1e9999i }}"),
+            at_line_1("illegal number syntax: \"1e9999i\"")
+        );
+    }
+
+    /// `ParseUint` takes no sign, so the same digits are an integer on their
+    /// own and an overflowing float with a `+` in front.
+    #[test]
+    fn unsigned_literals_stop_at_the_uint64_range() {
+        ok("{{ 18446744073709551615 }}");
+        ok("{{ 9223372036854775808 }}");
+        ok("{{ 0x8000000000000000 }}");
+        ok("{{ -9223372036854775808 }}");
+        ok("{{ -0x8000000000000000 }}");
+        ok("{{ -0 }}");
+        assert_eq!(
+            err("{{ +18446744073709551615 }}"),
+            at_line_1("integer overflow: \"+18446744073709551615\"")
+        );
+        assert_eq!(
+            err("{{ -9223372036854775809 }}"),
+            at_line_1("integer overflow: \"-9223372036854775809\"")
+        );
+        // A sign inside the digits never reaches `newNumber`: the lexer's
+        // own scan stops first, as it does in Go.
+        assert_eq!(err("{{ ++10 }}"), at_line_1("bad number syntax: \"++10\""));
+        assert_eq!(
+            err("{{ 0x+10 }}"),
+            at_line_1("bad number syntax: \"0x+10\"")
+        );
+    }
+
+    #[test]
+    fn an_empty_character_constant_is_invalid_syntax() {
+        assert_eq!(err("{{ '' }}"), at_line_1("invalid syntax"));
     }
 
     #[test]
@@ -1805,6 +2017,36 @@ mod tests {
         assert_eq!(err("{{ \"\\0\" }}"), at_line_1("invalid syntax"));
         assert_eq!(err("{{ \"\\400\" }}"), at_line_1("invalid syntax"));
         assert_eq!(err("{{ \"\\q\" }}"), at_line_1("invalid syntax"));
+    }
+
+    /// Go parses a `{{block}}` or `{{define}}` body as a template of its
+    /// own, so neither the enclosing `{{range}}` nor the variables declared
+    /// around it reach inside.
+    #[test]
+    fn a_block_body_starts_its_own_scope_and_range_nesting() {
+        assert_eq!(
+            err("{{ range $labels }}{{ block \"d\" . }}{{ break }}{{ end }}{{ end }}"),
+            at_line_1("{{break}} outside {{range}}")
+        );
+        assert_eq!(
+            err("{{ range $labels }}{{ block \"d\" . }}{{ continue }}{{ end }}{{ end }}"),
+            at_line_1("{{continue}} outside {{range}}")
+        );
+        assert_eq!(
+            err("{{ block \"d\" . }}{{ $labels }}{{ end }}"),
+            at_line_1("undefined variable \"$labels\"")
+        );
+        assert_eq!(
+            err("{{ define \"d\" }}{{ $labels }}{{ end }}"),
+            at_line_1("undefined variable \"$labels\"")
+        );
+        // A variable the body declares is gone once the body ends, and the
+        // body's own `{{range}}` makes `{{break}}` legal again.
+        assert_eq!(
+            err("{{ block \"d\" . }}{{ $x := 1 }}{{ end }}{{ $x }}"),
+            at_line_1("undefined variable \"$x\"")
+        );
+        ok("{{ block \"d\" . }}{{ range $ }}{{ break }}{{ end }}{{ end }}");
     }
 
     #[test]

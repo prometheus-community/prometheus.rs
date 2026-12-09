@@ -106,13 +106,16 @@ fn check_rule(
                 RuleFailure::AnnotationsOnRecordingRule,
             );
         }
-        if rule.for_duration.is_some() {
+        // Go tests `r.For != 0` on a plain `model.Duration`, so a zero
+        // duration a caller put there by hand is "not set", same as the one
+        // `parse` drops. [`crate::is_unset_duration`] skips the same values.
+        if !crate::is_unset_duration(&rule.for_duration) {
             out.push(
                 ErrorLocation::One(spans.record),
                 RuleFailure::ForOnRecordingRule,
             );
         }
-        if rule.keep_firing_for.is_some() {
+        if !crate::is_unset_duration(&rule.keep_firing_for) {
             out.push(
                 ErrorLocation::One(spans.record),
                 RuleFailure::KeepFiringForOnRecordingRule,
@@ -126,8 +129,11 @@ fn check_rule(
                 },
             );
         }
+        // Go compares against a plain `string`, so an empty type is "unset"
+        // and never reported, however it got there.
         if let Some(meta) = &rule.metadata
             && let Some(MetricTypeName::Unrecognized(metric_type)) = &meta.metric_type
+            && !metric_type.is_empty()
         {
             out.push(
                 ErrorLocation::One(error_node(spans.meta_type, spans.record)),

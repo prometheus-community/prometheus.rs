@@ -1,12 +1,14 @@
 //! Behavior locked to `prometheus/prometheus/model/rulefmt`.
 //! `../go-harness` runs those Go tests against this same `testdata` directory.
 
+use std::error::Error;
+use std::io;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 
 use prometheus_rulefmt::{
-    MetricType, MetricTypeName, ParseOptions, ParseResult, Parser, Rule, RuleGroup, Warning, parse,
-    parse_file,
+    MetricType, MetricTypeName, ParseOptions, ParseResult, Parser, Rule, RuleGroup, RulefmtError,
+    Warning, parse, parse_file,
 };
 
 fn parser() -> Parser {
@@ -523,6 +525,293 @@ fn a_merge_value_must_be_a_mapping_or_a_sequence_of_mappings() {
     }
 }
 
+/// `d.mapping` compares keys by `Value`, so quoting one of them changes
+/// nothing: it is still the same key, defined twice.
+#[test]
+fn a_repeated_key_is_reported_by_its_text() {
+    for (yaml, want) in [
+        (
+            "groups:\n- name: a\n  name: b\n  rules: []\n",
+            "line 3: mapping key \"name\" already defined at line 2",
+        ),
+        (
+            "groups:\n- name: a\n  \"name\": b\n  rules: []\n",
+            "line 3: mapping key \"name\" already defined at line 2",
+        ),
+        (
+            "groups:\n- name: a\n  bogus: 1\n  bogus: 2\n  rules: []\n",
+            "line 4: mapping key \"bogus\" already defined at line 3",
+        ),
+        (
+            "groups:\n- name: a\n  rules:\n  - alert: Hi\n    expr: up\n    labels:\n      x: 1\n      \"x\": 2\n",
+            "line 8: mapping key \"x\" already defined at line 7",
+        ),
+    ] {
+        let result = parse_utf8(yaml.as_bytes());
+        assert!(result.groups.is_none(), "{yaml}");
+        assert_eq!(
+            messages(&result),
+            [format!("yaml: unmarshal errors:\n  {want}")],
+            "{yaml}"
+        );
+    }
+}
+
+/// `<<` is resolved while the mapping is decoded, so quoting decides
+/// nothing about precedence and a field nobody reads is never looked at.
+#[test]
+fn merge_precedence_goes_by_key_text() {
+    // Within a sequence of maps the first one to define a key wins, however
+    // either of them wrote it.
+    let yaml = "
+a: &a
+  for: 1m
+b: &b
+  \"for\": 2m
+groups:
+- name: g
+  rules:
+  - <<: [*b, *a]
+    alert: Hi
+    expr: up
+";
+    let parser = parser();
+    let options = ParseOptions::new(&parser).ignore_unknown_fields(true);
+    let result = parse(yaml.as_bytes(), &options);
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    let rule = &result.groups.expect("groups").groups[0].rules[0];
+    assert_eq!(rule.for_duration.expect("for").to_string(), "2m");
+
+    // The mapping's own keys win over everything merged into it, so the
+    // unparsable duration that `<<` brings in is never decoded.
+    let yaml = "
+a: &a
+  \"for\": not-a-duration
+groups:
+- name: g
+  rules:
+  - <<: *a
+    for: 5m
+    alert: Hi
+    expr: up
+";
+    let result = parse(yaml.as_bytes(), &options);
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    let rule = &result.groups.expect("groups").groups[0].rules[0];
+    assert_eq!(rule.for_duration.expect("for").to_string(), "5m");
+
+    // A `!` tag is the non-specific tag, which still merges.
+    let yaml = "
+base: &base
+  expr: up
+groups:
+- name: g
+  rules:
+  - ! <<: *base
+    alert: Hi
+";
+    let result = parse(yaml.as_bytes(), &options);
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    assert_eq!(result.groups.expect("groups").groups[0].rules[0].expr, "up");
+}
+
+/// A merge inside a field the decoder skips is never resolved, so it cannot
+/// fail the file either.
+#[test]
+fn an_ignored_field_keeps_its_merge_to_itself() {
+    let yaml = "
+bogus:
+  <<: 123
+groups:
+- name: g
+  rules:
+  - alert: Hi
+    expr: up
+";
+    let parser = parser();
+    let result = parse(
+        yaml.as_bytes(),
+        &ParseOptions::new(&parser).ignore_unknown_fields(true),
+    );
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+
+    // The same document, with the field no longer ignored, reports only the
+    // unknown field: `bogus` is still never decoded.
+    let result = parse_utf8(yaml.as_bytes());
+    assert_eq!(
+        messages(&result),
+        ["yaml: unmarshal errors:\n  line 2: field bogus not found in type rulefmt.RuleGroups"]
+    );
+}
+
+/// `d.null` cannot fill a struct or a string, so `d.sequence` drops the item
+/// and `d.mappingStruct` drops the pair, both without a word.
+#[test]
+fn nulls_are_skipped_the_way_yaml_v3_skips_them() {
+    // A null item in a sequence of structs.
+    let result = parse_utf8(b"groups:\n- null\n");
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    assert!(result.groups.expect("groups").groups.is_empty());
+
+    let yaml = "groups:\n- name: a\n  rules:\n  - \n  - alert: Hi\n    expr: up\n";
+    let result = parse_utf8(yaml.as_bytes());
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    assert_eq!(result.groups.expect("groups").groups[0].rules.len(), 1);
+
+    // A null key.
+    let yaml = "groups:\n- name: a\n  ~: bar\n  rules: []\n";
+    let result = parse_utf8(yaml.as_bytes());
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+
+    // A null value in a `map[string]string` is an empty string, not a
+    // missing key, which is how an empty label name gets reported at all.
+    let yaml = "
+groups:
+- name: a
+  rules:
+  - alert: Hi
+    expr: up
+    labels:
+      __name__:
+      ok:
+";
+    let result = parse_utf8(yaml.as_bytes());
+    assert_eq!(
+        messages(&result),
+        ["group \"a\", rule 1, \"Hi\": invalid label name: __name__"]
+    );
+    let labels = &result.groups.expect("groups").groups[0].rules[0].labels;
+    assert_eq!(labels["ok"], "");
+}
+
+/// A tag the core schema owns is resolved through, a tag it does not know
+/// leaves the raw string behind, and both are printed as written.
+#[test]
+fn an_explicit_tag_decides_how_a_scalar_resolves() {
+    for yaml in [
+        "groups:\n- name: a\n  limit: !!int 10\n  rules: []\n",
+        "groups:\n- name: a\n  interval: !!null \"\"\n  rules: []\n",
+    ] {
+        let result = parse_utf8(yaml.as_bytes());
+        assert!(result.errors.is_empty(), "{yaml}: {:?}", messages(&result));
+    }
+    let limit = parse_utf8(b"groups:\n- name: a\n  limit: !!int 10\n  rules: []\n")
+        .groups
+        .expect("groups")
+        .groups[0]
+        .limit;
+    assert_eq!(limit.map(NonZero::get), Some(10));
+
+    assert_eq!(
+        messages(&parse_utf8(
+            b"groups:\n- name: a\n  limit: !custom foo\n  rules: []\n"
+        )),
+        ["yaml: unmarshal errors:\n  line 3: cannot unmarshal !custom `foo` into int"]
+    );
+}
+
+/// `resolveTable` is indexed by the first character as written, and
+/// `ParseUint` is tried after `ParseInt`, so an unsigned value past
+/// `i64::MAX` is an `!!int` that does not fit the field.
+#[test]
+fn limit_resolves_numbers_the_way_yaml_v3_does() {
+    for (yaml, limit) in [
+        ("limit: 1_000", 1_000),
+        ("limit: 0x10", 16),
+        ("limit: 0o17", 15),
+        ("limit: 017", 15),
+        ("limit: 0b101", 5),
+        ("limit: 1.9", 1),
+        ("limit: -5", -5),
+    ] {
+        let text = format!("groups:\n- name: a\n  {yaml}\n  rules: []\n");
+        let result = parse_utf8(text.as_bytes());
+        assert!(result.errors.is_empty(), "{yaml}: {:?}", messages(&result));
+        assert_eq!(
+            result.groups.expect("groups").groups[0]
+                .limit
+                .map(NonZero::get),
+            Some(limit),
+            "{yaml}"
+        );
+    }
+    // Zero is indistinguishable from absent, as `omitempty` implies.
+    let result = parse_utf8(b"groups:\n- name: a\n  limit: 0\n  rules: []\n");
+    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    assert!(result.groups.expect("groups").groups[0].limit.is_none());
+
+    for (yaml, want) in [
+        (
+            "limit: _1.5",
+            "line 3: cannot unmarshal !!str `_1.5` into int",
+        ),
+        (
+            "limit: 18446744073709551615",
+            "line 3: cannot unmarshal !!int `1844674...` into int",
+        ),
+        (
+            "limit: nope",
+            "line 3: cannot unmarshal !!str `nope` into int",
+        ),
+        (
+            "limit: .inf",
+            "line 3: cannot unmarshal !!float `.inf` into int",
+        ),
+    ] {
+        let text = format!("groups:\n- name: a\n  {yaml}\n  rules: []\n");
+        let result = parse_utf8(text.as_bytes());
+        assert_eq!(
+            messages(&result),
+            [format!("yaml: unmarshal errors:\n  {want}")],
+            "{yaml}"
+        );
+    }
+}
+
+/// Go parses on a goroutine stack that grows and keeps one node per anchor,
+/// so neither of these ends the process there. Here they are rejected.
+#[test]
+fn a_document_that_would_exhaust_the_stack_or_the_heap_is_rejected() {
+    let mut deep = String::new();
+    for indent in 0..1_000 {
+        deep.push_str(&" ".repeat(indent));
+        deep.push_str("a:\n");
+    }
+    let flow = format!("groups: {}{}", "[".repeat(1_000), "]".repeat(1_000));
+    let mut bomb = String::from("a: &a [");
+    bomb.push_str(&"0,".repeat(600));
+    bomb.push_str("]\n");
+    for key in 0..600 {
+        bomb.push_str(&format!("k{key}:\n  ? *a\n  : 1\n"));
+    }
+    let cycle = "groups: &g\n- name: a\n  rules: *g\n".to_string();
+
+    // A 2 MiB stack is what a spawned thread gets by default, and is the
+    // floor `MAX_NESTING` is chosen against.
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            for (name, yaml) in [
+                ("deep block", &deep),
+                ("deep flow", &flow),
+                ("alias bomb", &bomb),
+                ("self-referential anchor", &cycle),
+            ] {
+                let result = parse_utf8(yaml.as_bytes());
+                assert!(result.groups.is_none(), "{name}");
+                assert_eq!(messages(&result).len(), 1, "{name}");
+                assert!(
+                    messages(&result)[0].starts_with("yaml: "),
+                    "{name}: {:?}",
+                    messages(&result)
+                );
+            }
+        })
+        .expect("spawn")
+        .join()
+        .expect("a hostile document must not end the process");
+}
+
 #[test]
 fn a_wrong_shape_is_one_unmarshal_error_block() {
     let yaml = "
@@ -755,7 +1044,12 @@ groups:
 ";
     let result = parse_utf8(broken.as_bytes());
     assert!(result.groups.is_none());
-    assert!(!result.errors.is_empty());
+    // Prometheus decodes the file twice and prints the syntax error twice.
+    // This reports it once.
+    assert_eq!(result.errors.len(), 1, "{:?}", messages(&result));
+    let error = &result.errors[0];
+    assert!(matches!(error, RulefmtError::Yaml(_)), "{error:?}");
+    assert!(messages(&result)[0].starts_with("yaml: "), "{error}");
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
 }
 
@@ -771,13 +1065,44 @@ fn parse_file_prefixes_the_path() {
         messages(&result)
     );
     assert!(result.groups.is_some());
+    // Every error is wrapped, and the rule error underneath survives.
+    for error in &result.errors {
+        let RulefmtError::InFile { path: in_file, .. } = error else {
+            panic!("expected InFile, got {error:?}");
+        };
+        assert_eq!(*in_file, path.display().to_string());
+        let source = error.source().expect("InFile has a source");
+        assert!(
+            source.downcast_ref::<RulefmtError>().is_some(),
+            "{source:?}"
+        );
+    }
 
     let missing = path.with_file_name("no-such-rule-file.yaml");
     let result = parse_file(&missing, &ParseOptions::new(&parser));
     assert!(result.groups.is_none());
+    assert_eq!(result.errors.len(), 1);
     assert!(
         messages(&result)[0].starts_with(&format!("{}: ", missing.display())),
         "{:?}",
         messages(&result)
+    );
+    // `{path}: {io error}` on the outside, the `io::Error` itself two
+    // `source` steps down, so a caller can match on its kind.
+    let error = &result.errors[0];
+    assert!(matches!(error, RulefmtError::InFile { .. }), "{error:?}");
+    let read = error.source().expect("InFile has a source");
+    assert!(
+        matches!(
+            read.downcast_ref::<RulefmtError>(),
+            Some(RulefmtError::Read(_))
+        ),
+        "{read:?}"
+    );
+    let io = read.source().expect("Read has a source");
+    assert_eq!(
+        io.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::NotFound),
+        "{io:?}"
     );
 }

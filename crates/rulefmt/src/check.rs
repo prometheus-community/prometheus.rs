@@ -16,8 +16,8 @@
 
 use promql_parser::ParseError;
 use promql_parser::ast::{
-    AggregateExpr, BinaryExpr, Call, Expr, LabelMatcher, MatchOp, MatrixSelector, SubqueryExpr,
-    UnaryExpr, ValueType, VectorMatchCardinality, VectorMatching, VectorSelector,
+    BinaryExpr, Call, Expr, LabelMatcher, MatchOp, MatrixSelector, SubqueryExpr, UnaryExpr,
+    ValueType, VectorMatchCardinality, VectorMatching, VectorSelector,
 };
 use promql_parser::token::ItemType;
 use regex::Regex;
@@ -32,75 +32,212 @@ pub(crate) fn check_expr(input: &str, expr: &Expr) -> Result<(), String> {
     check(input, expr, false).map(|_| ())
 }
 
-fn check(input: &str, expr: &Expr, bypass_empty: bool) -> Result<ValueType, String> {
-    match expr {
-        Expr::Aggregate(agg) => check_aggregate(input, agg),
-        Expr::Binary(bin) => check_binary(input, bin),
-        Expr::Call(call) => check_call(input, call),
-        Expr::MatrixSelector(matrix) => {
-            check(input, &matrix.vector_selector, false)?;
-            check_matrix(input, matrix)?;
-            Ok(ValueType::Matrix)
+/// One step of the walk [`check`] drives.
+///
+/// `Visit` is `checkAST` entered on a node; every other variant is the work
+/// Go does after one of that node's children has been checked. Keeping them
+/// as separate steps rather than one "finish the node" step preserves Go's
+/// order: a call compares each argument's type as soon as that argument is
+/// checked, before it looks at the next one.
+enum Task<'e> {
+    /// Check `expr`. The flag is `info`'s second argument bypassing the
+    /// non-empty matcher rule.
+    Visit(&'e Expr, bool),
+    /// Compare the result just produced against what the context wants.
+    Expect {
+        expr: &'e Expr,
+        want: ValueType,
+        context: &'static str,
+    },
+    /// One call argument, against the function's signature.
+    Argument {
+        expr: &'e Expr,
+        name: &'e str,
+        want: Option<ValueType>,
+    },
+    Aggregate,
+    Binary(&'e BinaryExpr),
+    Call(ValueType),
+    Unary(&'e UnaryExpr),
+    Matrix(&'e MatrixSelector),
+    Subquery(&'e SubqueryExpr),
+}
+
+/// `parser.checkAST`, walked with an explicit stack.
+///
+/// A rule file may hold an expression thousands of operators deep, such as
+/// `1+1+1+...`, which Go walks on a growable goroutine stack and `promql-parser`
+/// parses without trouble. Recursing on it here would abort the process on a
+/// fixed Rust thread stack, so the pending work lives on the heap instead.
+fn check(input: &str, root: &Expr, bypass_root: bool) -> Result<ValueType, String> {
+    let mut tasks = vec![Task::Visit(root, bypass_root)];
+    // One entry per node already checked and not yet consumed by its parent.
+    let mut results: Vec<ValueType> = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Visit(expr, bypass_empty) => {
+                visit(input, expr, bypass_empty, &mut tasks, &mut results)?;
+            }
+            Task::Expect {
+                expr,
+                want,
+                context,
+            } => {
+                let got = pop(&mut results);
+                if got != want {
+                    return Err(parse_error(
+                        input,
+                        expr.position_range().start,
+                        &format!(
+                            "expected type {} in {context}, got {}",
+                            documented(want),
+                            documented(got)
+                        ),
+                    ));
+                }
+            }
+            Task::Argument { expr, name, want } => {
+                let got = pop(&mut results);
+                if let Some(want) = want
+                    && got != want
+                {
+                    return Err(parse_error(
+                        input,
+                        expr.position_range().start,
+                        &format!(
+                            "expected type {} in call to function {name:?}, got {}",
+                            documented(want),
+                            documented(got)
+                        ),
+                    ));
+                }
+            }
+            Task::Aggregate => results.push(ValueType::Vector),
+            Task::Binary(bin) => {
+                let rt = pop(&mut results);
+                let lt = pop(&mut results);
+                results.push(check_binary(input, bin, lt, rt)?);
+            }
+            Task::Call(ret) => results.push(ret),
+            Task::Unary(unary) => {
+                let got = pop(&mut results);
+                results.push(check_unary(input, unary, got)?);
+            }
+            Task::Matrix(matrix) => {
+                pop(&mut results);
+                check_matrix(input, matrix)?;
+                results.push(ValueType::Matrix);
+            }
+            Task::Subquery(sub) => {
+                let ty = pop(&mut results);
+                check_subquery_range(input, sub)?;
+                if ty != ValueType::Vector {
+                    return Err(parse_error(
+                        input,
+                        sub.expr.position_range().start,
+                        &format!(
+                            "subquery is only allowed on instant vector, got {} instead",
+                            internal(ty)
+                        ),
+                    ));
+                }
+                results.push(ValueType::Matrix);
+            }
         }
-        Expr::NumberLiteral(_) | Expr::Duration(_) => Ok(ValueType::Scalar),
-        Expr::Paren(paren) => check(input, &paren.expr, false),
-        Expr::StringLiteral(_) => Ok(ValueType::String),
-        Expr::Subquery(sub) => {
-            let ty = check(input, &sub.expr, false)?;
-            check_subquery_range(input, sub)?;
-            if ty != ValueType::Vector {
-                let start = sub.expr.position_range().start;
+    }
+    Ok(pop(&mut results))
+}
+
+/// The one result a finished node left behind.
+fn pop(results: &mut Vec<ValueType>) -> ValueType {
+    results.pop().expect("every checked node leaves a type")
+}
+
+/// `checkAST` entered on one node: the checks that need no child's type, and
+/// the work to queue for the children.
+fn visit<'e>(
+    input: &str,
+    expr: &'e Expr,
+    bypass_empty: bool,
+    tasks: &mut Vec<Task<'e>>,
+    results: &mut Vec<ValueType>,
+) -> Result<(), String> {
+    match expr {
+        Expr::Aggregate(agg) => {
+            if !is_aggregator(agg.op) {
                 return Err(parse_error(
                     input,
-                    start,
+                    agg.pos_range.start,
                     &format!(
-                        "subquery is only allowed on instant vector, got {} instead",
-                        internal(ty)
+                        "aggregation operator expected in aggregation expression but got {:?}",
+                        agg.op.to_string()
                     ),
                 ));
             }
-            Ok(ValueType::Matrix)
+            tasks.push(Task::Aggregate);
+            if let Some(param) = &agg.param {
+                let want = if matches!(agg.op, ItemType::CountValues) {
+                    ValueType::String
+                } else {
+                    ValueType::Scalar
+                };
+                tasks.push(Task::Expect {
+                    expr: param,
+                    want,
+                    context: "aggregation parameter",
+                });
+                tasks.push(Task::Visit(param, false));
+            }
+            tasks.push(Task::Expect {
+                expr: &agg.expr,
+                want: ValueType::Vector,
+                context: "aggregation expression",
+            });
+            tasks.push(Task::Visit(&agg.expr, false));
         }
-        Expr::Unary(unary) => check_unary(input, unary),
+        Expr::Binary(bin) => {
+            tasks.push(Task::Binary(bin));
+            tasks.push(Task::Visit(&bin.rhs, false));
+            tasks.push(Task::Visit(&bin.lhs, false));
+        }
+        Expr::Call(call) => visit_call(input, call, tasks)?,
+        Expr::MatrixSelector(matrix) => {
+            tasks.push(Task::Matrix(matrix));
+            tasks.push(Task::Visit(&matrix.vector_selector, false));
+        }
+        Expr::NumberLiteral(_) | Expr::Duration(_) => results.push(ValueType::Scalar),
+        Expr::Paren(paren) => tasks.push(Task::Visit(&paren.expr, false)),
+        Expr::StringLiteral(_) => results.push(ValueType::String),
+        Expr::Subquery(sub) => {
+            tasks.push(Task::Subquery(sub));
+            tasks.push(Task::Visit(&sub.expr, false));
+        }
+        Expr::Unary(unary) => {
+            if unary.op != ItemType::Add && unary.op != ItemType::Sub {
+                return Err(parse_error(
+                    input,
+                    unary.start_pos,
+                    "only + and - operators allowed for unary expressions",
+                ));
+            }
+            tasks.push(Task::Unary(unary));
+            tasks.push(Task::Visit(&unary.expr, false));
+        }
         Expr::VectorSelector(selector) => {
             check_vector_selector(input, selector, bypass_empty)?;
-            Ok(ValueType::Vector)
+            results.push(ValueType::Vector);
         }
-        Expr::StepInvariant(inner) => check(input, inner, false),
+        Expr::StepInvariant(inner) => tasks.push(Task::Visit(inner, false)),
     }
+    Ok(())
 }
 
-fn check_aggregate(input: &str, agg: &AggregateExpr) -> Result<ValueType, String> {
-    if !is_aggregator(agg.op) {
-        return Err(parse_error(
-            input,
-            agg.pos_range.start,
-            &format!(
-                "aggregation operator expected in aggregation expression but got {:?}",
-                agg.op.to_string()
-            ),
-        ));
-    }
-    expect(
-        input,
-        &agg.expr,
-        ValueType::Vector,
-        "aggregation expression",
-    )?;
-    if let Some(param) = &agg.param {
-        let want = if matches!(agg.op, ItemType::CountValues) {
-            ValueType::String
-        } else {
-            ValueType::Scalar
-        };
-        expect(input, param, want, "aggregation parameter")?;
-    }
-    Ok(ValueType::Vector)
-}
-
-fn check_binary(input: &str, bin: &BinaryExpr) -> Result<ValueType, String> {
-    let lt = check(input, &bin.lhs, false)?;
-    let rt = check(input, &bin.rhs, false)?;
+fn check_binary(
+    input: &str,
+    bin: &BinaryExpr,
+    lt: ValueType,
+    rt: ValueType,
+) -> Result<ValueType, String> {
     let op_at = operator_start(input, bin);
 
     if bin.return_bool && !is_comparison(bin.op) {
@@ -233,7 +370,7 @@ fn check_set_op(input: &str, bin: &BinaryExpr, matching: &VectorMatching) -> Res
     Ok(())
 }
 
-fn check_call(input: &str, call: &Call) -> Result<ValueType, String> {
+fn visit_call<'e>(input: &str, call: &'e Call, tasks: &mut Vec<Task<'e>>) -> Result<(), String> {
     let name = call.func.name.as_str();
     let Some(sig) = signature(name) else {
         return Err(parse_error(
@@ -287,26 +424,16 @@ fn check_call(input: &str, call: &Call) -> Result<ValueType, String> {
         check_info(input, call)?;
     }
 
-    for (i, arg) in call.args.iter().enumerate() {
-        let bypass = name == "info" && i == 1;
-        let got = check(input, arg, bypass)?;
-        if declared == 0 {
-            continue;
-        }
-        let want = sig.args[i.min(declared - 1)];
-        if got != want {
-            return Err(parse_error(
-                input,
-                arg.position_range().start,
-                &format!(
-                    "expected type {} in call to function {name:?}, got {}",
-                    documented(want),
-                    documented(got)
-                ),
-            ));
-        }
+    tasks.push(Task::Call(sig.ret));
+    for (i, arg) in call.args.iter().enumerate().rev() {
+        tasks.push(Task::Argument {
+            expr: arg,
+            name,
+            want: (declared > 0).then(|| sig.args[i.min(declared - 1)]),
+        });
+        tasks.push(Task::Visit(arg, name == "info" && i == 1));
     }
-    Ok(sig.ret)
+    Ok(())
 }
 
 fn check_info(input: &str, call: &Call) -> Result<(), String> {
@@ -344,15 +471,7 @@ fn check_info(input: &str, call: &Call) -> Result<(), String> {
     }
 }
 
-fn check_unary(input: &str, unary: &UnaryExpr) -> Result<ValueType, String> {
-    if unary.op != ItemType::Add && unary.op != ItemType::Sub {
-        return Err(parse_error(
-            input,
-            unary.start_pos,
-            "only + and - operators allowed for unary expressions",
-        ));
-    }
-    let got = check(input, &unary.expr, false)?;
+fn check_unary(input: &str, unary: &UnaryExpr, got: ValueType) -> Result<ValueType, String> {
     if got != ValueType::Scalar && got != ValueType::Vector {
         return Err(parse_error(
             input,
@@ -396,12 +515,42 @@ fn check_matrix(input: &str, matrix: &MatrixSelector) -> Result<(), String> {
     ))
 }
 
-/// Upstream `subquery_expr`: the range goes through `positive_duration_expr`
-/// too. The step does as well, but a step the file left out and an explicit
-/// `0s` step are the same `0.0` in the AST, so only the range is checked.
+/// Upstream `subquery_expr`: the range and the step both go through
+/// `positive_duration_expr`.
+///
+/// A step the file left out and an explicit `0s` step are the same `0.0` in
+/// the AST, so the text decides which one it is: `up[5m:]` has nothing
+/// between the `:` and the `]` and is accepted, `up[5m:0s]` has a step and
+/// is rejected.
 fn check_subquery_range(input: &str, sub: &SubqueryExpr) -> Result<(), String> {
     let (_, duration_at) = range_brackets(input, sub.expr.position_range().end);
-    check_positive_duration(input, sub.range_secs, sub.range_expr.is_some(), duration_at)
+    check_positive_duration(input, sub.range_secs, sub.range_expr.is_some(), duration_at)?;
+    let Some(step_at) = subquery_step_start(input, duration_at, sub.end_pos) else {
+        return Ok(());
+    };
+    check_positive_duration(input, sub.step_secs, sub.step_expr.is_some(), step_at)
+}
+
+/// Where the subquery's step token starts, or [`None`] when the file wrote
+/// `[5m:]` and left the step out.
+///
+/// `from` is the first character of the range duration and `end_pos` is one
+/// past the closing `]`, so the first `:` in between separates the two.
+fn subquery_step_start(input: &str, from: u32, end_pos: u32) -> Option<u32> {
+    let bytes = input.as_bytes();
+    let end = (end_pos as usize).min(bytes.len());
+    let mut at = (from as usize).min(end);
+    while at < end && bytes[at] != b':' {
+        at += 1;
+    }
+    if at == end {
+        return None;
+    }
+    at += 1;
+    while at < end && is_space(bytes[at]) {
+        at += 1;
+    }
+    (at < end && bytes[at] != b']').then_some(at as u32)
 }
 
 /// Upstream `positive_duration_expr`. A `step()` or `range()` expression is
@@ -494,17 +643,21 @@ fn check_vector_selector(
 
 /// `labels.NewFastRegexMatcher`.
 ///
-/// It parses the pattern on its own first (`syntax.Parse(v, Perl|DotNL)`)
-/// and anchors it only afterwards, so an unbalanced `)a(` is rejected even
-/// though `^(?s:)a()$` happens to compile. The anchored form is what
-/// [`matches_empty`] tests against.
+/// Go parses the pattern on its own (`syntax.Parse(v, Perl|DotNL)`) and
+/// anchors it only afterwards, so an unbalanced `)a(` is rejected even
+/// though `^(?s:)a()$` happens to compile. Compiling the bare pattern is
+/// therefore the check, and it is also enough for [`matches_empty`]: the
+/// only substring of `""` is `""` itself, so an unanchored match against the
+/// empty haystack is the same test as an anchored one. Compiling the
+/// anchored form as well would build a second automaton for nothing, double
+/// the compile cost, and bring a valid pattern such as `\p{L}{500}` that
+/// much closer to the compiler's 10 MiB size limit.
 ///
-/// The reason text is this crate's one deliberate difference from Go here.
-/// Go prints Go's `regexp` diagnostic (`missing closing ]: ...`); the `regex`
-/// crate words the same failures differently.
+/// The reason text is a deliberate difference from Go here. Go prints Go's
+/// `regexp` diagnostic (`missing closing ]: ...`); the `regex` crate words
+/// the same failures differently.
 fn compile_matcher(pattern: &str) -> Result<Regex, String> {
-    Regex::new(pattern).map_err(regex_message)?;
-    Regex::new(&format!("^(?s:{pattern})$")).map_err(regex_message)
+    Regex::new(pattern).map_err(regex_message)
 }
 
 fn regex_message(err: regex::Error) -> String {
@@ -530,22 +683,6 @@ fn matches_empty(matcher: &LabelMatcher, regex: Option<&Regex>) -> bool {
         MatchOp::RegexEqual => regex.is_some_and(|re| re.is_match("")),
         MatchOp::RegexNotEqual => !regex.is_some_and(|re| re.is_match("")),
     }
-}
-
-fn expect(input: &str, expr: &Expr, want: ValueType, context: &str) -> Result<(), String> {
-    let got = check(input, expr, false)?;
-    if got != want {
-        return Err(parse_error(
-            input,
-            expr.position_range().start,
-            &format!(
-                "expected type {} in {context}, got {}",
-                documented(want),
-                documented(got)
-            ),
-        ));
-    }
-    Ok(())
 }
 
 fn operator_start(input: &str, bin: &BinaryExpr) -> u32 {
@@ -893,6 +1030,50 @@ mod tests {
         );
     }
 
+    /// `fill`, `fill_left` and `fill_right` need
+    /// `--enable-feature=promql-binop-fill-modifiers`.
+    #[test]
+    fn fill_modifiers_follow_go() {
+        let err = |query: &str| check_experimental(query).expect_err(query);
+        let ok = |query: &str| {
+            if let Err(message) = check_experimental(query) {
+                panic!("{query}: {message}");
+            }
+        };
+        ok("up + fill(0) up");
+        ok("up + on(a) fill_left(0) up");
+        ok("up + ignoring(a) fill_left(0) fill_right(1) up");
+        assert_eq!(
+            err("up + fill(0) 1"),
+            "1:1: parse error: filling in missing series only allowed between instant vectors"
+        );
+        assert_eq!(
+            err("1 + fill_right(0) up"),
+            "1:1: parse error: filling in missing series only allowed between instant vectors"
+        );
+        assert_eq!(
+            err("up and fill(0) up"),
+            "1:1: parse error: filling in missing series not allowed for set operators"
+        );
+        assert_eq!(
+            err("up unless fill_left(0) up"),
+            "1:1: parse error: filling in missing series not allowed for set operators"
+        );
+    }
+
+    /// Go walks the AST on a goroutine stack that grows, so an expression
+    /// thousands of operators deep type-checks there. This walk keeps its
+    /// pending work on the heap for the same reason.
+    #[test]
+    fn a_very_deep_expression_does_not_overflow_the_stack() {
+        let chain = std::iter::repeat_n("1", 2_000)
+            .collect::<Vec<_>>()
+            .join("+");
+        ok(&chain);
+        let parens = format!("{}up{}", "(".repeat(2_000), ")".repeat(2_000));
+        ok(&parens);
+    }
+
     #[test]
     fn aggregates_check_their_expression_and_parameter() {
         ok("sum by (job) (up)");
@@ -996,6 +1177,19 @@ mod tests {
         assert_eq!(
             err("rate(up[0s:1m])"),
             "1:9: parse error: duration must be greater than 0"
+        );
+        // The step goes through `positive_duration_expr` too. An omitted
+        // step and an explicit `0s` are both `0.0` in the AST, so the text
+        // between the `:` and the `]` is what tells them apart.
+        ok("up[5m:]");
+        ok("rate(up[5m:] offset 1m)");
+        assert_eq!(
+            err("up[5m:0s]"),
+            "1:7: parse error: duration must be greater than 0"
+        );
+        assert_eq!(
+            err("up[5m: 0s] offset 1m"),
+            "1:8: parse error: duration must be greater than 0"
         );
     }
 
