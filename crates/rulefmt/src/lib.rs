@@ -6,7 +6,9 @@
 //!
 //! The messages match `github.com/prometheus/prometheus/model/rulefmt` so a
 //! file that Prometheus rejects is rejected here for the same reason. A few
-//! differences are deliberate and called out on the types they affect.
+//! differences are deliberate and called out on the types they affect. The
+//! one message that is not Prometheus's is the text of a YAML *syntax* error,
+//! which is `saphyr`'s wording; see [`YamlError::Syntax`].
 
 mod check;
 mod error;
@@ -27,8 +29,12 @@ pub use error::{
     YamlError, YamlProblem,
 };
 pub use metric::{MetricType, MetricTypeName};
-pub use promql_common::model::Duration;
-pub use promql_parser::{FeatureFlag, Parser, ParserOptions};
+// `ParseDurationError` reaches callers through `YamlError::Duration`, and
+// `FeatureFlag` is only obtainable from `FEATURE_FLAGS`, so both are
+// re-exported: a caller never needs its own git dependency on `promql-common`
+// or `promql-parser` at this crate's revision.
+pub use promql_common::model::{Duration, ParseDurationError};
+pub use promql_parser::{FEATURE_FLAGS, FeatureFlag, Parser, ParserOptions};
 
 /// How [`parse`] treats unknown YAML fields, and which PromQL it accepts.
 ///
@@ -177,16 +183,19 @@ pub struct Rule {
     /// YAML's clip chomping leaves.
     pub expr: String,
     /// `for`. Omitted and zero, including an explicit `0s`, are both [`None`].
+    /// A zero [`Some`](Option::Some) set by hand is treated as unset too:
+    /// Go stores a plain `model.Duration` that `omitempty` skips at zero.
     #[serde(
         rename = "for",
         serialize_with = "crate::serialize_opt_duration",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "is_unset_duration"
     )]
     pub for_duration: Option<Duration>,
-    /// `keep_firing_for`. Omitted and zero are both [`None`].
+    /// `keep_firing_for`. Omitted and zero are both [`None`], and a zero
+    /// [`Some`](Option::Some) set by hand counts as unset, as for `for`.
     #[serde(
         serialize_with = "crate::serialize_opt_duration",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "is_unset_duration"
     )]
     pub keep_firing_for: Option<Duration>,
     /// Alert and recording labels. Sorted by name, same as [`RuleGroup::labels`].
@@ -214,11 +223,13 @@ pub struct Metadata {
     /// Help text. YAML key `help`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub help: String,
-    /// Metric type. YAML key `type`. Empty and omitted are both [`None`].
+    /// Metric type. YAML key `type`. Empty and omitted are both [`None`],
+    /// and an empty [`MetricTypeName::Unrecognized`] set by hand counts as
+    /// absent too, since Go stores one `string` that `omitempty` skips.
     #[serde(
         rename = "type",
         serialize_with = "crate::serialize_metric_type",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "is_absent_metric_type"
     )]
     pub metric_type: Option<MetricTypeName>,
     /// Unit. YAML key `unit`.
@@ -288,7 +299,13 @@ pub fn parse(content: &[u8], options: &ParseOptions<'_>) -> ParseResult {
     let Ok(text) = std::str::from_utf8(content) else {
         return fail(RulefmtError::InvalidUtf8);
     };
-    if text.trim().is_empty() {
+    // Go's `yaml.v3` only treats the four YAML space characters as blank, so
+    // a file holding nothing but `\u{00A0}` or `\x0c` is a document, not an
+    // empty file. `str::trim` would strip those and succeed instead.
+    if text
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
         return ParseResult {
             groups: Some(RuleGroups::default()),
             errors: Vec::new(),
@@ -317,8 +334,10 @@ pub fn parse(content: &[u8], options: &ParseOptions<'_>) -> ParseResult {
 /// Read `path` and [`parse`] it.
 ///
 /// Every error is prefixed with the path. Warnings are not. A read failure
-/// is `{path}: {error}` and carries no groups; the [`std::io::Error`] stays
-/// reachable through [`RulefmtError::Read`] and [`std::error::Error::source`].
+/// is `{path}: {error}` and carries no groups: it is a
+/// [`RulefmtError::InFile`] wrapping a [`RulefmtError::Read`], so the
+/// [`std::io::Error`] is two [`std::error::Error::source`] steps away and a
+/// caller can match on [`std::io::Error::kind`] rather than on the text.
 #[must_use]
 pub fn parse_file(path: impl AsRef<Path>, options: &ParseOptions<'_>) -> ParseResult {
     let path = path.as_ref();
@@ -353,6 +372,22 @@ fn in_file(path: &str, source: RulefmtError) -> RulefmtError {
 
 fn is_zero_duration(duration: &Duration) -> bool {
     duration.as_nanos_i64() == 0
+}
+
+/// `for` and `keep_firing_for`: Go holds a plain `model.Duration`, so absent
+/// and zero are the same value and `omitempty` skips both.
+pub(crate) fn is_unset_duration(duration: &Option<Duration>) -> bool {
+    duration.is_none_or(|duration| duration.as_nanos_i64() == 0)
+}
+
+/// `metadata.type`: Go holds a plain `string`, so absent and empty are the
+/// same value and `omitempty` skips both.
+pub(crate) fn is_absent_metric_type(metric_type: &Option<MetricTypeName>) -> bool {
+    match metric_type {
+        None => true,
+        Some(MetricTypeName::Unrecognized(text)) => text.is_empty(),
+        Some(MetricTypeName::Known(_)) => false,
+    }
 }
 
 fn serialize_duration<S: serde::Serializer>(

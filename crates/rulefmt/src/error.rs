@@ -145,14 +145,32 @@ pub enum RuleFailure {
 }
 
 /// Label or annotation, for a template error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+///
+/// A tag on [`RuleFailure::Template`], not an error of its own, so it
+/// implements [`Display`](fmt::Display) and not [`std::error::Error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TemplateKind {
     /// A label value.
-    #[error("label")]
     Label,
     /// An annotation value.
-    #[error("annotation")]
     Annotation,
+}
+
+impl TemplateKind {
+    /// The word Prometheus prints in front of the template's key.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TemplateKind::Label => "label",
+            TemplateKind::Annotation => "annotation",
+        }
+    }
+}
+
+impl fmt::Display for TemplateKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// One semantic error on a rule, in the shape of `rulefmt.Error`.
@@ -161,6 +179,7 @@ pub enum TemplateKind {
 /// For ordinary ASCII that is the same text as Go `%q`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{location}group {group:?}, rule {rule}, {rule_name:?}: {failure}")]
+#[non_exhaustive]
 pub struct RuleError {
     /// Group name. May be empty when the group itself has no name.
     pub group: String,
@@ -170,7 +189,9 @@ pub struct RuleError {
     pub rule_name: String,
     /// YAML positions to print in front of the message.
     pub location: ErrorLocation,
-    /// What failed on this rule.
+    /// What failed on this rule. Also this error's
+    /// [`source`](std::error::Error::source).
+    #[source]
     pub failure: RuleFailure,
 }
 
@@ -191,6 +212,18 @@ pub enum YamlProblem {
         name: String,
         /// Go type name Prometheus prints, such as `rulefmt.Rule`.
         type_name: String,
+    },
+    /// The same key twice in one mapping. Keys are compared by their text,
+    /// so `name` and `"name"` collide. `yaml.v3` reports every pair it finds
+    /// and then leaves the mapping undecoded.
+    #[error("line {line}: mapping key {name:?} already defined at line {first_line}")]
+    DuplicateKey {
+        /// 1-based line of the repeat.
+        line: u32,
+        /// The key text.
+        name: String,
+        /// 1-based line the key was first written on.
+        first_line: u32,
     },
     /// A node could not be decoded into the Go type of the field it fills.
     #[error("line {line}: cannot unmarshal {tag}{} into {type_name}", quoted(.value))]
@@ -234,7 +267,12 @@ pub enum YamlError {
     /// A duration field did not parse. `model.Duration.UnmarshalYAML` returns
     /// this error straight out of the decoder, so it ends the decode and
     /// prints on its own.
-    #[error(transparent)]
+    ///
+    /// `#[error("{0}")]` rather than `#[error(transparent)]`: the inner error
+    /// has to stay reachable through [`std::error::Error::source`], and
+    /// `transparent` would forward `source` to the inner error's own (empty)
+    /// source instead.
+    #[error("{0}")]
     Duration(#[from] promql_common::model::ParseDurationError),
     /// A `<<` merge value was not a mapping or a sequence of mappings.
     #[error("yaml: map merge requires map or sequence of maps as the value")]
@@ -255,44 +293,96 @@ fn format_problems(problems: &[YamlProblem]) -> String {
 /// Not [`Clone`] or [`PartialEq`]: [`RulefmtError::Read`] holds the
 /// [`std::io::Error`] the read failed with, so a caller can match on
 /// [`std::io::Error::kind`] instead of on its text.
-#[derive(Debug, thiserror::Error)]
+///
+/// Every variant that wraps another error keeps it reachable through
+/// [`std::error::Error::source`], so a [`RulefmtError::InFile`] from
+/// [`crate::parse_file`] chains down to the [`std::io::Error`] or to the
+/// [`YamlError`] underneath it.
+///
+/// [`Display`](fmt::Display) and [`Error`](std::error::Error) are written
+/// out rather than derived. `thiserror` would hand
+/// [`source`](std::error::Error::source) the `Box` itself, so a caller would
+/// have to downcast to `Box<RulefmtError>` to walk the chain.
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum RulefmtError {
     /// The file bytes are not UTF-8.
-    #[error("yaml: input is not valid UTF-8")]
     InvalidUtf8,
     /// The YAML document did not decode.
-    #[error(transparent)]
     Yaml(YamlError),
     /// A group has an empty name.
-    #[error("0:0: Groupname must not be empty")]
     EmptyGroupName,
     /// The same group name appears twice. The name is placed inside quotes
     /// without further escaping, which is how Prometheus prints it.
-    #[error("0:0: groupname: \"{name}\" is repeated in the same file")]
     DuplicateGroup {
         /// The repeated group name.
         name: String,
     },
     /// A group label name is empty or is `__name__`.
-    #[error("invalid label name: {name}")]
     InvalidGroupLabel {
         /// The label name.
         name: String,
     },
     /// A semantic error attached to one rule.
-    #[error(transparent)]
     Rule(RuleError),
-    /// [`crate::parse_file`] could not read the path.
-    #[error(transparent)]
-    Read(#[from] std::io::Error),
+    /// [`crate::parse_file`] could not read the path. Wrapped in
+    /// [`RulefmtError::InFile`] by the time a caller sees it.
+    Read(std::io::Error),
     /// [`crate::parse_file`] prefixes every error with the path.
-    #[error("{path}: {source}")]
     InFile {
         /// Path passed to [`crate::parse_file`].
         path: String,
         /// The error from reading or parsing that file.
-        #[source]
         source: Box<RulefmtError>,
     },
+}
+
+impl fmt::Display for RulefmtError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RulefmtError::InvalidUtf8 => f.write_str("yaml: input is not valid UTF-8"),
+            RulefmtError::Yaml(error) => write!(f, "{error}"),
+            RulefmtError::EmptyGroupName => f.write_str("0:0: Groupname must not be empty"),
+            RulefmtError::DuplicateGroup { name } => {
+                write!(f, "0:0: groupname: \"{name}\" is repeated in the same file")
+            }
+            RulefmtError::InvalidGroupLabel { name } => write!(f, "invalid label name: {name}"),
+            RulefmtError::Rule(error) => write!(f, "{error}"),
+            RulefmtError::Read(error) => write!(f, "{error}"),
+            RulefmtError::InFile { path, source } => write!(f, "{path}: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for RulefmtError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RulefmtError::Yaml(error) => Some(error),
+            RulefmtError::Rule(error) => Some(error),
+            RulefmtError::Read(error) => Some(error),
+            RulefmtError::InFile { source, .. } => Some(&**source),
+            RulefmtError::InvalidUtf8
+            | RulefmtError::EmptyGroupName
+            | RulefmtError::DuplicateGroup { .. }
+            | RulefmtError::InvalidGroupLabel { .. } => None,
+        }
+    }
+}
+
+impl From<YamlError> for RulefmtError {
+    fn from(error: YamlError) -> Self {
+        RulefmtError::Yaml(error)
+    }
+}
+
+impl From<RuleError> for RulefmtError {
+    fn from(error: RuleError) -> Self {
+        RulefmtError::Rule(error)
+    }
+}
+
+impl From<std::io::Error> for RulefmtError {
+    fn from(error: std::io::Error) -> Self {
+        RulefmtError::Read(error)
+    }
 }

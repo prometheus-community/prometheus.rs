@@ -94,10 +94,13 @@ edited in memory. There is no document behind them, so every position reports
 ### Reading a file
 
 `parse_file` reads the path and parses those bytes. Each error's text starts
-with `{path}: `. Warnings are unchanged. A missing file is one error,
-`{path}: {io error}`, and `groups` is `None`. That error is
+with `{path}: `, because each one is wrapped in `RulefmtError::InFile`.
+Warnings are unchanged. A missing file is one error, `{path}: {io error}`,
+and `groups` is `None`. That error is an `InFile` around
 `RulefmtError::Read`, which holds the `std::io::Error` itself, so a caller
-can match on `io::Error::kind` rather than on its text.
+can match on `io::Error::kind` rather than on its text. Every wrapping
+variant reports what it wraps through `std::error::Error::source`, so the
+`io::Error` is two `source` steps below the error `parse_file` returns.
 
 ```rust
 use prometheus_rulefmt::{ParseOptions, Parser, parse_file};
@@ -110,9 +113,10 @@ let result = parse_file("rules.yaml", &ParseOptions::new(&parser));
 
 `ParseOptions` is `#[non_exhaustive]`; build it with `ParseOptions::new` and
 the setters. `ignore_unknown_fields` keeps YAML keys this crate does not
-know. `ParserOptions` and `FeatureFlag` are re-exported alongside `Parser`,
-so an experimental `--enable-feature` gate needs no second dependency on
-`promql-parser` at the same git revision.
+know. `ParserOptions`, `FeatureFlag`, and `FEATURE_FLAGS` are re-exported
+alongside `Parser`, and `ParseDurationError` alongside `Duration`, so
+nothing a caller can reach through this API needs a second dependency on
+`promql-parser` or `promql-common` at the same git revision.
 
 ```rust
 use prometheus_rulefmt::{ParseOptions, Parser, ParserOptions, parse};
@@ -160,7 +164,11 @@ format.
   decoded.
 - A regex label matcher that does not compile is rejected, as Prometheus
   rejects it, but the reason is the `regex` crate's wording rather than Go
-  `regexp`'s. Both reject the same patterns.
+  `regexp`'s. The two agree on ordinary patterns, not on every pattern. Go
+  RE2 takes `\Q...\E`, octal escapes such as `\012`, duplicate named capture
+  groups, and a pattern as large as `\p{L}{500}`, all of which the `regex`
+  crate turns down; the `regex` crate takes `(?x)` and a repeat count above
+  1000, which RE2 turns down.
 - `up offset 5m[5m]` and `up @ 1[5m]` are accepted. Go rejects them while
   reducing the grammar rule, before the selector has taken any modifier; by
   the time this crate sees the tree, `up[5m] offset 5m` has recorded its
@@ -169,6 +177,14 @@ format.
 - Templates nest at most 200 levels deep. Go caps parenthesized pipelines at
   10,000 and lets control blocks nest freely, which a fixed Rust thread
   stack cannot absorb.
+- A document nests at most 255 collections deep, and `*anchor` expansion may
+  produce at most 100,000 nodes. Go parses on a goroutine stack that grows
+  and shares one node between every alias to it; a fixed Rust thread stack
+  and a tree that copies what an alias points at need both ceilings.
+- A self-referential anchor, such as `groups: &g` with `rules: *g` inside
+  it, is rejected. Go's node tree lets the alias point back at the anchor
+  and decodes what that produces; the tree here holds a copy and cannot hold
+  a cycle.
 
 `go-harness` runs the Prometheus `rulefmt` tests against this crate's `testdata`.
 Fixture paths are resolved from the harness source to `../testdata`, the same
