@@ -1,0 +1,193 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Benchmarks for `prometheus-vortex` (`chunk_hot_variant_v1`) covering `.vortex` writes,
+//! disjoint L0 merges, and `promql-rs` scans.
+//!
+//! Recommended CLI invocation:
+//! ```sh
+//! mise run bench -p prometheus-vortex --bench vortex -- -- -benchtime 200ms -count 6 | tee vortex.txt
+//! ```
+
+use std::hint::black_box;
+
+use benchfmt::{CountingAlloc, Suite};
+use prometheus_schema::{BuiltBatch, ChunkBatchBuilder, STALE_NAN, Sample, SchemaConfig};
+use prometheus_vortex::{CompressionPreset, default_session, merge_disjoint, write_vortex_bytes};
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc::new();
+
+fn build_fixture(num_series: usize, samples_per_series: usize, shard_id: usize) -> BuiltBatch {
+    let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+    let metric = format!("http_requests_total_{shard_id}");
+    for s in 0..num_series {
+        let cluster = format!("cluster-{}", s % 4);
+        let ns = format!("ns-{}", s % 10);
+        let job = format!("job-{}", s % 8);
+        let instance = format!("10.0.{}.{}:8080", (s / 256) % 256, s % 256);
+        let pod = format!("pod-{s}");
+        let handler = if s % 40 == 0 { "promql" } else { "ingest" };
+        let rare_key = format!("shard_{shard_id}_label");
+        let rare_val = format!("v-{}", s % 32);
+
+        let mut samples = Vec::with_capacity(samples_per_series);
+        for i in 0..samples_per_series {
+            let ts = 1_760_000_000_000 + (i as i64) * 15_000;
+            let val = if i + 1 == samples_per_series && s % 20 == 0 {
+                STALE_NAN
+            } else {
+                (s as f64) + (i as f64) * 3.0
+            };
+            samples.push(Sample::new(ts, val));
+        }
+        builder
+            .push_series(
+                &metric,
+                [
+                    ("cluster", cluster.as_str()),
+                    ("namespace", ns.as_str()),
+                    ("job", job.as_str()),
+                    ("instance", instance.as_str()),
+                    ("pod", pod.as_str()),
+                    ("handler", handler),
+                    (rare_key.as_str(), rare_val.as_str()),
+                ],
+                samples,
+            )
+            .expect("push series");
+    }
+    builder.finish().expect("finish batch")
+}
+
+fn main() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let _guard = rt.enter();
+    let session = default_session();
+    let mut suite = Suite::from_env("prometheus-vortex").with_alloc(&ALLOC);
+
+    // 1. Write benchmarks on l0_1m (4 samples/series) and l1_2h (480 samples/series) for 500 series.
+    for (win_name, n_samples) in [("l0_1m", 4usize), ("l1_2h", 480usize)] {
+        let built = build_fixture(500, n_samples, 0);
+        for preset in [CompressionPreset::Compact, CompressionPreset::Default] {
+            let name = format!("Write/window={win_name}/preset={}", preset.as_str());
+            let rt_ref = &rt;
+            let sess_ref = &session;
+            let built_clone = built.clone();
+            suite = suite.bench(name, move |b| {
+                b.report_allocs();
+                let mut last_bytes = 0u64;
+                b.reset_timer();
+                while b.keep_running() {
+                    let (buf, meta) = rt_ref
+                        .block_on(write_vortex_bytes(sess_ref, &built_clone, preset))
+                        .expect("write");
+                    last_bytes = meta.size_bytes;
+                    black_box(buf);
+                }
+                b.set_bytes(last_bytes);
+            });
+        }
+    }
+
+    // 2. Disjoint L0->L1 merge across 4 shards with disjoint metric/rare-label subsets.
+    {
+        let mut shards = Vec::with_capacity(4);
+        for shard_id in 0..4 {
+            let built = build_fixture(125, 20, shard_id);
+            let (bytes, _) = rt
+                .block_on(write_vortex_bytes(
+                    &session,
+                    &built,
+                    CompressionPreset::Compact,
+                ))
+                .expect("write shard");
+            shards.push((bytes, built.batch.schema()));
+        }
+        let rt_ref = &rt;
+        let sess_ref = &session;
+        suite = suite.bench("MergeDisjointL0/shards=4/preset=compact", move |b| {
+            b.report_allocs();
+            let mut last_bytes = 0usize;
+            b.reset_timer();
+            while b.keep_running() {
+                let (out, rows) = rt_ref
+                    .block_on(merge_disjoint(
+                        sess_ref,
+                        &shards,
+                        CompressionPreset::Compact,
+                    ))
+                    .expect("merge");
+                last_bytes = out.len();
+                black_box((out, rows));
+            }
+            b.set_bytes(last_bytes as u64);
+        });
+    }
+
+    // 3. PromQL scan benchmarks over a 2h L1 file (broad, selective hot, selective rare).
+    #[cfg(feature = "promql")]
+    {
+        use std::sync::Arc;
+
+        use prometheus_vortex::{LocalVortexSource, VortexFileEntry};
+        use promql_engine::Engine;
+
+        let built = build_fixture(500, 480, 0);
+        let eval_ts = built.meta.max_ts;
+        let (bytes, meta) = rt
+            .block_on(write_vortex_bytes(
+                &session,
+                &built,
+                CompressionPreset::Compact,
+            ))
+            .expect("write l1");
+        let entry = VortexFileEntry::from_buffer(bytes, meta, built.batch.schema()).expect("entry");
+        let source = Arc::new(LocalVortexSource::from_entries(
+            default_session(),
+            vec![entry],
+        ));
+        let engine = Arc::new(Engine::new());
+
+        for (case, query) in [
+            ("broad", r#"rate(http_requests_total_0[5m])"#),
+            (
+                "selective_hot",
+                r#"rate(http_requests_total_0{namespace="ns-0"}[5m])"#,
+            ),
+            (
+                "selective_rare",
+                r#"rate(http_requests_total_0{handler="promql"}[5m])"#,
+            ),
+        ] {
+            let rt_ref = &rt;
+            let src = Arc::clone(&source);
+            let eng = Arc::clone(&engine);
+            suite = suite.bench(format!("PromqlScan/case={case}/preset=compact"), move |b| {
+                b.report_allocs();
+                b.reset_timer();
+                while b.keep_running() {
+                    let res = rt_ref
+                        .block_on(eng.instant_query_async(src.as_ref(), query, eval_ts))
+                        .expect("query");
+                    black_box(res);
+                }
+            });
+        }
+    }
+
+    suite.run();
+}

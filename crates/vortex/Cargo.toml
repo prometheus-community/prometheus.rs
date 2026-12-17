@@ -47,5 +47,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 name = "merge"
 harness = false
 
+[[bench]]
+name = "vortex"
+harness = false
+
 [lints]
 workspace = true
