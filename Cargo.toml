@@ -22,9 +22,14 @@ arrow-array = "60.2.0"
 arrow-buffer = "60.2.0"
 arrow-schema = "60.2.0"
 arrow-select = "60.2.0"
+async-trait = "0.1"
+benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", tag = "v0.1.0" }
+datafusion = { version = "56.0.0", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 parquet-variant = "60.2.0"
 parquet-variant-compute = "60.2.0"
+promql-engine = { git = "https://github.com/prometheus-community/promql-rs", rev = "22b9a2ed04fa392d4a80c31d32812abe76006c74" }
+promql-parser = { git = "https://github.com/prometheus-community/promql-rs", rev = "22b9a2ed04fa392d4a80c31d32812abe76006c74" }
 thiserror = "2.0"
 tokio = { version = "1", default-features = false }
 vortex = { version = "0.97.0", default-features = false, features = ["files", "parquet-variant", "tokio", "zstd"] }
