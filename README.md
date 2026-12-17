@@ -24,7 +24,7 @@ This is an early skeleton and folder layout may evolve as crates land.
 | [`crates/ingest`](./crates/ingest) | `prometheus-ingest` crate: direct-to-Arrow ingestion decoders (Remote Write 2.0). |
 | [`crates/schema`](./crates/schema) | `prometheus-schema` canonical columnar Arrow data model (`chunk_hot_variant_v1`). |
 | [`crates/storage`](./crates/storage) | `prometheus-storage` crate with `MemTable`, an in-memory columnar table with atomic commits, hard memory limits, and tenants. No persistent storage yet. |
-| [`crates/vortex`](./crates/vortex) | `prometheus-vortex` local `.vortex` columnar writer and reader. |
+| [`crates/vortex`](./crates/vortex) | `prometheus-vortex` local `.vortex` writer/reader and `promql-rs` `SeriesSource`. |
 | [`monolith`](./monolith) | Single-node Prometheus binary, `prometheus-monolith`. Currently serves PromQL instant queries via [promql-rs](https://github.com/prometheus-community/promql-rs) over a fake in-memory store. |
 | [`distributed`](./distributed) | Opt-in horizontally scalable components such as ingester, querier, compactor, and ruler (placeholder). |
 | [`testdata`](./testdata) | Shared test fixtures and reference data (placeholder). |

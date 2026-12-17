@@ -5,18 +5,35 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Local Vortex columnar storage writer and reader for Prometheus.rs"
+description = "Local Vortex columnar storage writer, reader, and promql-rs SeriesSource for Prometheus.rs"
 readme = "README.md"
-keywords = ["prometheus", "vortex", "arrow", "timeseries"]
+keywords = ["prometheus", "vortex", "arrow", "promql", "timeseries"]
 categories = ["database-implementations", "encoding"]
+
+[features]
+default = ["promql"]
+# Enables `LocalVortexSource`, implementing `promql_engine::SeriesSource`.
+# Disable in write-only callers that do not need DataFusion or PromQL evaluation.
+promql = [
+    "dep:async-trait",
+    "dep:datafusion",
+    "dep:parquet-variant-compute",
+    "dep:promql-engine",
+    "dep:promql-parser",
+]
 
 [dependencies]
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
+async-trait = { workspace = true, optional = true }
+datafusion = { workspace = true, optional = true }
 parquet-variant = { workspace = true }
+parquet-variant-compute = { workspace = true, optional = true }
 prometheus-schema = { workspace = true }
+promql-engine = { workspace = true, optional = true }
+promql-parser = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt"] }
 vortex = { workspace = true }
