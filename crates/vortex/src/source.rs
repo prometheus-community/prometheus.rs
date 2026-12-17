@@ -1,0 +1,654 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `promql-rs` [`SeriesSource`] implementation backed by local `.vortex` files.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use arrow_array::builder::{StringViewBuilder, UInt64Builder};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
+use arrow_array::{
+    Array, ArrayRef, Float64Array, ListArray, RecordBatch, StringViewArray, StructArray,
+    TimestampMillisecondArray,
+};
+use arrow_buffer::{OffsetBuffer, ScalarBuffer};
+use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
+use async_trait::async_trait;
+use datafusion::catalog::Session;
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::error::{DataFusionError, Result as DFResult};
+use datafusion::physical_plan::ExecutionPlan;
+use parquet_variant::Variant;
+use parquet_variant_compute::VariantArray;
+use prometheus_schema::{
+    COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, COL_SERIES_ID, FileMeta,
+    sample_struct_fields, samples_list_field, timestamp_ms_type, validate_schema,
+};
+use promql_engine::{CompiledMatcher, SelectHints, SeriesSource, Shard, series};
+use promql_parser::ast::{LabelMatcher, MatchOp};
+use vortex::array::arrays::Chunked;
+use vortex::array::arrays::chunked::ChunkedArrayExt;
+use vortex::array::stream::ArrayStreamExt;
+use vortex::array::{ArrayRef as VxArrayRef, VortexSessionExecute};
+use vortex::arrow::ExecuteArrowExt;
+use vortex::buffer::ByteBuffer;
+use vortex::dtype::{DType, Nullability};
+use vortex::expr::{Expression, and, eq, get_item, lit, root, select, variant_get};
+use vortex::functions::variant_get::VariantPath as VxVariantPath;
+use vortex::session::VortexSession;
+
+use crate::{default_session, open_vortex_buffer, open_vortex_file};
+
+/// Storage backing for one `.vortex` file registered in [`LocalVortexSource`].
+#[derive(Debug, Clone)]
+enum FileBacking {
+    Path(PathBuf),
+    Buffer(ByteBuffer),
+}
+
+/// One `.vortex` file paired with its [`FileMeta`] and validated Arrow [`SchemaRef`].
+#[derive(Debug, Clone)]
+pub struct VortexFileEntry {
+    backing: FileBacking,
+    meta: FileMeta,
+    schema: SchemaRef,
+    hot_labels: Vec<String>,
+}
+
+impl VortexFileEntry {
+    /// Registers an on-disk `.vortex` file with its [`FileMeta`] and Arrow schema.
+    pub fn from_path(
+        path: impl Into<PathBuf>,
+        meta: FileMeta,
+        schema: SchemaRef,
+    ) -> crate::Result<Self> {
+        let hot_labels = validate_schema(schema.as_ref())?;
+        Ok(Self {
+            backing: FileBacking::Path(path.into()),
+            meta,
+            schema,
+            hot_labels,
+        })
+    }
+
+    /// Registers an in-memory `.vortex` [`ByteBuffer`] with its [`FileMeta`] and Arrow schema.
+    pub fn from_buffer(
+        bytes: ByteBuffer,
+        meta: FileMeta,
+        schema: SchemaRef,
+    ) -> crate::Result<Self> {
+        let hot_labels = validate_schema(schema.as_ref())?;
+        Ok(Self {
+            backing: FileBacking::Buffer(bytes),
+            meta,
+            schema,
+            hot_labels,
+        })
+    }
+
+    /// Returns the file's [`FileMeta`].
+    #[inline]
+    pub fn meta(&self) -> &FileMeta {
+        &self.meta
+    }
+}
+
+/// [`SeriesSource`] reading one or more local `.vortex` files (`chunk_hot_variant_v1`).
+///
+/// Honors `SelectHints` (`start_ms`, `end_ms`, `window_ms`, `shard`), prunes files via
+/// [`FileMeta`], pushes down `__name__` and shredded hot-label equality predicates into Vortex
+/// scans, evaluates remaining Prometheus matchers in a single pass over residual Variant blobs,
+/// and emits contiguous chronological chunks per `series_id` in `promql-rs`'s canonical 5-column
+/// Arrow shape.
+#[derive(Debug)]
+pub struct LocalVortexSource {
+    session: VortexSession,
+    entries: Vec<VortexFileEntry>,
+}
+
+impl Default for LocalVortexSource {
+    fn default() -> Self {
+        Self::new(default_session())
+    }
+}
+
+impl LocalVortexSource {
+    /// Creates an empty [`LocalVortexSource`] using `session`.
+    pub fn new(session: VortexSession) -> Self {
+        Self {
+            session,
+            entries: Vec::new(),
+        }
+    }
+
+    /// Creates a [`LocalVortexSource`] populated with `entries`.
+    pub fn from_entries(session: VortexSession, entries: Vec<VortexFileEntry>) -> Self {
+        Self { session, entries }
+    }
+
+    /// Appends a [`VortexFileEntry`] to this source.
+    pub fn push(&mut self, entry: VortexFileEntry) {
+        self.entries.push(entry);
+    }
+
+    /// Returns all registered entries.
+    #[inline]
+    pub fn entries(&self) -> &[VortexFileEntry] {
+        &self.entries
+    }
+}
+
+struct MatchedChunk {
+    series_id: u64,
+    min_ts: i64,
+    labels: BTreeMap<String, String>,
+    timestamps: Vec<i64>,
+    values: Vec<f64>,
+}
+
+#[async_trait]
+impl SeriesSource for LocalVortexSource {
+    async fn select(
+        &self,
+        _state: &dyn Session,
+        matchers: &[LabelMatcher],
+        hints: SelectHints,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        if let Some(sh) = hints.shard {
+            if sh.count == 0 {
+                return Err(DataFusionError::Plan(
+                    "shard count must be greater than zero".to_owned(),
+                ));
+            }
+            if sh.index >= sh.count {
+                let empty_schema = canonical_raw_schema(&[]);
+                return Ok(
+                    MemorySourceConfig::try_new_exec(&[vec![]], empty_schema, None)?
+                        as Arc<dyn ExecutionPlan>,
+                );
+            }
+        }
+
+        let compiled: Vec<(String, MatchOp, String, CompiledMatcher)> = matchers
+            .iter()
+            .map(|m| {
+                CompiledMatcher::compile(m)
+                    .map(|cm| (m.name.clone(), m.op, m.value.clone(), cm))
+                    .map_err(|e| DataFusionError::Plan(e.to_string()))
+            })
+            .collect::<DFResult<Vec<_>>>()?;
+
+        let mut matched_chunks: Vec<MatchedChunk> = Vec::new();
+        let mut union_labels: BTreeSet<String> = BTreeSet::new();
+
+        for entry in &self.entries {
+            if !file_may_match(&entry.meta, &compiled, hints.start_ms, hints.end_ms) {
+                continue;
+            }
+            scan_entry(
+                &self.session,
+                entry,
+                &compiled,
+                hints.start_ms,
+                hints.end_ms,
+                hints.shard,
+                &mut matched_chunks,
+                &mut union_labels,
+            )
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+        }
+
+        // Order by `(series_id, min_ts)` so every series's chunks across all files are contiguous
+        // and chronological within the single logical block.
+        matched_chunks.sort_by(|a, b| {
+            a.series_id
+                .cmp(&b.series_id)
+                .then_with(|| a.min_ts.cmp(&b.min_ts))
+        });
+
+        let label_names: Vec<String> = union_labels.into_iter().collect();
+        let out_schema = canonical_raw_schema(&label_names);
+
+        if matched_chunks.is_empty() {
+            return Ok(
+                MemorySourceConfig::try_new_exec(&[vec![]], out_schema, None)?
+                    as Arc<dyn ExecutionPlan>,
+            );
+        }
+
+        // Per `promql-rs` `docs/series-source.md`, a single block covers `[start_ms + window_ms,
+        // end_ms + 1)` and carries all samples in `[start_ms, end_ms]`.
+        let block_start = hints.start_ms.saturating_add(hints.window_ms);
+        let block_end = hints
+            .end_ms
+            .saturating_add(1)
+            .max(block_start.saturating_add(1));
+
+        let batch = build_promql_batch(
+            &out_schema,
+            &label_names,
+            &matched_chunks,
+            block_start,
+            block_end,
+        )
+        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+
+        Ok(
+            MemorySourceConfig::try_new_exec(&[vec![batch]], out_schema, None)?
+                as Arc<dyn ExecutionPlan>,
+        )
+    }
+}
+
+/// Checks file-level `FileMeta` bounds before opening or scanning a `.vortex` file.
+fn file_may_match(
+    meta: &FileMeta,
+    matchers: &[(String, MatchOp, String, CompiledMatcher)],
+    start_ms: i64,
+    end_ms: i64,
+) -> bool {
+    if !meta.overlaps_time(start_ms, end_ms) {
+        return false;
+    }
+    for (name, op, value, _) in matchers {
+        if *op != MatchOp::Equal {
+            continue;
+        }
+        if name == COL_NAME {
+            if !meta.may_match_name(value) {
+                return false;
+            }
+        } else if !meta.may_match_hot_label_eq(name, value) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Builds a Vortex predicate pushing down `__name__ == v` and shredded hot-label `k == v`
+/// equality matchers (for non-empty values).
+fn build_vortex_pushdown(
+    hot_labels: &[String],
+    matchers: &[(String, MatchOp, String, CompiledMatcher)],
+) -> Option<Expression> {
+    let utf8_nullable = Some(DType::Utf8(Nullability::Nullable));
+    let mut expr: Option<Expression> = None;
+
+    for (name, op, value, _) in matchers {
+        if *op != MatchOp::Equal || value.is_empty() {
+            continue;
+        }
+        let clause = if name == COL_NAME {
+            Some(eq(get_item(COL_NAME, root()), lit(value.as_str())))
+        } else if hot_labels.iter().any(|h| h == name) {
+            Some(eq(
+                variant_get(
+                    get_item(COL_LABELS, root()),
+                    VxVariantPath::field(name.clone()),
+                    utf8_nullable.clone(),
+                ),
+                lit(value.as_str()),
+            ))
+        } else {
+            None
+        };
+        if let Some(c) = clause {
+            expr = Some(match expr {
+                Some(prev) => and(prev, c),
+                None => c,
+            });
+        }
+    }
+    expr
+}
+
+fn projected_subschema(schema: &Schema, cols: &[&str]) -> SchemaRef {
+    let fields: Vec<Field> = cols
+        .iter()
+        .map(|name| schema.field_with_name(name).expect("validated col").clone())
+        .collect();
+    Arc::new(Schema::new(fields))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan_entry(
+    session: &VortexSession,
+    entry: &VortexFileEntry,
+    matchers: &[(String, MatchOp, String, CompiledMatcher)],
+    start_ms: i64,
+    end_ms: i64,
+    shard: Option<Shard>,
+    out_chunks: &mut Vec<MatchedChunk>,
+    union_labels: &mut BTreeSet<String>,
+) -> crate::Result<()> {
+    let file = match &entry.backing {
+        FileBacking::Path(p) => open_vortex_file(session, p).await?,
+        FileBacking::Buffer(b) => open_vortex_buffer(session, b.clone())?,
+    };
+
+    // Project only the 6 active columns (omitting the nullable `histogram` column).
+    const PROJ: [&str; 6] = [
+        COL_NAME,
+        COL_SERIES_ID,
+        COL_MIN_TS,
+        COL_MAX_TS,
+        COL_LABELS,
+        COL_SAMPLES,
+    ];
+    let sub_schema = projected_subschema(entry.schema.as_ref(), &PROJ);
+
+    let proj_expr = select(PROJ, root()).bind(file.dtype())?;
+    let mut scan = file.scan()?.with_projection(proj_expr);
+    if let Some(filter) = build_vortex_pushdown(&entry.hot_labels, matchers) {
+        let bound = filter.bind(file.dtype())?.optimize_recursive()?;
+        scan = scan.with_filter(bound);
+    }
+
+    let all = scan.into_array_stream()?.read_all().await?;
+    let chunks: Vec<VxArrayRef> = if let Some(chunked) = all.as_opt::<Chunked>() {
+        chunked.iter_chunks().cloned().collect()
+    } else {
+        vec![all]
+    };
+    let target_field = Field::new_struct("", sub_schema.fields().clone(), false);
+    let mut ctx = session.create_execution_ctx();
+
+    for arr in chunks {
+        if arr.is_empty() {
+            continue;
+        }
+        let arrow = arr.execute_arrow(Some(&target_field), &mut ctx)?;
+        let batch = RecordBatch::from(arrow.as_struct().clone());
+        filter_batch_rows(
+            &batch,
+            &entry.hot_labels,
+            matchers,
+            start_ms,
+            end_ms,
+            shard,
+            out_chunks,
+            union_labels,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_batch_rows(
+    batch: &RecordBatch,
+    hot_labels: &[String],
+    matchers: &[(String, MatchOp, String, CompiledMatcher)],
+    start_ms: i64,
+    end_ms: i64,
+    shard: Option<Shard>,
+    out_chunks: &mut Vec<MatchedChunk>,
+    union_labels: &mut BTreeSet<String>,
+) -> crate::Result<()> {
+    let rows = batch.num_rows();
+    if rows == 0 {
+        return Ok(());
+    }
+
+    let names = batch.column(0).as_string_view();
+    let sids = batch.column(1).as_primitive::<UInt64Type>();
+    let min_ts_col = batch.column(2).as_primitive::<TimestampMillisecondType>();
+    let max_ts_col = batch.column(3).as_primitive::<TimestampMillisecondType>();
+    let va = VariantArray::try_new(batch.column(4).as_ref())?;
+    let samples_list = batch.column(5).as_list::<i32>();
+
+    let metadata = va.metadata_column().as_binary_view();
+    let residual_val = va.value_column().as_binary_view();
+    let typed_struct = va.typed_value_column().map(|t| t.as_struct());
+
+    let hot_cols: Vec<(&str, &StructArray, &StringViewArray)> = if let Some(typed) = typed_struct {
+        hot_labels
+            .iter()
+            .map(|key| {
+                let hot_struct = typed
+                    .column_by_name(key)
+                    .expect("validated hot field")
+                    .as_struct();
+                let sv = hot_struct
+                    .column_by_name("typed_value")
+                    .expect("validated hot typed_value")
+                    .as_string_view();
+                (key.as_str(), hot_struct, sv)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let sample_inner = samples_list.values().as_struct();
+    let ts_values = sample_inner
+        .column(0)
+        .as_primitive::<TimestampMillisecondType>()
+        .values();
+    let val_values = sample_inner
+        .column(1)
+        .as_primitive::<Float64Type>()
+        .values();
+    let offsets = samples_list.value_offsets();
+
+    for r in 0..rows {
+        let row_min_ts = min_ts_col.value(r);
+        let row_max_ts = max_ts_col.value(r);
+        if row_max_ts < start_ms || row_min_ts > end_ms {
+            continue;
+        }
+
+        let sid = sids.value(r);
+        if let Some(sh) = shard
+            && sid % sh.count != sh.index
+        {
+            continue;
+        }
+
+        let metric_name = names.value(r);
+
+        let typed_null = typed_struct.is_some_and(|t| t.is_null(r));
+
+        // Fast-check `__name__` and shredded hot-label matchers before decoding the residual blob.
+        let mut early_reject = false;
+        for (m_name, _, _, cm) in matchers {
+            if m_name == COL_NAME {
+                if !cm.matches(metric_name) {
+                    early_reject = true;
+                    break;
+                }
+            } else if let Some(idx) = hot_labels.iter().position(|h| h == m_name) {
+                let (_, hot_struct, sv) = hot_cols[idx];
+                let v = if typed_null || hot_struct.is_null(r) || sv.is_null(r) {
+                    ""
+                } else {
+                    sv.value(r)
+                };
+                if !cm.matches(v) {
+                    early_reject = true;
+                    break;
+                }
+            }
+        }
+        if early_reject {
+            continue;
+        }
+
+        // Single-pass decode of hot + residual labels for full matcher verification and output.
+        let mut row_labels: BTreeMap<String, String> = BTreeMap::new();
+        row_labels.insert(COL_NAME.to_owned(), metric_name.to_owned());
+        if !typed_null {
+            for &(k, hot_struct, sv) in &hot_cols {
+                if !hot_struct.is_null(r) && !sv.is_null(r) {
+                    let v = sv.value(r);
+                    if !v.is_empty() {
+                        row_labels.insert(k.to_owned(), v.to_owned());
+                    }
+                }
+            }
+        }
+        if !residual_val.is_null(r) {
+            let v = Variant::try_new(metadata.value(r), residual_val.value(r))?;
+            if let Some(obj) = v.as_object() {
+                for (k, val) in obj.iter() {
+                    if k != COL_NAME
+                        && let Some(s) = val.as_string()
+                        && !s.is_empty()
+                    {
+                        row_labels.insert(k.to_owned(), s.to_owned());
+                    }
+                }
+            }
+        }
+
+        // Evaluate all remaining (non-hot) matchers with exact Prometheus semantics (absent == "").
+        let mut matched = true;
+        for (m_name, _, _, cm) in matchers {
+            if m_name == COL_NAME || hot_labels.iter().any(|h| h == m_name) {
+                continue;
+            }
+            let val = row_labels.get(m_name).map(String::as_str).unwrap_or("");
+            if !cm.matches(val) {
+                matched = false;
+                break;
+            }
+        }
+        if !matched {
+            continue;
+        }
+
+        let start = offsets[r] as usize;
+        let end = offsets[r + 1] as usize;
+        let mut timestamps = Vec::with_capacity(end - start);
+        let mut values = Vec::with_capacity(end - start);
+        for i in start..end {
+            let ts = ts_values[i];
+            if ts >= start_ms && ts <= end_ms {
+                timestamps.push(ts);
+                values.push(val_values[i]);
+            }
+        }
+        if timestamps.is_empty() {
+            continue;
+        }
+
+        for k in row_labels.keys() {
+            union_labels.insert(k.clone());
+        }
+        let first_ts = timestamps[0];
+        out_chunks.push(MatchedChunk {
+            series_id: sid,
+            min_ts: first_ts,
+            labels: row_labels,
+            timestamps,
+            values,
+        });
+    }
+
+    Ok(())
+}
+
+fn canonical_raw_schema(label_names: &[String]) -> SchemaRef {
+    let label_fields: Fields = label_names
+        .iter()
+        .map(|n| Field::new(n, DataType::Utf8View, false))
+        .collect();
+    Arc::new(Schema::new(vec![
+        Field::new(series::LABELS, DataType::Struct(label_fields), false),
+        samples_list_field(),
+        Field::new(series::BLOCK_START, timestamp_ms_type(), false),
+        Field::new(series::BLOCK_END, timestamp_ms_type(), false),
+        Field::new(series::SERIES_ID, DataType::UInt64, false),
+    ]))
+}
+
+fn build_promql_batch(
+    schema: &SchemaRef,
+    label_names: &[String],
+    chunks: &[MatchedChunk],
+    block_start: i64,
+    block_end: i64,
+) -> std::result::Result<RecordBatch, arrow_schema::ArrowError> {
+    let rows = chunks.len();
+    let mut label_builders: Vec<StringViewBuilder> = (0..label_names.len())
+        .map(|_| StringViewBuilder::with_capacity(rows))
+        .collect();
+    let total_samples: usize = chunks.iter().map(|c| c.timestamps.len()).sum();
+    let mut flat_ts = Vec::with_capacity(total_samples);
+    let mut flat_val = Vec::with_capacity(total_samples);
+    let mut offsets = Vec::with_capacity(rows + 1);
+    offsets.push(0i32);
+    let mut sid_b = UInt64Builder::with_capacity(rows);
+
+    for chunk in chunks {
+        for (idx, name) in label_names.iter().enumerate() {
+            let val = chunk.labels.get(name).map(String::as_str).unwrap_or("");
+            label_builders[idx].append_value(val);
+        }
+        flat_ts.extend_from_slice(&chunk.timestamps);
+        flat_val.extend_from_slice(&chunk.values);
+        let next_offset = i32::try_from(flat_ts.len()).map_err(|_| {
+            arrow_schema::ArrowError::InvalidArgumentError(
+                "total matched samples exceed i32::MAX".to_owned(),
+            )
+        })?;
+        offsets.push(next_offset);
+        sid_b.append_value(chunk.series_id);
+    }
+
+    let label_fields: Fields = label_names
+        .iter()
+        .map(|n| Field::new(n, DataType::Utf8View, false))
+        .collect();
+    let label_arrays: Vec<ArrayRef> = label_builders
+        .into_iter()
+        .map(|mut b| Arc::new(b.finish()) as ArrayRef)
+        .collect();
+    let labels_struct = StructArray::try_new_with_length(label_fields, label_arrays, None, rows)?;
+
+    let sample_struct = StructArray::try_new(
+        sample_struct_fields(),
+        vec![
+            Arc::new(TimestampMillisecondArray::from(flat_ts)) as ArrayRef,
+            Arc::new(Float64Array::from(flat_val)) as ArrayRef,
+        ],
+        None,
+    )?;
+    let samples_list = ListArray::try_new(
+        Arc::new(Field::new(
+            "item",
+            DataType::Struct(sample_struct_fields()),
+            false,
+        )),
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        Arc::new(sample_struct),
+        None,
+    )?;
+
+    let bs_col = Arc::new(TimestampMillisecondArray::from(vec![block_start; rows])) as ArrayRef;
+    let be_col = Arc::new(TimestampMillisecondArray::from(vec![block_end; rows])) as ArrayRef;
+
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(labels_struct),
+            Arc::new(samples_list),
+            bs_col,
+            be_col,
+            Arc::new(sid_b.finish()),
+        ],
+    )
+}

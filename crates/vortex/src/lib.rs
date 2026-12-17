@@ -11,16 +11,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Local Vortex columnar storage writer and reader.
+//! Local Vortex columnar storage writer, reader, and `promql-rs` `SeriesSource`.
 //!
 //! Stores Prometheus time-series chunks in the canonical `chunk_hot_variant_v1` layout defined by
 //! [`prometheus_schema`], preserving exact IEEE-754 `STALE_NAN` bit patterns across Vortex
 //! encodings.
 
 mod reader;
+#[cfg(feature = "promql")]
+mod source;
 mod writer;
 
 pub use reader::{open_vortex_buffer, open_vortex_file, read_all_batches};
+#[cfg(feature = "promql")]
+pub use source::{LocalVortexSource, VortexFileEntry};
 pub use vortex::buffer::ByteBuffer;
 pub use vortex::error::VortexError;
 pub use vortex::file::VortexFile;

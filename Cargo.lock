@@ -3116,11 +3116,16 @@ name = "prometheus-vortex"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-schema",
  "arrow-select",
+ "async-trait",
+ "datafusion",
  "parquet-variant",
  "parquet-variant-compute",
  "prometheus-schema",
+ "promql-engine",
+ "promql-parser",
  "thiserror",
  "tokio",
  "vortex",
