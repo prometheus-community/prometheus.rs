@@ -19,8 +19,12 @@ prometheus-tsdb = { version = "0.1.0", path = "crates/tsdb" }
 
 arrow-array = "60.2.0"
 arrow-buffer = "60.2.0"
+arrow-flight = { version = "60.2.0", default-features = false }
+arrow-ipc = { version = "60.2.0", default-features = false }
 arrow-schema = "60.2.0"
 benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", rev = "123162340c410ac7a051b98e6c3b8d44a4a0c8a4" }
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 parquet-variant = "60.2.0"
 parquet-variant-compute = "60.2.0"
 prost = "0.14"
@@ -31,6 +35,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 snap = "1"
 thiserror = "2.0"
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread"] }
+tonic = { version = "0.14", default-features = false, features = ["transport"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [workspace.lints.rust]
