@@ -1,0 +1,73 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Ingestion configuration, statistics, and canonical `chunk_hot_variant_v1` batch wrappers.
+
+use arrow_array::RecordBatch;
+use prometheus_schema::{FileMeta, SchemaConfig};
+
+/// Shared configuration controlling canonical Arrow batch assembly across ingestion protocols.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IngestConfig {
+    /// Canonical `chunk_hot_variant_v1` schema settings (hot labels, HA replica labels, chunk cap).
+    pub schema: SchemaConfig,
+}
+
+impl IngestConfig {
+    /// Creates an [`IngestConfig`] backed by the provided [`SchemaConfig`].
+    #[must_use]
+    pub fn with_schema(mut self, schema: SchemaConfig) -> Self {
+        self.schema = schema;
+        self
+    }
+
+    /// Sets HA replica label names stripped before hashing canonical `series_id` values.
+    pub fn with_replica_labels<I, S>(mut self, labels: I) -> prometheus_schema::Result<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.schema = self.schema.with_ha_replica_labels(labels)?;
+        Ok(self)
+    }
+
+    /// Returns the sorted HA replica labels stripped during ingestion.
+    #[must_use]
+    pub fn replica_labels(&self) -> &[String] {
+        self.schema.ha_replica_labels()
+    }
+}
+
+/// Accounting counters for a decoded ingestion request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IngestStats {
+    /// Number of float64 samples materialized into the output Arrow `RecordBatch`.
+    pub written_samples: u64,
+    /// Number of incoming time series processed from the request.
+    pub series: u64,
+    /// Number of native histogram samples skipped (MVP decodes float64 samples).
+    pub skipped_histograms: u64,
+    /// Number of exemplars skipped (MVP decodes float64 samples).
+    pub skipped_exemplars: u64,
+}
+
+/// Output of decoding an ingestion payload into a canonical `chunk_hot_variant_v1` Arrow batch.
+#[derive(Clone, Debug)]
+pub struct IngestBatch {
+    /// Canonical `chunk_hot_variant_v1` Arrow `RecordBatch` in canonical sort order.
+    pub batch: RecordBatch,
+    /// Summary bounds and statistics computed during batch construction.
+    pub meta: FileMeta,
+    /// Per-request ingestion accounting counters.
+    pub stats: IngestStats,
+}

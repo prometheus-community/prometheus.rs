@@ -21,6 +21,8 @@ This is an early skeleton and folder layout may evolve as crates land.
 
 | Path | Scope |
 | :--- | :--- |
+| [`crates/ingest`](./crates/ingest) | `prometheus-ingest` crate: direct-to-Arrow ingestion decoders (Remote Write 2.0). |
+| [`crates/schema`](./crates/schema) | `prometheus-schema` canonical columnar Arrow data model (`chunk_hot_variant_v1`). |
 | [`crates/tsdb`](./crates/tsdb) | `prometheus-tsdb` crate (currently a no-op skeleton). |
 | [`monolith`](./monolith) | Single-node Prometheus binary and monolith-specific composition (placeholder). |
 | [`distributed`](./distributed) | Opt-in horizontally scalable components such as ingester, querier, compactor, and ruler (placeholder). |
