@@ -22,8 +22,8 @@ use arrow_array::builder::{StringViewBuilder, UInt64Builder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
 use arrow_array::{
-    Array, ArrayRef, Float64Array, ListArray, RecordBatch, StringViewArray, StructArray,
-    TimestampMillisecondArray,
+    Array, ArrayRef, BinaryViewArray, Float64Array, ListArray, RecordBatch, StringViewArray,
+    StructArray, TimestampMillisecondArray,
 };
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
@@ -602,6 +602,46 @@ async fn scan_entry(
     Ok(())
 }
 
+struct HotCol<'a> {
+    name: &'a str,
+    hot_struct: &'a StructArray,
+    typed_value: &'a StringViewArray,
+    /// Optional binary Variant fallback column when a hot label is stored unshredded.
+    fallback_value: Option<&'a BinaryViewArray>,
+}
+
+/// Borrows a UTF-8 string directly from a `Variant` value buffer without allocating.
+fn variant_to_str<'v>(v: Variant<'_, 'v>) -> Option<&'v str> {
+    match v {
+        Variant::String(s) => Some(s),
+        Variant::ShortString(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Reads the string value of a shredded hot label at row `r`, falling back to its binary Variant
+/// `value` column when `typed_value` is null.
+fn hot_col_value<'a>(
+    col: &HotCol<'a>,
+    metadata: &'a BinaryViewArray,
+    r: usize,
+) -> crate::Result<Option<&'a str>> {
+    if col.hot_struct.is_null(r) {
+        return Ok(None);
+    }
+    if !col.typed_value.is_null(r) {
+        let s = col.typed_value.value(r);
+        return Ok((!s.is_empty()).then_some(s));
+    }
+    if let Some(fb) = col.fallback_value
+        && !fb.is_null(r)
+    {
+        let v = Variant::try_new(metadata.value(r), fb.value(r))?;
+        return Ok(variant_to_str(v).filter(|s| !s.is_empty()));
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn filter_batch_rows(
     batch: &RecordBatch,
@@ -629,7 +669,7 @@ fn filter_batch_rows(
     let residual_val = va.value_column().as_binary_view();
     let typed_struct = va.typed_value_column().map(|t| t.as_struct());
 
-    let hot_cols: Vec<(&str, &StructArray, &StringViewArray)> = if let Some(typed) = typed_struct {
+    let hot_cols: Vec<HotCol<'_>> = if let Some(typed) = typed_struct {
         hot_labels
             .iter()
             .map(|key| {
@@ -637,11 +677,19 @@ fn filter_batch_rows(
                     .column_by_name(key)
                     .expect("validated hot field")
                     .as_struct();
-                let sv = hot_struct
+                let typed_value = hot_struct
                     .column_by_name("typed_value")
                     .expect("validated hot typed_value")
                     .as_string_view();
-                (key.as_str(), hot_struct, sv)
+                let fallback_value = hot_struct
+                    .column_by_name("value")
+                    .and_then(|c| c.as_binary_view_opt());
+                HotCol {
+                    name: key.as_str(),
+                    hot_struct,
+                    typed_value,
+                    fallback_value,
+                }
             })
             .collect()
     } else {
@@ -674,10 +722,10 @@ fn filter_batch_rows(
         }
 
         let metric_name = names.value(r);
-
         let typed_null = typed_struct.is_some_and(|t| t.is_null(r));
 
-        // Fast-check `__name__` and shredded hot-label matchers before decoding the residual blob.
+        // Fast-check `__name__` (always) and shredded hot-label matchers (only when `typed_value`
+        // is non-null; when `typed_null` is true, hot labels may reside in `residual_val`).
         let mut early_reject = false;
         for (m_name, _, _, cm) in matchers {
             if m_name == COL_NAME {
@@ -685,13 +733,8 @@ fn filter_batch_rows(
                     early_reject = true;
                     break;
                 }
-            } else if let Some(idx) = hot_labels.iter().position(|h| h == m_name) {
-                let (_, hot_struct, sv) = hot_cols[idx];
-                let v = if typed_null || hot_struct.is_null(r) || sv.is_null(r) {
-                    ""
-                } else {
-                    sv.value(r)
-                };
+            } else if !typed_null && let Some(idx) = hot_labels.iter().position(|h| h == m_name) {
+                let v = hot_col_value(&hot_cols[idx], metadata, r)?.unwrap_or("");
                 if !cm.matches(v) {
                     early_reject = true;
                     break;
@@ -706,12 +749,9 @@ fn filter_batch_rows(
         let mut row_labels: BTreeMap<String, String> = BTreeMap::new();
         row_labels.insert(COL_NAME.to_owned(), metric_name.to_owned());
         if !typed_null {
-            for &(k, hot_struct, sv) in &hot_cols {
-                if !hot_struct.is_null(r) && !sv.is_null(r) {
-                    let v = sv.value(r);
-                    if !v.is_empty() {
-                        row_labels.insert(k.to_owned(), v.to_owned());
-                    }
+            for col in &hot_cols {
+                if let Some(v) = hot_col_value(col, metadata, r)? {
+                    row_labels.insert(col.name.to_owned(), v.to_owned());
                 }
             }
         }
@@ -719,7 +759,8 @@ fn filter_batch_rows(
             let v = Variant::try_new(metadata.value(r), residual_val.value(r))?;
             if let Some(obj) = v.as_object() {
                 for (k, val) in obj.iter() {
-                    if k != COL_NAME
+                    if !k.is_empty()
+                        && k != COL_NAME
                         && let Some(s) = val.as_string()
                         && !s.is_empty()
                     {
@@ -729,10 +770,11 @@ fn filter_batch_rows(
             }
         }
 
-        // Evaluate all remaining (non-hot) matchers with exact Prometheus semantics (absent == "").
+        // Evaluate all remaining matchers with exact Prometheus semantics (absent == "").
+        // When `typed_null` is true, hot-label matchers were not evaluated above and must run here.
         let mut matched = true;
         for (m_name, _, _, cm) in matchers {
-            if m_name == COL_NAME || hot_labels.iter().any(|h| h == m_name) {
+            if m_name == COL_NAME || (!typed_null && hot_labels.iter().any(|h| h == m_name)) {
                 continue;
             }
             let val = row_labels.get(m_name).map(String::as_str).unwrap_or("");
