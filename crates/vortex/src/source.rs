@@ -142,28 +142,41 @@ fn validate_entry(meta: &FileMeta, schema: &Schema) -> crate::Result<Vec<String>
 /// Arrow shape.
 #[derive(Debug)]
 pub struct LocalVortexSource {
-    session: VortexSession,
+    /// Explicit caller-provided session, or `None` to resolve [`default_session`] lazily inside
+    /// `select` once a Tokio runtime is active (required for `Engine::blocking()`).
+    session: Option<VortexSession>,
     entries: Vec<VortexFileEntry>,
 }
 
 impl Default for LocalVortexSource {
     fn default() -> Self {
-        Self::new(default_session())
+        Self {
+            session: None,
+            entries: Vec::new(),
+        }
     }
 }
 
 impl LocalVortexSource {
     /// Creates an empty [`LocalVortexSource`] using `session`.
+    ///
+    /// Caller-supplied sessions must carry a live Vortex runtime handle (for example, created via
+    /// [`default_session`] inside an active Tokio runtime).
     pub fn new(session: VortexSession) -> Self {
         Self {
-            session,
+            session: Some(session),
             entries: Vec::new(),
         }
     }
 
     /// Creates a [`LocalVortexSource`] populated with `entries`.
+    ///
+    /// Caller-supplied sessions must carry a live Vortex runtime handle.
     pub fn from_entries(session: VortexSession, entries: Vec<VortexFileEntry>) -> Self {
-        Self { session, entries }
+        Self {
+            session: Some(session),
+            entries,
+        }
     }
 
     /// Appends a [`VortexFileEntry`] to this source.
@@ -218,6 +231,10 @@ impl SeriesSource for LocalVortexSource {
             })
             .collect::<DFResult<Vec<_>>>()?;
 
+        // Resolve lazily when constructed via `Default` so pre-runtime and `Engine::blocking()`
+        // callers inherit the active Tokio runtime handle.
+        let session = self.session.clone().unwrap_or_else(default_session);
+
         let mut matched_chunks: Vec<MatchedChunk> = Vec::new();
         let mut union_labels: BTreeSet<String> = BTreeSet::new();
 
@@ -226,7 +243,7 @@ impl SeriesSource for LocalVortexSource {
                 continue;
             }
             scan_entry(
-                &self.session,
+                &session,
                 entry,
                 &compiled,
                 hints.start_ms,
