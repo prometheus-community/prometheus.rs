@@ -262,12 +262,13 @@ impl SeriesSource for LocalVortexSource {
         }
 
         // Order by `(series_id, min_ts)` so every series's chunks across all files are contiguous
-        // and chronological within the single logical block.
+        // and chronological within the single logical block, then merge any overlapping spans.
         matched_chunks.sort_by(|a, b| {
             a.series_id
                 .cmp(&b.series_id)
                 .then_with(|| a.min_ts.cmp(&b.min_ts))
         });
+        merge_overlapping_chunks(&mut matched_chunks);
 
         let label_names: Vec<String> = union_labels.into_iter().collect();
         let out_schema = canonical_raw_schema(&label_names);
@@ -301,6 +302,74 @@ impl SeriesSource for LocalVortexSource {
                 as Arc<dyn ExecutionPlan>,
         )
     }
+}
+
+/// Merges adjacent overlapping chunks belonging to the same `series_id` in ascending timestamp
+/// order (first chunk wins on duplicate timestamps, preserving exact `STALE_NAN` bits).
+///
+/// Bare PromQL matrix selectors reject duplicate timestamps across rows of the same label set, and
+/// interleaved cross-file chunks would otherwise drop samples under first-chunk-wins evaluation.
+/// Disjoint chunks return immediately without extra allocations.
+fn merge_overlapping_chunks(chunks: &mut Vec<MatchedChunk>) {
+    // Because chunks are sorted by `(series_id, min_ts)`, any overlap within a series implies an
+    // adjacent overlap (`max(k) >= min(m) >= min(k + 1)`).
+    let has_overlap = chunks.windows(2).any(|w| {
+        w[0].series_id == w[1].series_id
+            && w[0].timestamps.last().copied().unwrap_or(i64::MIN)
+                >= w[1].timestamps.first().copied().unwrap_or(i64::MAX)
+    });
+    if !has_overlap {
+        return;
+    }
+
+    let mut merged: Vec<MatchedChunk> = Vec::with_capacity(chunks.len());
+    for chunk in chunks.drain(..) {
+        if let Some(prev) = merged.last_mut()
+            && prev.series_id == chunk.series_id
+            && prev.timestamps.last().copied().unwrap_or(i64::MIN)
+                >= chunk.timestamps.first().copied().unwrap_or(i64::MAX)
+        {
+            merge_sample_runs(prev, &chunk.timestamps, &chunk.values);
+            continue;
+        }
+        merged.push(chunk);
+    }
+    *chunks = merged;
+}
+
+/// Two-pointer sorted merge of `(next_ts, next_val)` into `prev`, keeping `prev`'s value on equal
+/// timestamps (first-chunk-wins).
+fn merge_sample_runs(prev: &mut MatchedChunk, next_ts: &[i64], next_val: &[f64]) {
+    let mut out_ts = Vec::with_capacity(prev.timestamps.len() + next_ts.len());
+    let mut out_val = Vec::with_capacity(prev.values.len() + next_val.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < prev.timestamps.len() && j < next_ts.len() {
+        match prev.timestamps[i].cmp(&next_ts[j]) {
+            std::cmp::Ordering::Less => {
+                out_ts.push(prev.timestamps[i]);
+                out_val.push(prev.values[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out_ts.push(prev.timestamps[i]);
+                out_val.push(prev.values[i]);
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out_ts.push(next_ts[j]);
+                out_val.push(next_val[j]);
+                j += 1;
+            }
+        }
+    }
+    out_ts.extend_from_slice(&prev.timestamps[i..]);
+    out_val.extend_from_slice(&prev.values[i..]);
+    out_ts.extend_from_slice(&next_ts[j..]);
+    out_val.extend_from_slice(&next_val[j..]);
+    prev.min_ts = out_ts[0];
+    prev.timestamps = out_ts;
+    prev.values = out_val;
 }
 
 /// Checks file-level `FileMeta` bounds before opening or scanning a `.vortex` file.

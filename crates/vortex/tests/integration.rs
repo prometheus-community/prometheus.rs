@@ -1154,8 +1154,8 @@ mod promql_tests {
             let batches = collect(plan, ctx.task_ctx()).await.unwrap();
             sharded_series += batches.iter().map(|b| b.num_rows()).sum::<usize>();
         }
-        // Total chunks across both files = 3 (2 for ns-1, 1 for ns-2).
-        assert_eq!(sharded_series, 3);
+        // Overlapping chunks for ns-1 merge into one deduplicated row, plus 1 row for ns-2.
+        assert_eq!(sharded_series, 2);
 
         let _ = tokio::fs::remove_dir_all(p_early.parent().unwrap()).await;
         let _ = tokio::fs::remove_dir_all(p_late.parent().unwrap()).await;
