@@ -35,7 +35,8 @@ use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
 use prometheus_schema::{
     COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, COL_SERIES_ID, FileMeta,
-    sample_struct_fields, samples_list_field, timestamp_ms_type, validate_schema,
+    LAYOUT_CHUNK_HOT_VARIANT_V1, SCHEMA_VERSION, sample_struct_fields, samples_list_field,
+    timestamp_ms_type, validate_schema,
 };
 use promql_engine::{CompiledMatcher, SelectHints, SeriesSource, Shard, series};
 use promql_parser::ast::{LabelMatcher, MatchOp};
@@ -75,7 +76,7 @@ impl VortexFileEntry {
         meta: FileMeta,
         schema: SchemaRef,
     ) -> crate::Result<Self> {
-        let hot_labels = validate_schema(schema.as_ref())?;
+        let hot_labels = validate_entry(&meta, schema.as_ref())?;
         Ok(Self {
             backing: FileBacking::Path(path.into()),
             meta,
@@ -90,7 +91,7 @@ impl VortexFileEntry {
         meta: FileMeta,
         schema: SchemaRef,
     ) -> crate::Result<Self> {
-        let hot_labels = validate_schema(schema.as_ref())?;
+        let hot_labels = validate_entry(&meta, schema.as_ref())?;
         Ok(Self {
             backing: FileBacking::Buffer(bytes),
             meta,
@@ -104,6 +105,32 @@ impl VortexFileEntry {
     pub fn meta(&self) -> &FileMeta {
         &self.meta
     }
+}
+
+fn validate_entry(meta: &FileMeta, schema: &Schema) -> crate::Result<Vec<String>> {
+    let hot_labels = validate_schema(schema)?;
+    if meta.schema_version != SCHEMA_VERSION {
+        return Err(prometheus_schema::Error::InvalidSchema(format!(
+            "FileMeta schema_version `{}` does not match expected `{SCHEMA_VERSION}`",
+            meta.schema_version
+        ))
+        .into());
+    }
+    if meta.layout != LAYOUT_CHUNK_HOT_VARIANT_V1 {
+        return Err(prometheus_schema::Error::InvalidSchema(format!(
+            "FileMeta layout `{}` does not match expected `{LAYOUT_CHUNK_HOT_VARIANT_V1}`",
+            meta.layout
+        ))
+        .into());
+    }
+    if meta.hot_labels != hot_labels {
+        return Err(prometheus_schema::Error::InvalidSchema(format!(
+            "FileMeta hot_labels {:?} do not match schema hot_labels {hot_labels:?}",
+            meta.hot_labels
+        ))
+        .into());
+    }
+    Ok(hot_labels)
 }
 
 /// [`SeriesSource`] reading one or more local `.vortex` files (`chunk_hot_variant_v1`).
