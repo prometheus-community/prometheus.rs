@@ -21,12 +21,14 @@
 
 use std::hint::black_box;
 
-use benchfmt::{CountingAlloc, Suite};
+use benchfmt::{ProcessAlloc, Suite};
 use prometheus_schema::{BuiltBatch, ChunkBatchBuilder, STALE_NAN, Sample, SchemaConfig};
 use prometheus_vortex::{CompressionPreset, default_session, merge_disjoint, write_vortex_bytes};
 
+// Multi-threaded Tokio spawns Vortex and DataFusion work across worker threads, so use
+// `ProcessAlloc` instead of thread-local `CountingAlloc`.
 #[global_allocator]
-static ALLOC: CountingAlloc = CountingAlloc::new();
+static ALLOC: ProcessAlloc = ProcessAlloc::new();
 
 fn build_fixture(num_series: usize, samples_per_series: usize, shard_id: usize) -> BuiltBatch {
     let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
@@ -144,7 +146,7 @@ fn main() {
         use std::sync::Arc;
 
         use prometheus_vortex::{LocalVortexSource, VortexFileEntry};
-        use promql_engine::Engine;
+        use promql_engine::{Engine, InstantResult, series};
 
         let built = build_fixture(500, 480, 0);
         let eval_ts = built.meta.max_ts;
@@ -162,17 +164,33 @@ fn main() {
         ));
         let engine = Arc::new(Engine::new());
 
-        for (case, query) in [
-            ("broad", r#"rate(http_requests_total_0[5m])"#),
+        for (case, query, expected_series) in [
+            ("broad", r#"rate(http_requests_total_0[5m])"#, 500usize),
             (
                 "selective_hot",
                 r#"rate(http_requests_total_0{namespace="ns-0"}[5m])"#,
+                50,
             ),
             (
                 "selective_rare",
                 r#"rate(http_requests_total_0{handler="promql"}[5m])"#,
+                13,
             ),
         ] {
+            // Sanity-check result cardinality once outside the timed loop so empty regressions
+            // cannot masquerade as speedups.
+            let InstantResult::Vector(check) = rt
+                .block_on(engine.instant_query_async(source.as_ref(), query, eval_ts))
+                .expect("verify query")
+            else {
+                panic!("expected vector result for {case}");
+            };
+            assert_eq!(
+                series::decode(&check).expect("decode").len(),
+                expected_series,
+                "unexpected series count for {case}"
+            );
+
             let rt_ref = &rt;
             let src = Arc::clone(&source);
             let eng = Arc::clone(&engine);
