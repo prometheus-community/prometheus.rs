@@ -31,14 +31,13 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 promql-common = { git = "https://github.com/prometheus-community/promql-rs", rev = "4c2c530ae2502b1f0163deb45bf0040ebb6dfae3" }
 promql-parser = { git = "https://github.com/prometheus-community/promql-rs", rev = "4c2c530ae2502b1f0163deb45bf0040ebb6dfae3" }
 # Label matchers are regexes. Prometheus compiles them when it builds a
-# matcher, so a rule file with an uncompilable regex has to be rejected here.
-regex = "1.11"
-# YAML 1.2 in pure Rust, with source spans and the raw text of every scalar.
-# `saphyr-parser` is the event layer of the same project; the loader needs it
-# to turn off scalar pre-parsing. `encoding` is off: input is already UTF-8.
-saphyr = { version = "0.4.1", default-features = false }
+# matcher, so a rule file with a malformed regex has to be rejected here. The
+# parser of the `regex` crate, which is already in the tree, can tell.
+regex-syntax = "0.8"
+# YAML 1.2 events in pure Rust, with source spans and the raw text of every
+# scalar.
 saphyr-parser = "0.4.1"
-# Serialization only. Decoding goes through saphyr.
+# Serialization only. Decoding goes through `saphyr-parser`.
 serde = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]

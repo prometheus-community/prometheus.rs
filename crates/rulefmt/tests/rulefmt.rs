@@ -2,36 +2,34 @@
 //! `../go-harness` runs those Go tests against this same `testdata` directory.
 
 use std::error::Error;
-use std::io;
 use std::num::NonZero;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use prometheus_rulefmt::{
-    MetricType, MetricTypeName, ParseOptions, ParseResult, Parser, Rule, RuleGroup, RulefmtError,
-    Warning, parse, parse_file,
+    ParseDurationError, ParseError, ParseOptions, Parsed, Parser, Rule, RuleGroup, Warning, parse,
 };
 
 fn parser() -> Parser {
     Parser::default()
 }
 
-fn parse_utf8(content: &[u8]) -> ParseResult {
+fn parse_utf8(content: &[u8]) -> Result<Parsed, ParseError> {
     let parser = parser();
     parse(content, &ParseOptions::new(&parser))
 }
 
 fn fixture(name: &str) -> Vec<u8> {
-    std::fs::read(testdata(name)).unwrap_or_else(|err| panic!("read {name}: {err}"))
-}
-
-fn testdata(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("testdata")
-        .join(name)
+        .join(name);
+    std::fs::read(path).unwrap_or_else(|err| panic!("read {name}: {err}"))
 }
 
-fn messages(result: &ParseResult) -> Vec<String> {
-    result.errors.iter().map(ToString::to_string).collect()
+fn messages(result: &Result<Parsed, ParseError>) -> Vec<String> {
+    match result {
+        Ok(parsed) => parsed.errors.iter().map(ToString::to_string).collect(),
+        Err(error) => vec![error.to_string()],
+    }
 }
 
 const EXPR: &str = "\
@@ -44,33 +42,33 @@ sum without(instance) (rate(requests_total[5m]))
 fn empty_and_whitespace_succeed() {
     for content in [b"".as_slice(), b"   \n\t".as_slice()] {
         let result = parse_utf8(content);
-        let groups = result.groups.as_ref().expect("groups");
+        let groups = &result.as_ref().expect("decodes").file;
         assert!(groups.groups.is_empty());
-        assert!(result.errors.is_empty());
-        assert!(result.warnings.is_empty());
+        assert!(messages(&result).is_empty());
+        assert!(result.as_ref().expect("decodes").warnings.is_empty());
     }
 }
 
 #[test]
 fn invalid_utf8_fails_before_yaml() {
     let result = parse_utf8(b"\xff");
-    assert!(result.groups.is_none());
+    assert!(result.is_err());
     assert_eq!(messages(&result), ["yaml: input is not valid UTF-8"]);
 }
 
 #[test]
 fn test_yaml_round_trips() {
     let result = parse_utf8(&fixture("test.yaml"));
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    assert!(result.warnings.is_empty());
-    let groups = result.groups.expect("groups").groups;
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    assert!(result.as_ref().expect("decodes").warnings.is_empty());
+    let groups = result.expect("decodes").file.groups;
     assert_eq!(groups.len(), 2);
     let first = &groups[0].rules[0];
     assert_eq!(groups[0].name, "my-group-name");
     assert_eq!(groups[0].interval.to_string(), "30s");
     assert_eq!(first.alert, "HighErrors");
     assert_eq!(first.expr, EXPR);
-    assert_eq!(first.for_duration.unwrap().to_string(), "5m");
+    assert_eq!(first.for_duration.to_string(), "5m");
     assert_eq!(
         first.labels.get("severity").map(String::as_str),
         Some("critical")
@@ -85,15 +83,15 @@ fn test_yaml_round_trips() {
 #[test]
 fn aliases_and_merge_keys_resolve() {
     let result = parse_utf8(&fixture("test_aliases.yaml"));
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    let groups = result.groups.expect("groups").groups;
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    let groups = result.expect("decodes").file.groups;
     assert_eq!(groups[0].rules[0].alert, "HighAlert");
-    assert_eq!(groups[0].rules[0].for_duration.unwrap().to_string(), "5m");
+    assert_eq!(groups[0].rules[0].for_duration.to_string(), "5m");
     assert_eq!(groups[0].rules[0].expr, EXPR);
     assert_eq!(groups[0].rules[1].record, "new_metric");
     assert_eq!(groups[0].rules[1].expr, EXPR);
     assert_eq!(groups[0].rules[3].alert, "HighAlert2");
-    assert_eq!(groups[0].rules[3].for_duration.unwrap().to_string(), "5m");
+    assert_eq!(groups[0].rules[3].for_duration.to_string(), "5m");
     assert_eq!(
         groups[0].rules[3]
             .labels
@@ -110,15 +108,15 @@ fn aliases_and_merge_keys_resolve() {
     );
     let second = &groups[1].rules[2];
     assert_eq!(second.alert, "HighAlert");
-    assert!(second.for_duration.is_none());
+    assert_eq!(second.for_duration.as_nanos_i64(), 0);
     assert_eq!(groups[1].rules[3].alert, "HighAlert2");
-    assert_eq!(groups[1].rules[3].for_duration.unwrap().to_string(), "5m");
+    assert_eq!(groups[1].rules[3].for_duration.to_string(), "5m");
 }
 
 #[test]
 fn bad_expr_keeps_groups_and_matches_go() {
     let result = parse_utf8(&fixture("bad_expr.bad.yaml"));
-    assert!(result.groups.is_some());
+    assert!(result.is_ok());
     assert_eq!(
         messages(&result),
         [
@@ -130,7 +128,7 @@ fn bad_expr_keeps_groups_and_matches_go() {
 #[test]
 fn unknown_field_drops_groups() {
     let result = parse_utf8(&fixture("bad_field.bad.yaml"));
-    assert!(result.groups.is_none());
+    assert!(result.is_err());
     assert_eq!(
         messages(&result),
         ["yaml: unmarshal errors:\n  line 8: field annotation not found in type rulefmt.Rule"]
@@ -142,14 +140,14 @@ fn unknown_field_is_kept_when_asked() {
     let parser = parser();
     let options = ParseOptions::new(&parser).ignore_unknown_fields(true);
     let result = parse(&fixture("bad_field.bad.yaml"), &options);
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    assert!(result.groups.is_some());
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    assert!(result.is_ok());
 }
 
 #[test]
 fn duplicate_group_is_reported_at_zero() {
     let result = parse_utf8(&fixture("duplicate_grp.bad.yaml"));
-    assert_eq!(result.groups.as_ref().expect("groups").groups.len(), 2);
+    assert_eq!(result.as_ref().expect("decodes").file.groups.len(), 2);
     assert_eq!(
         messages(&result),
         ["0:0: groupname: \"yolo\" is repeated in the same file"]
@@ -190,7 +188,7 @@ fn rule_errors_match_go() {
     ];
     for (name, want) in cases {
         let result = parse_utf8(&fixture(name));
-        assert!(result.groups.is_some(), "{name}");
+        assert!(result.is_ok(), "{name}");
         assert_eq!(messages(&result), [want], "{name}");
     }
 }
@@ -204,7 +202,11 @@ fn utf8_names_allow_a_hyphen() {
         "utf-8_lname.good.yaml",
     ] {
         let result = parse_utf8(&fixture(name));
-        assert!(result.errors.is_empty(), "{name}: {:?}", messages(&result));
+        assert!(
+            messages(&result).is_empty(),
+            "{name}: {:?}",
+            messages(&result)
+        );
     }
 }
 
@@ -213,7 +215,7 @@ fn duration_limit_and_offset_follow_go() {
     let bad = parse_utf8(
         b"groups:\n- name: example\n  interval: nope\n  rules:\n  - record: up\n    expr: up\n",
     );
-    assert!(bad.groups.is_none());
+    assert!(bad.is_err());
     assert!(
         messages(&bad)[0].contains("not a valid duration string: \"nope\""),
         "{:?}",
@@ -223,8 +225,8 @@ fn duration_limit_and_offset_follow_go() {
     let ok = parse_utf8(
         b"groups:\n- name: example\n  interval: 0\n  query_offset: 0s\n  limit: 10\n  rules:\n  - record: up\n    expr: up\n    for: 0s\n",
     );
-    assert!(ok.errors.is_empty(), "{:?}", messages(&ok));
-    let groups = ok.groups.expect("groups");
+    assert!(messages(&ok).is_empty(), "{:?}", messages(&ok));
+    let groups = ok.expect("decodes").file;
     let group = &groups.groups[0];
     assert_eq!(group.interval.to_string(), "0s");
     assert_eq!(
@@ -232,13 +234,13 @@ fn duration_limit_and_offset_follow_go() {
         Some("0s")
     );
     assert_eq!(group.limit, NonZero::new(10));
-    assert!(group.rules[0].for_duration.is_none());
+    assert_eq!(group.rules[0].for_duration.as_nanos_i64(), 0);
 }
 
 #[test]
 fn empty_group_name_is_zero_zero() {
     let result = parse_utf8(b"groups:\n- name:\n  rules: []\n");
-    assert!(result.groups.is_some());
+    assert!(result.is_ok());
     assert_eq!(messages(&result), ["0:0: Groupname must not be empty"]);
 }
 
@@ -259,7 +261,7 @@ groups:
       summary: "Instance {{ $labels.instance }} down"
 "#;
     let result = parse_utf8(pass.as_bytes());
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
 
     let label = r#"
 groups:
@@ -274,7 +276,7 @@ groups:
       summary: "Instance {{ $labels.instance }} down"
 "#;
     let result = parse_utf8(label.as_bytes());
-    assert!(result.groups.is_some());
+    assert!(result.is_ok());
     assert_eq!(
         messages(&result),
         [
@@ -401,7 +403,7 @@ groups:
       a-label: value
 ";
     let result = parse_utf8(yaml.as_bytes());
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
 }
 
 #[test]
@@ -422,14 +424,14 @@ groups:
     metadata:
 ";
     let result = parse_utf8(yaml.as_bytes());
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    let group = &result.groups.as_ref().expect("groups").groups[0];
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    let group = &result.as_ref().expect("decodes").file.groups[0];
     assert_eq!(group.interval.to_string(), "0s");
     assert_eq!(group.query_offset, None);
     assert_eq!(group.limit, None);
     let rule = &group.rules[0];
-    assert_eq!(rule.for_duration, None);
-    assert_eq!(rule.keep_firing_for, None);
+    assert_eq!(rule.for_duration.as_nanos_i64(), 0);
+    assert_eq!(rule.keep_firing_for.as_nanos_i64(), 0);
     assert!(rule.labels.is_empty());
     assert!(rule.annotations.is_empty());
     assert_eq!(rule.metadata, None);
@@ -452,8 +454,8 @@ groups:
       quoted: \"0x10\"
 ";
     let result = parse_utf8(yaml.as_bytes());
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    let labels = &result.groups.as_ref().expect("groups").groups[0].rules[0].labels;
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    let labels = &result.as_ref().expect("decodes").file.groups[0].rules[0].labels;
     assert_eq!(labels["hex"], "0x10");
     assert_eq!(labels["infinity"], ".inf");
     assert_eq!(labels["nan"], ".nan");
@@ -486,8 +488,8 @@ groups:
       \"<<\": a literal merge key
 ";
     let result = parse_utf8(yaml.as_bytes());
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    let labels = &result.groups.as_ref().expect("groups").groups[0].rules[0].labels;
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    let labels = &result.as_ref().expect("decodes").file.groups[0].rules[0].labels;
     assert_eq!(labels["123"], "numeric key");
     assert_eq!(labels["true"], "boolean key");
     assert_eq!(labels["tagged"], "value");
@@ -520,7 +522,7 @@ fn a_merge_value_must_be_a_mapping_or_a_sequence_of_mappings() {
         "base: &base\n  expr: up\ngroups:\n- name: example\n  rules:\n  - <<: [[*base]]\n    alert: Hi\n",
     ] {
         let result = parse_utf8(yaml.as_bytes());
-        assert!(result.groups.is_none(), "{yaml}");
+        assert!(result.is_err(), "{yaml}");
         assert_eq!(messages(&result), [WANT], "{yaml}");
     }
 }
@@ -548,7 +550,7 @@ fn a_repeated_key_is_reported_by_its_text() {
         ),
     ] {
         let result = parse_utf8(yaml.as_bytes());
-        assert!(result.groups.is_none(), "{yaml}");
+        assert!(result.is_err(), "{yaml}");
         assert_eq!(
             messages(&result),
             [format!("yaml: unmarshal errors:\n  {want}")],
@@ -578,9 +580,9 @@ groups:
     let parser = parser();
     let options = ParseOptions::new(&parser).ignore_unknown_fields(true);
     let result = parse(yaml.as_bytes(), &options);
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    let rule = &result.groups.expect("groups").groups[0].rules[0];
-    assert_eq!(rule.for_duration.expect("for").to_string(), "2m");
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    let rule = &result.expect("decodes").file.groups[0].rules[0];
+    assert_eq!(rule.for_duration.to_string(), "2m");
 
     // The mapping's own keys win over everything merged into it, so the
     // unparsable duration that `<<` brings in is never decoded.
@@ -596,9 +598,9 @@ groups:
     expr: up
 ";
     let result = parse(yaml.as_bytes(), &options);
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    let rule = &result.groups.expect("groups").groups[0].rules[0];
-    assert_eq!(rule.for_duration.expect("for").to_string(), "5m");
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    let rule = &result.expect("decodes").file.groups[0].rules[0];
+    assert_eq!(rule.for_duration.to_string(), "5m");
 
     // A `!` tag is the non-specific tag, which still merges.
     let yaml = "
@@ -611,8 +613,8 @@ groups:
     alert: Hi
 ";
     let result = parse(yaml.as_bytes(), &options);
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    assert_eq!(result.groups.expect("groups").groups[0].rules[0].expr, "up");
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    assert_eq!(result.expect("decodes").file.groups[0].rules[0].expr, "up");
 }
 
 /// A merge inside a field the decoder skips is never resolved, so it cannot
@@ -633,7 +635,7 @@ groups:
         yaml.as_bytes(),
         &ParseOptions::new(&parser).ignore_unknown_fields(true),
     );
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
 
     // The same document, with the field no longer ignored, reports only the
     // unknown field: `bogus` is still never decoded.
@@ -650,18 +652,18 @@ groups:
 fn nulls_are_skipped_the_way_yaml_v3_skips_them() {
     // A null item in a sequence of structs.
     let result = parse_utf8(b"groups:\n- null\n");
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    assert!(result.groups.expect("groups").groups.is_empty());
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    assert!(result.expect("decodes").file.groups.is_empty());
 
     let yaml = "groups:\n- name: a\n  rules:\n  - \n  - alert: Hi\n    expr: up\n";
     let result = parse_utf8(yaml.as_bytes());
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    assert_eq!(result.groups.expect("groups").groups[0].rules.len(), 1);
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    assert_eq!(result.expect("decodes").file.groups[0].rules.len(), 1);
 
     // A null key.
     let yaml = "groups:\n- name: a\n  ~: bar\n  rules: []\n";
     let result = parse_utf8(yaml.as_bytes());
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
 
     // A null value in a `map[string]string` is an empty string, not a
     // missing key, which is how an empty label name gets reported at all.
@@ -680,7 +682,7 @@ groups:
         messages(&result),
         ["group \"a\", rule 1, \"Hi\": invalid label name: __name__"]
     );
-    let labels = &result.groups.expect("groups").groups[0].rules[0].labels;
+    let labels = &result.expect("decodes").file.groups[0].rules[0].labels;
     assert_eq!(labels["ok"], "");
 }
 
@@ -693,11 +695,15 @@ fn an_explicit_tag_decides_how_a_scalar_resolves() {
         "groups:\n- name: a\n  interval: !!null \"\"\n  rules: []\n",
     ] {
         let result = parse_utf8(yaml.as_bytes());
-        assert!(result.errors.is_empty(), "{yaml}: {:?}", messages(&result));
+        assert!(
+            messages(&result).is_empty(),
+            "{yaml}: {:?}",
+            messages(&result)
+        );
     }
     let limit = parse_utf8(b"groups:\n- name: a\n  limit: !!int 10\n  rules: []\n")
-        .groups
-        .expect("groups")
+        .expect("decodes")
+        .file
         .groups[0]
         .limit;
     assert_eq!(limit.map(NonZero::get), Some(10));
@@ -726,9 +732,13 @@ fn limit_resolves_numbers_the_way_yaml_v3_does() {
     ] {
         let text = format!("groups:\n- name: a\n  {yaml}\n  rules: []\n");
         let result = parse_utf8(text.as_bytes());
-        assert!(result.errors.is_empty(), "{yaml}: {:?}", messages(&result));
+        assert!(
+            messages(&result).is_empty(),
+            "{yaml}: {:?}",
+            messages(&result)
+        );
         assert_eq!(
-            result.groups.expect("groups").groups[0]
+            result.expect("decodes").file.groups[0]
                 .limit
                 .map(NonZero::get),
             Some(limit),
@@ -737,8 +747,8 @@ fn limit_resolves_numbers_the_way_yaml_v3_does() {
     }
     // Zero is indistinguishable from absent, as `omitempty` implies.
     let result = parse_utf8(b"groups:\n- name: a\n  limit: 0\n  rules: []\n");
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    assert!(result.groups.expect("groups").groups[0].limit.is_none());
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    assert!(result.expect("decodes").file.groups[0].limit.is_none());
 
     for (yaml, want) in [
         (
@@ -786,8 +796,7 @@ fn a_document_that_would_exhaust_the_stack_or_the_heap_is_rejected() {
     }
     let cycle = "groups: &g\n- name: a\n  rules: *g\n".to_string();
 
-    // A 2 MiB stack is what a spawned thread gets by default, and is the
-    // floor `MAX_NESTING` is chosen against.
+    // A 2 MiB stack is what a spawned thread gets by default.
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
@@ -798,7 +807,7 @@ fn a_document_that_would_exhaust_the_stack_or_the_heap_is_rejected() {
                 ("self-referential anchor", &cycle),
             ] {
                 let result = parse_utf8(yaml.as_bytes());
-                assert!(result.groups.is_none(), "{name}");
+                assert!(result.is_err(), "{name}");
                 assert_eq!(messages(&result).len(), 1, "{name}");
                 assert!(
                     messages(&result)[0].starts_with("yaml: "),
@@ -810,6 +819,51 @@ fn a_document_that_would_exhaust_the_stack_or_the_heap_is_rejected() {
         .expect("spawn")
         .join()
         .expect("a hostile document must not end the process");
+}
+
+/// Merges and aliases are the only way for a small file to ask for a lot of
+/// work, or for work that never ends.
+#[test]
+fn merges_that_do_not_end_are_rejected() {
+    let cycle = "groups:\n- &g\n  name: a\n  <<: *g\n".to_string();
+    // Every level merges the one below it twice: 2^40 mappings.
+    let mut diamond = String::from("m0: &m0 {name: a}\n");
+    // Each mapping merges the one before it.
+    let mut chain = diamond.clone();
+    for level in 1..=40 {
+        let below = level - 1;
+        diamond.push_str(&format!(
+            "m{level}: &m{level} {{<<: [*m{below}, *m{below}]}}\n"
+        ));
+    }
+    for level in 1..=10_000 {
+        let below = level - 1;
+        chain.push_str(&format!("m{level}: &m{level} {{<<: *m{below}}}\n"));
+    }
+    diamond.push_str("groups: [*m40]\n");
+    chain.push_str("groups: [*m10000]\n");
+
+    let parser = parser();
+    let options = ParseOptions::new(&parser).ignore_unknown_fields(true);
+    for (yaml, want) in [
+        (cycle, "yaml: merge keys nest too deeply"),
+        (chain, "yaml: merge keys nest too deeply"),
+        (diamond, "yaml: document contains excessive aliasing"),
+    ] {
+        let result = parse(yaml.as_bytes(), &options);
+        assert!(result.is_err());
+        assert_eq!(messages(&result), [want]);
+    }
+}
+
+/// `yaml.v3` `resolve` fails when a tag does not fit its text.
+#[test]
+fn a_tag_must_fit_its_text() {
+    let yaml = "groups:\n- name: !!int abc\n";
+    assert_eq!(
+        messages(&parse_utf8(yaml.as_bytes())),
+        ["yaml: cannot decode !!str `abc` as a !!int"]
+    );
 }
 
 #[test]
@@ -825,7 +879,7 @@ groups:
       a: [1]
 ";
     let result = parse_utf8(yaml.as_bytes());
-    assert!(result.groups.is_none());
+    assert!(result.is_err());
     assert_eq!(
         messages(&result),
         ["yaml: unmarshal errors:\n  \
@@ -849,8 +903,8 @@ fn groups_can_be_validated_without_a_document() {
     // Validating the groups on their own has no document to point at, so
     // every position falls back to the zero node Go prints as `0:0`.
     let errors: Vec<String> = result
-        .groups
-        .expect("groups")
+        .expect("decodes")
+        .file
         .validate(&parser())
         .iter()
         .map(ToString::to_string)
@@ -864,7 +918,7 @@ fn groups_can_be_validated_without_a_document() {
 
 #[test]
 fn serializing_skips_what_go_tags_omitempty() {
-    let groups = parse_utf8(&fixture("test.yaml")).groups.expect("groups");
+    let groups = parse_utf8(&fixture("test.yaml")).expect("decodes").file;
     let json = serde_json::to_value(&groups).expect("serialize");
 
     let group = &json["groups"][0];
@@ -893,12 +947,12 @@ fn serializing_skips_what_go_tags_omitempty() {
 
 #[test]
 fn a_serialized_group_parses_back_to_the_same_groups() {
-    let before = parse_utf8(&fixture("test.yaml")).groups.expect("groups");
+    let before = parse_utf8(&fixture("test.yaml")).expect("decodes").file;
     // JSON is a subset of YAML, so the parser reads it back directly.
     let text = serde_json::to_string(&before).expect("serialize");
     let after = parse_utf8(text.as_bytes());
-    assert!(after.errors.is_empty(), "{:?}", messages(&after));
-    assert_eq!(after.groups.expect("groups"), before);
+    assert!(messages(&after).is_empty(), "{:?}", messages(&after));
+    assert_eq!(after.expect("decodes").file, before);
 }
 
 #[test]
@@ -927,10 +981,14 @@ groups:
 "
         );
         let result = parse_utf8(yaml.as_bytes());
-        assert!(result.errors.is_empty(), "{kind}: {:?}", messages(&result));
+        assert!(
+            messages(&result).is_empty(),
+            "{kind}: {:?}",
+            messages(&result)
+        );
         let meta = result
-            .groups
-            .expect("groups")
+            .expect("decodes")
+            .file
             .groups
             .into_iter()
             .next()
@@ -942,10 +1000,7 @@ groups:
             .metadata
             .expect("metadata");
         assert_eq!(meta.help, "Per-job HTTP request rate over 5 minutes.");
-        assert_eq!(
-            meta.metric_type,
-            Some(MetricTypeName::Known(MetricType::parse(kind).unwrap()))
-        );
+        assert_eq!(meta.metric_type, kind);
         assert_eq!(meta.unit, "requests_per_second");
     }
 
@@ -1013,11 +1068,14 @@ groups:
     expr: up == 0
 ";
     let result = parse_utf8(multi.as_bytes());
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    assert_eq!(result.groups.as_ref().expect("groups").groups.len(), 1);
-    assert_eq!(result.warnings, [Warning::MultipleDocuments]);
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    assert_eq!(result.as_ref().expect("decodes").file.groups.len(), 1);
     assert_eq!(
-        result.warnings[0].to_string(),
+        result.as_ref().expect("decodes").warnings,
+        [Warning::MultipleDocuments]
+    );
+    assert_eq!(
+        Warning::MultipleDocuments.to_string(),
         "Multiple document yaml rules files are not supported, only the first document is processed"
     );
 
@@ -1030,9 +1088,9 @@ groups:
 ---
 ";
     let result = parse_utf8(trailing.as_bytes());
-    assert!(result.errors.is_empty(), "{:?}", messages(&result));
-    assert_eq!(result.groups.as_ref().expect("groups").groups.len(), 1);
-    assert_eq!(result.warnings.len(), 1);
+    assert!(messages(&result).is_empty(), "{:?}", messages(&result));
+    assert_eq!(result.as_ref().expect("decodes").file.groups.len(), 1);
+    assert_eq!(result.as_ref().expect("decodes").warnings.len(), 1);
 
     let broken = "
 groups:
@@ -1043,66 +1101,16 @@ groups:
     labels: [
 ";
     let result = parse_utf8(broken.as_bytes());
-    assert!(result.groups.is_none());
+    assert!(result.is_err());
     // Prometheus decodes the file twice and prints the syntax error twice.
     // This reports it once.
-    assert_eq!(result.errors.len(), 1, "{:?}", messages(&result));
-    let error = &result.errors[0];
-    assert!(matches!(error, RulefmtError::Yaml(_)), "{error:?}");
-    assert!(messages(&result)[0].starts_with("yaml: "), "{error}");
-    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    assert!(matches!(result, Err(ParseError::Syntax(_))), "{result:?}");
 }
 
+/// The duration error underneath stays reachable.
 #[test]
-fn parse_file_prefixes_the_path() {
-    let path = testdata("bad_expr.bad.yaml");
-    let parser = parser();
-    let result = parse_file(&path, &ParseOptions::new(&parser));
-    let prefix = format!("{}: ", path.display());
-    assert!(
-        messages(&result)[0].starts_with(&prefix),
-        "{:?}",
-        messages(&result)
-    );
-    assert!(result.groups.is_some());
-    // Every error is wrapped, and the rule error underneath survives.
-    for error in &result.errors {
-        let RulefmtError::InFile { path: in_file, .. } = error else {
-            panic!("expected InFile, got {error:?}");
-        };
-        assert_eq!(*in_file, path.display().to_string());
-        let source = error.source().expect("InFile has a source");
-        assert!(
-            source.downcast_ref::<RulefmtError>().is_some(),
-            "{source:?}"
-        );
-    }
-
-    let missing = path.with_file_name("no-such-rule-file.yaml");
-    let result = parse_file(&missing, &ParseOptions::new(&parser));
-    assert!(result.groups.is_none());
-    assert_eq!(result.errors.len(), 1);
-    assert!(
-        messages(&result)[0].starts_with(&format!("{}: ", missing.display())),
-        "{:?}",
-        messages(&result)
-    );
-    // `{path}: {io error}` on the outside, the `io::Error` itself two
-    // `source` steps down, so a caller can match on its kind.
-    let error = &result.errors[0];
-    assert!(matches!(error, RulefmtError::InFile { .. }), "{error:?}");
-    let read = error.source().expect("InFile has a source");
-    assert!(
-        matches!(
-            read.downcast_ref::<RulefmtError>(),
-            Some(RulefmtError::Read(_))
-        ),
-        "{read:?}"
-    );
-    let io = read.source().expect("Read has a source");
-    assert_eq!(
-        io.downcast_ref::<io::Error>().map(io::Error::kind),
-        Some(io::ErrorKind::NotFound),
-        "{io:?}"
-    );
+fn a_decode_error_keeps_its_source() {
+    let error = parse_utf8(b"groups:\n- interval: nope\n").expect_err("bad duration");
+    let source = error.source().expect("a source");
+    assert!(source.is::<ParseDurationError>(), "{source:?}");
 }

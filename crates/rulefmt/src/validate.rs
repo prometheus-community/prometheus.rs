@@ -8,51 +8,40 @@ use std::collections::BTreeSet;
 
 use promql_parser::Parser;
 
-use crate::check::{check_expr, format_parse_error};
-use crate::error::{ErrorLocation, RuleError, RuleFailure, RulefmtError, TemplateKind};
-use crate::metric::MetricTypeName;
-use crate::names::METRIC_NAME_LABEL;
+use crate::check::check_expr;
+use crate::error::{RuleError, RuleFailure, TemplateKind, ValidationError};
 use crate::template;
-use crate::yaml::{GroupSpans, RuleSpans};
-use crate::{Position, Rule, RuleGroup, RuleGroups};
+use crate::yaml::RuleSpans;
+use crate::{METRIC_NAME_LABEL, Position, Rule, RuleFile, RuleGroup, is_zero};
 
-const PRELUDE: &str = "\
-{{$labels := .Labels}}\
-{{$externalLabels := .ExternalLabels}}\
-{{$externalURL := .ExternalURL}}\
-{{$value := .Value}}";
-
-/// `spans` may be shorter than `groups`, or empty: a group or rule with no
+/// `spans` may be shorter than `file.groups`, or empty: a group or rule with no
 /// span behind it reports `0:0`, which is the zero `yaml.Node` Go prints.
 pub(crate) fn validate(
-    groups: &RuleGroups,
-    spans: &[GroupSpans],
+    file: &RuleFile,
+    spans: &[Vec<RuleSpans>],
     parser: &Parser,
-) -> Vec<RulefmtError> {
+) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     let mut seen = BTreeSet::new();
-    for (index, group) in groups.groups.iter().enumerate() {
+    for (index, group) in file.groups.iter().enumerate() {
         let spans = spans.get(index);
         if group.name.is_empty() {
-            errors.push(RulefmtError::EmptyGroupName);
+            errors.push(ValidationError::EmptyGroupName);
         }
         if !seen.insert(group.name.as_str()) {
-            errors.push(RulefmtError::DuplicateGroup {
+            errors.push(ValidationError::DuplicateGroup {
                 name: group.name.clone(),
             });
         }
-        for name in group.labels.keys() {
-            if name.is_empty() || name == METRIC_NAME_LABEL {
-                errors.push(RulefmtError::InvalidGroupLabel { name: name.clone() });
-            }
+        for name in group.labels.keys().filter(|name| !is_label_name(name)) {
+            errors.push(ValidationError::InvalidGroupLabel { name: name.clone() });
         }
         for (index, rule) in group.rules.iter().enumerate() {
             let rule_spans = spans
-                .and_then(|spans| spans.rules.get(index))
+                .and_then(|spans| spans.get(index))
                 .copied()
-                .unwrap_or(RuleSpans::EMPTY);
-            let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
-            check_rule(group, number, rule, &rule_spans, parser, &mut errors);
+                .unwrap_or_default();
+            check_rule(group, index + 1, rule, &rule_spans, parser, &mut errors);
         }
     }
     errors
@@ -60,179 +49,109 @@ pub(crate) fn validate(
 
 fn check_rule(
     group: &RuleGroup,
-    index: u32,
+    index: usize,
     rule: &Rule,
     spans: &RuleSpans,
     parser: &Parser,
-    errors: &mut Vec<RulefmtError>,
+    errors: &mut Vec<ValidationError>,
 ) {
-    let mut out = RuleOut {
-        group: &group.name,
-        index,
-        name: if rule.alert.is_empty() {
-            &rule.record
-        } else {
-            &rule.alert
-        },
-        errors,
+    let is_record = !rule.record.is_empty();
+    let is_alert = !rule.alert.is_empty();
+    let mut push = |positions: &[Position], failure| {
+        errors.push(ValidationError::Rule(RuleError {
+            group: group.name.clone(),
+            rule: index,
+            rule_name: rule.name().to_owned(),
+            positions: positions.to_vec(),
+            failure,
+        }));
     };
 
-    if !rule.record.is_empty() && !rule.alert.is_empty() {
-        out.push(
-            ErrorLocation::Two(spans.record, spans.alert),
-            RuleFailure::BothRecordAndAlert,
-        );
-    }
-    if rule.record.is_empty() && rule.alert.is_empty() {
-        out.push(
-            ErrorLocation::Two(spans.record, spans.alert),
-            RuleFailure::NeitherRecordNorAlert,
-        );
+    if is_record == is_alert {
+        let failure = if is_record {
+            RuleFailure::BothRecordAndAlert
+        } else {
+            RuleFailure::NeitherRecordNorAlert
+        };
+        push(&[spans.record, spans.alert], failure);
     }
 
     if rule.expr.is_empty() {
-        out.push(ErrorLocation::One(spans.expr), RuleFailure::MissingExpr);
-    } else if let Err(detail) = parse_expr(parser, &rule.expr) {
-        out.push(
-            ErrorLocation::One(spans.expr),
-            RuleFailure::BadExpr { detail },
-        );
+        push(&[spans.expr], RuleFailure::MissingExpr);
+    } else if let Err(detail) = check_expr(parser, &rule.expr) {
+        push(&[spans.expr], RuleFailure::BadExpr { detail });
     }
 
-    if !rule.record.is_empty() {
+    if is_record {
         if !rule.annotations.is_empty() {
-            out.push(
-                ErrorLocation::One(spans.record),
-                RuleFailure::AnnotationsOnRecordingRule,
-            );
+            push(&[spans.record], RuleFailure::AnnotationsOnRecordingRule);
         }
-        // Go tests `r.For != 0` on a plain `model.Duration`, so a zero
-        // duration a caller put there by hand is "not set", same as the one
-        // `parse` drops. [`crate::is_unset_duration`] skips the same values.
-        if !crate::is_unset_duration(&rule.for_duration) {
-            out.push(
-                ErrorLocation::One(spans.record),
-                RuleFailure::ForOnRecordingRule,
-            );
+        if !is_zero(&rule.for_duration) {
+            push(&[spans.record], RuleFailure::ForOnRecordingRule);
         }
-        if !crate::is_unset_duration(&rule.keep_firing_for) {
-            out.push(
-                ErrorLocation::One(spans.record),
-                RuleFailure::KeepFiringForOnRecordingRule,
-            );
+        if !is_zero(&rule.keep_firing_for) {
+            push(&[spans.record], RuleFailure::KeepFiringForOnRecordingRule);
         }
-        if rule.record.contains('{') || rule.record.contains('}') {
-            out.push(
-                ErrorLocation::One(spans.record),
-                RuleFailure::BracesInRecordingName {
-                    name: rule.record.clone(),
-                },
-            );
+        if rule.record.contains(['{', '}']) {
+            let name = rule.record.clone();
+            push(&[spans.record], RuleFailure::BracesInRecordingName { name });
         }
-        // Go compares against a plain `string`, so an empty type is "unset"
-        // and never reported, however it got there.
-        if let Some(meta) = &rule.metadata
-            && let Some(MetricTypeName::Unrecognized(metric_type)) = &meta.metric_type
-            && !metric_type.is_empty()
+        if let Some(metadata) = &rule.metadata
+            && !is_metric_type(&metadata.metric_type)
         {
-            out.push(
-                ErrorLocation::One(error_node(spans.meta_type, spans.record)),
-                RuleFailure::InvalidMetricType {
-                    metric_type: metric_type.clone(),
-                },
+            let metric_type = metadata.metric_type.clone();
+            push(
+                &[spans.meta_type.or(spans.record)],
+                RuleFailure::InvalidMetricType { metric_type },
             );
         }
     }
 
-    if !rule.alert.is_empty() && rule.metadata.is_some() {
-        out.push(
-            ErrorLocation::One(error_node(spans.metadata, spans.alert)),
+    if is_alert && rule.metadata.is_some() {
+        push(
+            &[spans.metadata.or(spans.alert)],
             RuleFailure::MetadataOnAlert,
         );
     }
 
-    for name in rule.labels.keys() {
-        if name.is_empty() || name == METRIC_NAME_LABEL {
-            out.push(
-                ErrorLocation::None,
-                RuleFailure::InvalidLabel { name: name.clone() },
-            );
-        }
+    for name in rule.labels.keys().filter(|name| !is_label_name(name)) {
+        push(&[], RuleFailure::InvalidLabel { name: name.clone() });
     }
-    for name in rule.annotations.keys() {
-        if name.is_empty() {
-            out.push(
-                ErrorLocation::None,
-                RuleFailure::InvalidAnnotation { name: name.clone() },
-            );
-        }
+    for name in rule.annotations.keys().filter(|name| name.is_empty()) {
+        push(&[], RuleFailure::InvalidAnnotation { name: name.clone() });
     }
-    if !rule.alert.is_empty() {
-        let tmpl_name = format!("__alert_{}", rule.alert);
-        check_templates(&mut out, TemplateKind::Label, &rule.labels, &tmpl_name);
-        check_templates(
-            &mut out,
-            TemplateKind::Annotation,
-            &rule.annotations,
-            &tmpl_name,
-        );
-    }
-}
 
-fn parse_expr(parser: &Parser, input: &str) -> Result<(), String> {
-    let expr = parser.parse_expr(input).map_err(|errs| {
-        errs.into_iter().next().map_or_else(
-            || "parse error".to_string(),
-            |err| format_parse_error(input, &err),
-        )
-    })?;
-    check_expr(input, &expr)
-}
-
-fn check_templates(
-    out: &mut RuleOut<'_>,
-    kind: TemplateKind,
-    values: &std::collections::BTreeMap<String, String>,
-    name: &str,
-) {
-    for (key, value) in values {
-        // Plain text cannot fail the template parser. Skip the prelude copy.
-        if !value.contains("{{") {
-            continue;
-        }
-        let text = format!("{PRELUDE}{value}");
-        if let Err(detail) = template::check(name, &text) {
-            out.push(
-                ErrorLocation::None,
-                RuleFailure::Template {
-                    kind,
-                    key: key.clone(),
-                    detail,
-                },
-            );
+    if is_alert {
+        for (kind, values) in [
+            (TemplateKind::Label, &rule.labels),
+            (TemplateKind::Annotation, &rule.annotations),
+        ] {
+            for (key, value) in values {
+                if let Err(detail) = template::check(&rule.alert, value) {
+                    let key = key.clone();
+                    push(&[], RuleFailure::Template { kind, key, detail });
+                }
+            }
         }
     }
 }
 
-fn error_node(primary: Position, fallback: Position) -> Position {
-    if primary.line != 0 { primary } else { fallback }
+/// Any UTF-8 will do, as long as it is there and not the metric name.
+fn is_label_name(name: &str) -> bool {
+    !name.is_empty() && name != METRIC_NAME_LABEL
 }
 
-struct RuleOut<'a> {
-    group: &'a str,
-    index: u32,
-    name: &'a str,
-    errors: &'a mut Vec<RulefmtError>,
-}
-
-impl RuleOut<'_> {
-    fn push(&mut self, location: ErrorLocation, failure: RuleFailure) {
-        self.errors.push(RulefmtError::Rule(RuleError {
-            group: self.group.to_string(),
-            rule: self.index,
-            rule_name: self.name.to_string(),
-            location,
-            failure,
-        }));
-    }
+/// An OpenMetrics type, or nothing. `untyped` is not one of them.
+fn is_metric_type(name: &str) -> bool {
+    matches!(
+        name,
+        "" | "counter"
+            | "gauge"
+            | "histogram"
+            | "gaugehistogram"
+            | "summary"
+            | "info"
+            | "stateset"
+            | "unknown"
+    )
 }

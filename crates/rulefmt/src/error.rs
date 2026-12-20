@@ -1,17 +1,25 @@
 use std::fmt;
 
+use promql_common::model::ParseDurationError;
+
 /// 1-based line and column of a YAML value.
 ///
 /// `0:0` is the zero `yaml.Node` upstream prints for a field that was not in
 /// the file, and for group-level errors. Upstream's group node embeds
 /// `yaml.Node` and that embedded node stays at zero, so those messages are
 /// `0:0` even when the group itself has a real position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Position {
     /// 1-based line. Zero when the node is absent.
     pub line: u32,
     /// 1-based column. Zero when the node is absent.
     pub column: u32,
+}
+
+impl fmt::Display for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.line, self.column)
+    }
 }
 
 impl Position {
@@ -20,34 +28,10 @@ impl Position {
     pub(crate) fn new(line: u32, column: u32) -> Self {
         Self { line, column }
     }
-}
 
-/// Where a rule error points.
-///
-/// One position prints `line:col:`. Two print both, which is how "record and
-/// alert are both set" is reported. [`ErrorLocation::None`] is a label,
-/// annotation, or template error, which upstream attaches to no YAML node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ErrorLocation {
-    /// No `line:col` prefix.
-    None,
-    /// A single node.
-    One(Position),
-    /// Two nodes, printed in order.
-    Two(Position, Position),
-}
-
-impl fmt::Display for ErrorLocation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ErrorLocation::None => Ok(()),
-            ErrorLocation::One(position) => write!(f, "{}:{}: ", position.line, position.column),
-            ErrorLocation::Two(first, second) => write!(
-                f,
-                "{}:{}: {}:{}: ",
-                first.line, first.column, second.line, second.column
-            ),
-        }
+    /// This position, or `fallback` when it is the zero one.
+    pub(crate) fn or(self, fallback: Self) -> Self {
+        if self == Self::ZERO { fallback } else { self }
     }
 }
 
@@ -59,21 +43,13 @@ pub enum Warning {
     MultipleDocuments,
 }
 
-impl Warning {
-    /// The Prometheus warning sentence.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Warning::MultipleDocuments => {
-                "Multiple document yaml rules files are not supported, only the first document is processed"
-            }
-        }
-    }
-}
-
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        match self {
+            Warning::MultipleDocuments => f.write_str(
+                "Multiple document yaml rules files are not supported, only the first document is processed",
+            ),
+        }
     }
 }
 
@@ -156,20 +132,12 @@ pub enum TemplateKind {
     Annotation,
 }
 
-impl TemplateKind {
-    /// The word Prometheus prints in front of the template's key.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            TemplateKind::Label => "label",
-            TemplateKind::Annotation => "annotation",
-        }
-    }
-}
-
 impl fmt::Display for TemplateKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(match self {
+            TemplateKind::Label => "label",
+            TemplateKind::Annotation => "annotation",
+        })
     }
 }
 
@@ -178,21 +146,27 @@ impl fmt::Display for TemplateKind {
 /// Group and rule names are quoted with Rust's string [`Debug`] format.
 /// For ordinary ASCII that is the same text as Go `%q`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{location}group {group:?}, rule {rule}, {rule_name:?}: {failure}")]
+#[error("{}group {group:?}, rule {rule}, {rule_name:?}: {failure}", prefix(.positions))]
 #[non_exhaustive]
 pub struct RuleError {
     /// Group name. May be empty when the group itself has no name.
     pub group: String,
     /// 1-based index of the rule inside its group.
-    pub rule: u32,
+    pub rule: usize,
     /// Alert name when `alert` is set, otherwise the recording-rule name.
     pub rule_name: String,
-    /// YAML positions to print in front of the message.
-    pub location: ErrorLocation,
+    /// The YAML values at fault, printed in front of the message. Two when
+    /// `record` and `alert` contradict each other, and none for a label,
+    /// annotation, or template, which Go does not locate.
+    pub positions: Vec<Position>,
     /// What failed on this rule. Also this error's
     /// [`source`](std::error::Error::source).
     #[source]
     pub failure: RuleFailure,
+}
+
+fn prefix(positions: &[Position]) -> String {
+    positions.iter().map(|at| format!("{at}: ")).collect()
 }
 
 /// One type error `yaml.v3` collects while decoding a document.
@@ -211,7 +185,7 @@ pub enum YamlProblem {
         /// The unknown key.
         name: String,
         /// Go type name Prometheus prints, such as `rulefmt.Rule`.
-        type_name: String,
+        type_name: &'static str,
     },
     /// The same key twice in one mapping. Keys are compared by their text,
     /// so `name` and `"name"` collide. `yaml.v3` reports every pair it finds
@@ -235,28 +209,31 @@ pub enum YamlProblem {
         /// Scalar text, when the node was a scalar. Collections print no value.
         value: Option<String>,
         /// Go type name the node was being decoded into.
-        type_name: String,
+        type_name: &'static str,
     },
 }
 
 /// `yaml.v3` `decoder.terror`: a scalar's text is shown, truncated past ten
-/// characters, and a collection shows nothing.
+/// bytes, and a collection shows nothing.
 fn quoted(value: &Option<String>) -> String {
     let Some(value) = value else {
         return String::new();
     };
-    if value.chars().count() > 10 {
-        let head: String = value.chars().take(7).collect();
+    if value.len() > 10 {
+        let head = String::from_utf8_lossy(&value.as_bytes()[..7]);
         format!(" `{head}...`")
     } else {
         format!(" `{value}`")
     }
 }
 
-/// A YAML failure. Groups are not returned for any of these.
+/// Why a file did not decode.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum YamlError {
+pub enum ParseError {
+    /// The file bytes are not UTF-8.
+    #[error("yaml: input is not valid UTF-8")]
+    InvalidUtf8,
     /// The document is not well-formed YAML. The text is the parser's, which
     /// is the one place this crate does not reproduce `yaml.v3` wording.
     #[error("yaml: {0}")]
@@ -264,16 +241,9 @@ pub enum YamlError {
     /// Type errors collected while decoding, printed as one block.
     #[error("{}", format_problems(.0))]
     Problems(Vec<YamlProblem>),
-    /// A duration field did not parse. `model.Duration.UnmarshalYAML` returns
-    /// this error straight out of the decoder, so it ends the decode and
-    /// prints on its own.
-    ///
-    /// `#[error("{0}")]` rather than `#[error(transparent)]`: the inner error
-    /// has to stay reachable through [`std::error::Error::source`], and
-    /// `transparent` would forward `source` to the inner error's own (empty)
-    /// source instead.
+    /// A duration did not parse. This ends the decode, so it is on its own.
     #[error("{0}")]
-    Duration(#[from] promql_common::model::ParseDurationError),
+    Duration(#[from] ParseDurationError),
     /// A `<<` merge value was not a mapping or a sequence of mappings.
     #[error("yaml: map merge requires map or sequence of maps as the value")]
     BadMerge,
@@ -288,101 +258,27 @@ fn format_problems(problems: &[YamlProblem]) -> String {
     out
 }
 
-/// A failure from [`crate::parse`] or [`crate::parse_file`].
-///
-/// Not [`Clone`] or [`PartialEq`]: [`RulefmtError::Read`] holds the
-/// [`std::io::Error`] the read failed with, so a caller can match on
-/// [`std::io::Error::kind`] instead of on its text.
-///
-/// Every variant that wraps another error keeps it reachable through
-/// [`std::error::Error::source`], so a [`RulefmtError::InFile`] from
-/// [`crate::parse_file`] chains down to the [`std::io::Error`] or to the
-/// [`YamlError`] underneath it.
-///
-/// [`Display`](fmt::Display) and [`Error`](std::error::Error) are written
-/// out rather than derived. `thiserror` would hand
-/// [`source`](std::error::Error::source) the `Box` itself, so a caller would
-/// have to downcast to `Box<RulefmtError>` to walk the chain.
-#[derive(Debug)]
+/// Something Prometheus rejects in a file that did decode.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum RulefmtError {
-    /// The file bytes are not UTF-8.
-    InvalidUtf8,
-    /// The YAML document did not decode.
-    Yaml(YamlError),
+pub enum ValidationError {
     /// A group has an empty name.
+    #[error("0:0: Groupname must not be empty")]
     EmptyGroupName,
-    /// The same group name appears twice. The name is placed inside quotes
-    /// without further escaping, which is how Prometheus prints it.
+    /// The same group name appears twice. The name is not escaped inside its
+    /// quotes, which is how Prometheus prints it.
+    #[error("0:0: groupname: \"{name}\" is repeated in the same file")]
     DuplicateGroup {
         /// The repeated group name.
         name: String,
     },
     /// A group label name is empty or is `__name__`.
+    #[error("invalid label name: {name}")]
     InvalidGroupLabel {
         /// The label name.
         name: String,
     },
-    /// A semantic error attached to one rule.
-    Rule(RuleError),
-    /// [`crate::parse_file`] could not read the path. Wrapped in
-    /// [`RulefmtError::InFile`] by the time a caller sees it.
-    Read(std::io::Error),
-    /// [`crate::parse_file`] prefixes every error with the path.
-    InFile {
-        /// Path passed to [`crate::parse_file`].
-        path: String,
-        /// The error from reading or parsing that file.
-        source: Box<RulefmtError>,
-    },
-}
-
-impl fmt::Display for RulefmtError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            RulefmtError::InvalidUtf8 => f.write_str("yaml: input is not valid UTF-8"),
-            RulefmtError::Yaml(error) => write!(f, "{error}"),
-            RulefmtError::EmptyGroupName => f.write_str("0:0: Groupname must not be empty"),
-            RulefmtError::DuplicateGroup { name } => {
-                write!(f, "0:0: groupname: \"{name}\" is repeated in the same file")
-            }
-            RulefmtError::InvalidGroupLabel { name } => write!(f, "invalid label name: {name}"),
-            RulefmtError::Rule(error) => write!(f, "{error}"),
-            RulefmtError::Read(error) => write!(f, "{error}"),
-            RulefmtError::InFile { path, source } => write!(f, "{path}: {source}"),
-        }
-    }
-}
-
-impl std::error::Error for RulefmtError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            RulefmtError::Yaml(error) => Some(error),
-            RulefmtError::Rule(error) => Some(error),
-            RulefmtError::Read(error) => Some(error),
-            RulefmtError::InFile { source, .. } => Some(&**source),
-            RulefmtError::InvalidUtf8
-            | RulefmtError::EmptyGroupName
-            | RulefmtError::DuplicateGroup { .. }
-            | RulefmtError::InvalidGroupLabel { .. } => None,
-        }
-    }
-}
-
-impl From<YamlError> for RulefmtError {
-    fn from(error: YamlError) -> Self {
-        RulefmtError::Yaml(error)
-    }
-}
-
-impl From<RuleError> for RulefmtError {
-    fn from(error: RuleError) -> Self {
-        RulefmtError::Rule(error)
-    }
-}
-
-impl From<std::io::Error> for RulefmtError {
-    fn from(error: std::io::Error) -> Self {
-        RulefmtError::Read(error)
-    }
+    /// One rule is wrong.
+    #[error(transparent)]
+    Rule(#[from] RuleError),
 }

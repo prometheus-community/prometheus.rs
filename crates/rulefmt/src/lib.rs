@@ -1,40 +1,40 @@
 //! Parse and validate Prometheus recording and alerting rule files.
 //!
-//! [`parse`] reads one YAML document, checks names, PromQL, and alert
-//! templates, and returns the groups together with every problem it found.
-//! A validation failure keeps the groups. A YAML failure does not.
+//! [`parse`] decodes one YAML document, and checks its names, PromQL, and
+//! alert templates. A file that does not decode is a [`ParseError`]. One that
+//! does comes back as a [`Parsed`], with every problem found in it.
 //!
 //! The messages match `github.com/prometheus/prometheus/model/rulefmt` so a
 //! file that Prometheus rejects is rejected here for the same reason. A few
 //! differences are deliberate and called out on the types they affect. The
 //! one message that is not Prometheus's is the text of a YAML *syntax* error,
-//! which is `saphyr`'s wording; see [`YamlError::Syntax`].
+//! which is `saphyr-parser`'s wording; see [`ParseError::Syntax`].
 
 mod check;
 mod error;
-mod metric;
-mod names;
+mod number;
 mod template;
 mod validate;
 mod yaml;
 
 use std::collections::BTreeMap;
 use std::num::NonZero;
-use std::path::Path;
 
 use serde::Serialize;
 
 pub use error::{
-    ErrorLocation, Position, RuleError, RuleFailure, RulefmtError, TemplateKind, Warning,
-    YamlError, YamlProblem,
+    ParseError, Position, RuleError, RuleFailure, TemplateKind, ValidationError, Warning,
+    YamlProblem,
 };
-pub use metric::{MetricType, MetricTypeName};
-// `ParseDurationError` reaches callers through `YamlError::Duration`, and
+// `ParseDurationError` reaches callers through `ParseError::Duration`, and
 // `FeatureFlag` is only obtainable from `FEATURE_FLAGS`, so both are
 // re-exported: a caller never needs its own git dependency on `promql-common`
 // or `promql-parser` at this crate's revision.
 pub use promql_common::model::{Duration, ParseDurationError};
 pub use promql_parser::{FEATURE_FLAGS, FeatureFlag, Parser, ParserOptions};
+
+/// The label that holds the metric name, which no rule may set.
+const METRIC_NAME_LABEL: &str = "__name__";
 
 /// How [`parse`] treats unknown YAML fields, and which PromQL it accepts.
 ///
@@ -85,13 +85,6 @@ impl<'a> ParseOptions<'a> {
         self.ignore_unknown_fields = ignore;
         self
     }
-
-    /// Parse with a different PromQL parser.
-    #[must_use]
-    pub const fn parser(mut self, parser: &'a Parser) -> Self {
-        self.parser = parser;
-        self
-    }
 }
 
 /// A rule file. One YAML document of groups.
@@ -102,12 +95,12 @@ impl<'a> ParseOptions<'a> {
 /// scalar text, null values, and `<<` merge keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
-pub struct RuleGroups {
+pub struct RuleFile {
     /// Groups in file order.
     pub groups: Vec<RuleGroup>,
 }
 
-impl RuleGroups {
+impl RuleFile {
     /// Run the semantic checks `RuleGroups.Validate` runs.
     ///
     /// [`parse`] already calls this. Call it directly after building groups
@@ -115,7 +108,7 @@ impl RuleGroups {
     /// then, so every error that would carry a `line:col` prefix reports
     /// `0:0`, exactly as Go does when its `ruleGroups` node tree is empty.
     #[must_use]
-    pub fn validate(&self, parser: &Parser) -> Vec<RulefmtError> {
+    pub fn validate(&self, parser: &Parser) -> Vec<ValidationError> {
         validate::validate(self, &[], parser)
     }
 }
@@ -128,15 +121,12 @@ pub struct RuleGroup {
     pub name: String,
     /// Evaluation interval. Omitted and `0` are both a zero duration, which
     /// displays as `0s`.
-    #[serde(
-        serialize_with = "crate::serialize_duration",
-        skip_serializing_if = "is_zero_duration"
-    )]
+    #[serde(serialize_with = "serialize_duration", skip_serializing_if = "is_zero")]
     pub interval: Duration,
     /// Query offset. Absent is [`None`]. An explicit `0s` is
     /// [`Some`](Option::Some) of a zero duration.
     #[serde(
-        serialize_with = "crate::serialize_opt_duration",
+        serialize_with = "serialize_opt_duration",
         skip_serializing_if = "Option::is_none"
     )]
     pub query_offset: Option<Duration>,
@@ -157,7 +147,7 @@ impl Default for RuleGroup {
     fn default() -> Self {
         Self {
             name: String::new(),
-            interval: yaml::zero_duration(),
+            interval: zero_duration(),
             query_offset: None,
             limit: None,
             rules: Vec::new(),
@@ -170,7 +160,7 @@ impl Default for RuleGroup {
 ///
 /// Both `record` and `alert` are kept when a file sets both. The file is
 /// invalid, and the values are still what was written.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct Rule {
     /// Recording-rule name. Empty when this is an alerting rule.
@@ -182,22 +172,18 @@ pub struct Rule {
     /// PromQL text, unchanged. A block scalar keeps the trailing newline
     /// YAML's clip chomping leaves.
     pub expr: String,
-    /// `for`. Omitted and zero, including an explicit `0s`, are both [`None`].
-    /// A zero [`Some`](Option::Some) set by hand is treated as unset too:
-    /// Go stores a plain `model.Duration` that `omitempty` skips at zero.
+    /// `for`: how long the alert must hold before it fires. Zero when the
+    /// file leaves it out.
     #[serde(
         rename = "for",
-        serialize_with = "crate::serialize_opt_duration",
-        skip_serializing_if = "is_unset_duration"
+        serialize_with = "serialize_duration",
+        skip_serializing_if = "is_zero"
     )]
-    pub for_duration: Option<Duration>,
-    /// `keep_firing_for`. Omitted and zero are both [`None`], and a zero
-    /// [`Some`](Option::Some) set by hand counts as unset, as for `for`.
-    #[serde(
-        serialize_with = "crate::serialize_opt_duration",
-        skip_serializing_if = "is_unset_duration"
-    )]
-    pub keep_firing_for: Option<Duration>,
+    pub for_duration: Duration,
+    /// How long the alert goes on after it clears. Zero when the file leaves
+    /// it out.
+    #[serde(serialize_with = "serialize_duration", skip_serializing_if = "is_zero")]
+    pub keep_firing_for: Duration,
     /// Alert and recording labels. Sorted by name, same as [`RuleGroup::labels`].
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
@@ -210,59 +196,72 @@ pub struct Rule {
     pub metadata: Option<Metadata>,
 }
 
-/// `metadata` on a recording rule.
-///
-/// `metric_type` is absent when the file omits it or leaves it empty.
-/// [`MetricTypeName::Unrecognized`] keeps text that is not an OpenMetrics
-/// name, and validation reports it. Help and unit are the decoded strings.
-/// YAML decode already rejected bytes that are not UTF-8, which is the check
-/// `model.LabelValue.IsValid` performs.
+impl Rule {
+    /// The alert name, or the recorded metric when this is not an alert.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        if self.alert.is_empty() {
+            &self.record
+        } else {
+            &self.alert
+        }
+    }
+}
+
+impl Default for Rule {
+    fn default() -> Self {
+        Self {
+            record: String::new(),
+            alert: String::new(),
+            expr: String::new(),
+            for_duration: zero_duration(),
+            keep_firing_for: zero_duration(),
+            labels: BTreeMap::new(),
+            annotations: BTreeMap::new(),
+            metadata: None,
+        }
+    }
+}
+
+/// `metadata` on a recording rule, as the file wrote it. An empty field is the
+/// same as an absent one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct Metadata {
-    /// Help text. YAML key `help`.
+    /// Help text.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub help: String,
-    /// Metric type. YAML key `type`. Empty and omitted are both [`None`],
-    /// and an empty [`MetricTypeName::Unrecognized`] set by hand counts as
-    /// absent too, since Go stores one `string` that `omitempty` skips.
-    #[serde(
-        rename = "type",
-        serialize_with = "crate::serialize_metric_type",
-        skip_serializing_if = "is_absent_metric_type"
-    )]
-    pub metric_type: Option<MetricTypeName>,
-    /// Unit. YAML key `unit`.
+    /// Metric type, YAML key `type`. Validation reports one that is not an
+    /// OpenMetrics type.
+    #[serde(rename = "type", skip_serializing_if = "String::is_empty")]
+    pub metric_type: String,
+    /// Unit.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub unit: String,
 }
 
-/// Groups, validation errors, and warnings from one parse.
-///
-/// `groups` is [`None`] when the YAML itself is invalid. Validation errors
-/// leave the groups in place.
-#[derive(Debug)]
+/// A rule file that decoded, and what is wrong with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ParseResult {
-    /// Decoded groups, when the YAML document decoded.
-    pub groups: Option<RuleGroups>,
-    /// YAML failures and semantic errors, in the order Prometheus reports them.
-    pub errors: Vec<RulefmtError>,
-    /// Warnings. A second YAML document produces
-    /// [`Warning::MultipleDocuments`] and does not discard the first document.
+pub struct Parsed {
+    /// The file, also when `errors` is not empty.
+    pub file: RuleFile,
+    /// What Prometheus would reject the file for, in the order it reports.
+    pub errors: Vec<ValidationError>,
+    /// Notices that do not reject the file.
     pub warnings: Vec<Warning>,
 }
 
 /// Parse `content` and validate it.
 ///
-/// Empty input and whitespace succeed with an empty group list. Bytes that
-/// are not UTF-8 fail before YAML. Only the first document is validated.
-/// Further documents, or a syntax error after a finished first document,
-/// add one warning and keep the first document. The warning text is
-/// `Multiple document yaml rules files are not supported, only the first document is processed`.
+/// Empty input is a file with no groups. Only the first document is read.
+/// Anything after it, even a syntax error, is one
+/// [`Warning::MultipleDocuments`].
 ///
-/// A YAML syntax error is reported once. Prometheus decodes the file twice
-/// and emits that error twice. The text of the error is the same.
+/// # Errors
+///
+/// When the file does not decode. Prometheus decodes it twice and prints that
+/// error twice. It is reported once here.
 ///
 /// ```
 /// use prometheus_rulefmt::{ParseOptions, Parser, parse};
@@ -280,121 +279,46 @@ pub struct ParseResult {
 /// "#;
 ///
 /// let parser = Parser::default();
-/// let result = parse(yaml, &ParseOptions::new(&parser));
-/// assert!(result.errors.is_empty());
-/// assert!(result.warnings.is_empty());
+/// let parsed = parse(yaml, &ParseOptions::new(&parser))?;
+/// assert!(parsed.errors.is_empty());
 ///
-/// let group = &result.groups.expect("yaml decoded").groups[0];
+/// let group = &parsed.file.groups[0];
 /// assert_eq!(group.name, "example");
 /// assert_eq!(group.interval.to_string(), "30s");
 /// let rule = &group.rules[0];
-/// assert_eq!(rule.alert, "InstanceDown");
-/// assert!(rule.record.is_empty());
+/// assert_eq!(rule.name(), "InstanceDown");
 /// assert_eq!(rule.expr, "up == 0");
-/// assert_eq!(rule.for_duration.unwrap().to_string(), "5m");
+/// assert_eq!(rule.for_duration.to_string(), "5m");
 /// assert_eq!(rule.labels["severity"], "page");
+/// # Ok::<(), prometheus_rulefmt::ParseError>(())
 /// ```
-#[must_use]
-pub fn parse(content: &[u8], options: &ParseOptions<'_>) -> ParseResult {
-    let Ok(text) = std::str::from_utf8(content) else {
-        return fail(RulefmtError::InvalidUtf8);
-    };
-    // Go's `yaml.v3` only treats the four YAML space characters as blank, so
-    // a file holding nothing but `\u{00A0}` or `\x0c` is a document, not an
-    // empty file. `str::trim` would strip those and succeed instead.
-    if text
-        .bytes()
-        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    {
-        return ParseResult {
-            groups: Some(RuleGroups::default()),
-            errors: Vec::new(),
-            warnings: Vec::new(),
-        };
-    }
-
-    let outcome = match yaml::load(text, options.ignore_unknown_fields) {
-        Ok(outcome) => outcome,
-        Err(error) => return fail(RulefmtError::Yaml(error)),
-    };
-    let loaded = outcome.loaded;
-
-    let mut warnings = Vec::new();
-    if outcome.extra_document {
-        warnings.push(Warning::MultipleDocuments);
-    }
-    let errors = validate::validate(&loaded.groups, &loaded.spans, options.parser);
-    ParseResult {
-        groups: Some(loaded.groups),
-        errors,
-        warnings,
-    }
+pub fn parse(content: &[u8], options: &ParseOptions<'_>) -> Result<Parsed, ParseError> {
+    let text = std::str::from_utf8(content).map_err(|_| ParseError::InvalidUtf8)?;
+    let outcome = yaml::load(text, options.ignore_unknown_fields)?;
+    Ok(Parsed {
+        errors: validate::validate(&outcome.file, &outcome.spans, options.parser),
+        file: outcome.file,
+        warnings: outcome
+            .extra_document
+            .then_some(Warning::MultipleDocuments)
+            .into_iter()
+            .collect(),
+    })
 }
 
-/// Read `path` and [`parse`] it.
-///
-/// Every error is prefixed with the path. Warnings are not. A read failure
-/// is `{path}: {error}` and carries no groups: it is a
-/// [`RulefmtError::InFile`] wrapping a [`RulefmtError::Read`], so the
-/// [`std::io::Error`] is two [`std::error::Error::source`] steps away and a
-/// caller can match on [`std::io::Error::kind`] rather than on the text.
-#[must_use]
-pub fn parse_file(path: impl AsRef<Path>, options: &ParseOptions<'_>) -> ParseResult {
-    let path = path.as_ref();
-    let path_string = path.display().to_string();
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) => return fail(in_file(&path_string, RulefmtError::Read(err))),
-    };
-    let mut result = parse(&bytes, options);
-    result.errors = result
-        .errors
-        .into_iter()
-        .map(|err| in_file(&path_string, err))
-        .collect();
-    result
+fn zero_duration() -> Duration {
+    Duration::from_millis(0).expect("zero is in range")
 }
 
-fn fail(error: RulefmtError) -> ParseResult {
-    ParseResult {
-        groups: None,
-        errors: vec![error],
-        warnings: Vec::new(),
-    }
-}
-
-fn in_file(path: &str, source: RulefmtError) -> RulefmtError {
-    RulefmtError::InFile {
-        path: path.to_string(),
-        source: Box::new(source),
-    }
-}
-
-fn is_zero_duration(duration: &Duration) -> bool {
+fn is_zero(duration: &Duration) -> bool {
     duration.as_nanos_i64() == 0
-}
-
-/// `for` and `keep_firing_for`: Go holds a plain `model.Duration`, so absent
-/// and zero are the same value and `omitempty` skips both.
-pub(crate) fn is_unset_duration(duration: &Option<Duration>) -> bool {
-    duration.is_none_or(|duration| duration.as_nanos_i64() == 0)
-}
-
-/// `metadata.type`: Go holds a plain `string`, so absent and empty are the
-/// same value and `omitempty` skips both.
-pub(crate) fn is_absent_metric_type(metric_type: &Option<MetricTypeName>) -> bool {
-    match metric_type {
-        None => true,
-        Some(MetricTypeName::Unrecognized(text)) => text.is_empty(),
-        Some(MetricTypeName::Known(_)) => false,
-    }
 }
 
 fn serialize_duration<S: serde::Serializer>(
     duration: &Duration,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&duration.to_string())
+    serializer.collect_str(duration)
 }
 
 fn serialize_opt_duration<S: serde::Serializer>(
@@ -402,17 +326,7 @@ fn serialize_opt_duration<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match duration {
-        Some(duration) => serialize_duration(duration, serializer),
-        None => serializer.serialize_none(),
-    }
-}
-
-fn serialize_metric_type<S: serde::Serializer>(
-    metric_type: &Option<MetricTypeName>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    match metric_type {
-        Some(metric_type) => serializer.serialize_str(metric_type.as_str()),
+        Some(duration) => serializer.collect_str(duration),
         None => serializer.serialize_none(),
     }
 }

@@ -18,8 +18,7 @@ exclude = ["go-harness/**", "testdata/**"]
 [dependencies]
 promql-common = { workspace = true }
 promql-parser = { workspace = true }
-regex = { workspace = true }
-saphyr = { workspace = true }
+regex-syntax = { workspace = true }
 saphyr-parser = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
