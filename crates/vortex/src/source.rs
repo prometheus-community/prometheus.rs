@@ -47,8 +47,10 @@ use vortex::array::{ArrayRef as VxArrayRef, VortexSessionExecute};
 use vortex::arrow::ExecuteArrowExt;
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::{DType, Nullability};
-use vortex::expr::{Expression, and, eq, get_item, lit, root, select, variant_get};
+use vortex::expr::{Expression, and, eq, get_item, gt_eq, lit, lt_eq, root, select, variant_get};
+use vortex::extension::datetime::{TimeUnit, Timestamp, TimestampOptions};
 use vortex::functions::variant_get::VariantPath as VxVariantPath;
+use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 
 use crate::{default_session, open_vortex_buffer, open_vortex_file};
@@ -226,9 +228,7 @@ impl SeriesSource for LocalVortexSource {
             })
             .collect::<DFResult<Vec<_>>>()?;
 
-        if let Some(sh) = hints.shard
-            && sh.index >= sh.count
-        {
+        if hints.start_ms > hints.end_ms || hints.shard.is_some_and(|sh| sh.index >= sh.count) {
             let empty_schema = canonical_raw_schema(&[]);
             return Ok(
                 MemorySourceConfig::try_new_exec(&[vec![]], empty_schema, None)?
@@ -379,7 +379,7 @@ fn file_may_match(
     start_ms: i64,
     end_ms: i64,
 ) -> bool {
-    if !meta.overlaps_time(start_ms, end_ms) {
+    if start_ms > end_ms || !meta.overlaps_time(start_ms, end_ms) {
         return false;
     }
     for (name, op, value, _) in matchers {
@@ -397,14 +397,47 @@ fn file_may_match(
     true
 }
 
-/// Builds a Vortex predicate pushing down `__name__ == v` and shredded hot-label `k == v`
-/// equality matchers (for non-empty values).
+fn timestamp_ms_scalar(ms: i64) -> Scalar {
+    Scalar::extension::<Timestamp>(
+        TimestampOptions {
+            unit: TimeUnit::Milliseconds,
+            tz: None,
+        },
+        Scalar::from(ms),
+    )
+}
+
+/// Builds a Vortex predicate pushing down chunk time-range bounds (when the file extends outside
+/// `[start_ms, end_ms]`), `__name__ == v`, and shredded hot-label `k == v` equality matchers.
 fn build_vortex_pushdown(
+    meta: &FileMeta,
     hot_labels: &[String],
     matchers: &[(String, MatchOp, String, CompiledMatcher)],
+    start_ms: i64,
+    end_ms: i64,
 ) -> Option<Expression> {
     let utf8_nullable = Some(DType::Utf8(Nullability::Nullable));
     let mut expr: Option<Expression> = None;
+    let mut push_clause = |c: Expression| {
+        expr = Some(match expr.take() {
+            Some(prev) => and(prev, c),
+            None => c,
+        });
+    };
+
+    // Only push chunk time bounds when the file spans past the query boundary.
+    if meta.min_ts < start_ms {
+        push_clause(gt_eq(
+            get_item(COL_MAX_TS, root()),
+            lit(timestamp_ms_scalar(start_ms)),
+        ));
+    }
+    if meta.max_ts > end_ms {
+        push_clause(lt_eq(
+            get_item(COL_MIN_TS, root()),
+            lit(timestamp_ms_scalar(end_ms)),
+        ));
+    }
 
     for (name, op, value, _) in matchers {
         if *op != MatchOp::Equal || value.is_empty() {
@@ -425,10 +458,7 @@ fn build_vortex_pushdown(
             None
         };
         if let Some(c) = clause {
-            expr = Some(match expr {
-                Some(prev) => and(prev, c),
-                None => c,
-            });
+            push_clause(c);
         }
     }
     expr
@@ -471,7 +501,9 @@ async fn scan_entry(
 
     let proj_expr = select(PROJ, root()).bind(file.dtype())?;
     let mut scan = file.scan()?.with_projection(proj_expr);
-    if let Some(filter) = build_vortex_pushdown(&entry.hot_labels, matchers) {
+    if let Some(filter) =
+        build_vortex_pushdown(&entry.meta, &entry.hot_labels, matchers, start_ms, end_ms)
+    {
         let bound = filter.bind(file.dtype())?.optimize_recursive()?;
         scan = scan.with_filter(bound);
     }
