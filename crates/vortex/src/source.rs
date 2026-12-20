@@ -13,7 +13,7 @@
 
 //! `promql-rs` [`SeriesSource`] implementation backed by local `.vortex` files.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -228,12 +228,65 @@ impl LocalVortexSource {
     }
 }
 
+/// Samples backing one matched chunk row before output batch assembly.
+enum ChunkSamples {
+    /// Borrowed `[start..end]` slice into `batches[batch_idx]`'s flattened sample arrays.
+    Slice {
+        batch_idx: usize,
+        start: usize,
+        end: usize,
+    },
+    /// Materialized merged samples produced only when overlapping chunks for one `series_id` are
+    /// coalesced.
+    Merged {
+        timestamps: Vec<i64>,
+        values: Vec<f64>,
+    },
+}
+
+impl ChunkSamples {
+    fn slices<'a>(&'a self, batches: &'a [RecordBatch]) -> (&'a [i64], &'a [f64]) {
+        match self {
+            Self::Slice {
+                batch_idx,
+                start,
+                end,
+            } => {
+                let (ts, vals) = batch_sample_slices(&batches[*batch_idx]);
+                (&ts[*start..*end], &vals[*start..*end])
+            }
+            Self::Merged { timestamps, values } => (timestamps.as_slice(), values.as_slice()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Slice { start, end, .. } => end - start,
+            Self::Merged { timestamps, .. } => timestamps.len(),
+        }
+    }
+}
+
+fn batch_sample_slices(batch: &RecordBatch) -> (&[i64], &[f64]) {
+    let sample_inner = batch.column(5).as_list::<i32>().values().as_struct();
+    let ts = sample_inner
+        .column(0)
+        .as_primitive::<TimestampMillisecondType>()
+        .values();
+    let vals = sample_inner
+        .column(1)
+        .as_primitive::<Float64Type>()
+        .values();
+    (ts, vals)
+}
+
 struct MatchedChunk {
     series_id: u64,
     min_ts: i64,
-    labels: BTreeMap<String, String>,
-    timestamps: Vec<i64>,
-    values: Vec<f64>,
+    max_ts: i64,
+    /// Strictly sorted, deduplicated `(key, value)` pairs for this chunk.
+    labels: Vec<(String, String)>,
+    samples: ChunkSamples,
 }
 
 #[async_trait]
@@ -276,6 +329,7 @@ impl SeriesSource for LocalVortexSource {
         let has_explicit_session = self.session.is_some();
         let session = self.session.clone().unwrap_or_else(default_session);
 
+        let mut retained_batches: Vec<RecordBatch> = Vec::new();
         let mut matched_chunks: Vec<MatchedChunk> = Vec::new();
         let mut union_labels: BTreeSet<String> = BTreeSet::new();
 
@@ -292,6 +346,7 @@ impl SeriesSource for LocalVortexSource {
                 hints.start_ms,
                 hints.end_ms,
                 hints.shard,
+                &mut retained_batches,
                 &mut matched_chunks,
                 &mut union_labels,
             )
@@ -306,7 +361,7 @@ impl SeriesSource for LocalVortexSource {
                 .cmp(&b.series_id)
                 .then_with(|| a.min_ts.cmp(&b.min_ts))
         });
-        merge_overlapping_chunks(&mut matched_chunks);
+        merge_overlapping_chunks(&mut matched_chunks, &retained_batches);
 
         let label_names: Vec<String> = union_labels.into_iter().collect();
         let out_schema = canonical_raw_schema(&label_names);
@@ -330,6 +385,7 @@ impl SeriesSource for LocalVortexSource {
             &out_schema,
             &label_names,
             &matched_chunks,
+            &retained_batches,
             block_start,
             block_end,
         )
@@ -348,14 +404,12 @@ impl SeriesSource for LocalVortexSource {
 /// Bare PromQL matrix selectors reject duplicate timestamps across rows of the same label set, and
 /// interleaved cross-file chunks would otherwise drop samples under first-chunk-wins evaluation.
 /// Disjoint chunks return immediately without extra allocations.
-fn merge_overlapping_chunks(chunks: &mut Vec<MatchedChunk>) {
+fn merge_overlapping_chunks(chunks: &mut Vec<MatchedChunk>, batches: &[RecordBatch]) {
     // Because chunks are sorted by `(series_id, min_ts)`, any overlap within a series implies an
     // adjacent overlap (`max(k) >= min(m) >= min(k + 1)`).
-    let has_overlap = chunks.windows(2).any(|w| {
-        w[0].series_id == w[1].series_id
-            && w[0].timestamps.last().copied().unwrap_or(i64::MIN)
-                >= w[1].timestamps.first().copied().unwrap_or(i64::MAX)
-    });
+    let has_overlap = chunks
+        .windows(2)
+        .any(|w| w[0].series_id == w[1].series_id && w[0].max_ts >= w[1].min_ts);
     if !has_overlap {
         return;
     }
@@ -364,10 +418,10 @@ fn merge_overlapping_chunks(chunks: &mut Vec<MatchedChunk>) {
     for chunk in chunks.drain(..) {
         if let Some(prev) = merged.last_mut()
             && prev.series_id == chunk.series_id
-            && prev.timestamps.last().copied().unwrap_or(i64::MIN)
-                >= chunk.timestamps.first().copied().unwrap_or(i64::MAX)
+            && prev.max_ts >= chunk.min_ts
         {
-            merge_sample_runs(prev, &chunk.timestamps, &chunk.values);
+            let (next_ts, next_val) = chunk.samples.slices(batches);
+            merge_sample_runs(prev, batches, next_ts, next_val);
             continue;
         }
         merged.push(chunk);
@@ -377,20 +431,26 @@ fn merge_overlapping_chunks(chunks: &mut Vec<MatchedChunk>) {
 
 /// Two-pointer sorted merge of `(next_ts, next_val)` into `prev`, keeping `prev`'s value on equal
 /// timestamps (first-chunk-wins).
-fn merge_sample_runs(prev: &mut MatchedChunk, next_ts: &[i64], next_val: &[f64]) {
-    let mut out_ts = Vec::with_capacity(prev.timestamps.len() + next_ts.len());
-    let mut out_val = Vec::with_capacity(prev.values.len() + next_val.len());
+fn merge_sample_runs(
+    prev: &mut MatchedChunk,
+    batches: &[RecordBatch],
+    next_ts: &[i64],
+    next_val: &[f64],
+) {
+    let (prev_ts, prev_val) = prev.samples.slices(batches);
+    let mut out_ts = Vec::with_capacity(prev_ts.len() + next_ts.len());
+    let mut out_val = Vec::with_capacity(prev_val.len() + next_val.len());
     let (mut i, mut j) = (0usize, 0usize);
-    while i < prev.timestamps.len() && j < next_ts.len() {
-        match prev.timestamps[i].cmp(&next_ts[j]) {
+    while i < prev_ts.len() && j < next_ts.len() {
+        match prev_ts[i].cmp(&next_ts[j]) {
             std::cmp::Ordering::Less => {
-                out_ts.push(prev.timestamps[i]);
-                out_val.push(prev.values[i]);
+                out_ts.push(prev_ts[i]);
+                out_val.push(prev_val[i]);
                 i += 1;
             }
             std::cmp::Ordering::Equal => {
-                out_ts.push(prev.timestamps[i]);
-                out_val.push(prev.values[i]);
+                out_ts.push(prev_ts[i]);
+                out_val.push(prev_val[i]);
                 i += 1;
                 j += 1;
             }
@@ -401,13 +461,16 @@ fn merge_sample_runs(prev: &mut MatchedChunk, next_ts: &[i64], next_val: &[f64])
             }
         }
     }
-    out_ts.extend_from_slice(&prev.timestamps[i..]);
-    out_val.extend_from_slice(&prev.values[i..]);
+    out_ts.extend_from_slice(&prev_ts[i..]);
+    out_val.extend_from_slice(&prev_val[i..]);
     out_ts.extend_from_slice(&next_ts[j..]);
     out_val.extend_from_slice(&next_val[j..]);
     prev.min_ts = out_ts[0];
-    prev.timestamps = out_ts;
-    prev.values = out_val;
+    prev.max_ts = *out_ts.last().expect("merged non-empty");
+    prev.samples = ChunkSamples::Merged {
+        timestamps: out_ts,
+        values: out_val,
+    };
 }
 
 /// Checks file-level `FileMeta` bounds before opening or scanning a `.vortex` file.
@@ -548,6 +611,7 @@ async fn scan_entry(
     start_ms: i64,
     end_ms: i64,
     shard: Option<Shard>,
+    retained_batches: &mut Vec<RecordBatch>,
     out_chunks: &mut Vec<MatchedChunk>,
     union_labels: &mut BTreeSet<String>,
 ) -> crate::Result<()> {
@@ -588,8 +652,11 @@ async fn scan_entry(
         }
         let arrow = arr.execute_arrow(Some(&target_field), &mut ctx)?;
         let batch = RecordBatch::from(arrow.as_struct().clone());
+        let batch_idx = retained_batches.len();
+        let prev_chunks = out_chunks.len();
         filter_batch_rows(
             &batch,
+            batch_idx,
             &entry.hot_labels,
             matchers,
             start_ms,
@@ -598,6 +665,10 @@ async fn scan_entry(
             out_chunks,
             union_labels,
         )?;
+        // Retain only batches referenced by at least one `ChunkSamples::Slice`.
+        if out_chunks.len() > prev_chunks {
+            retained_batches.push(batch);
+        }
     }
     Ok(())
 }
@@ -645,6 +716,7 @@ fn hot_col_value<'a>(
 #[allow(clippy::too_many_arguments)]
 fn filter_batch_rows(
     batch: &RecordBatch,
+    batch_idx: usize,
     hot_labels: &[String],
     matchers: &[(String, MatchOp, String, CompiledMatcher)],
     start_ms: i64,
@@ -696,14 +768,24 @@ fn filter_batch_rows(
         Vec::new()
     };
 
+    // Pre-partition matchers once per batch to avoid per-row hot-label scans.
+    let mut name_matchers: Vec<&CompiledMatcher> = Vec::new();
+    let mut hot_matchers: Vec<(usize, &str, &CompiledMatcher)> = Vec::new();
+    let mut residual_matchers: Vec<(&str, &CompiledMatcher)> = Vec::new();
+    for (m_name, _, _, cm) in matchers {
+        if m_name == COL_NAME {
+            name_matchers.push(cm);
+        } else if let Some(idx) = hot_cols.iter().position(|c| c.name == m_name) {
+            hot_matchers.push((idx, m_name.as_str(), cm));
+        } else {
+            residual_matchers.push((m_name.as_str(), cm));
+        }
+    }
+
     let sample_inner = samples_list.values().as_struct();
     let ts_values = sample_inner
         .column(0)
         .as_primitive::<TimestampMillisecondType>()
-        .values();
-    let val_values = sample_inner
-        .column(1)
-        .as_primitive::<Float64Type>()
         .values();
     let offsets = samples_list.value_offsets();
 
@@ -722,96 +804,133 @@ fn filter_batch_rows(
         }
 
         let metric_name = names.value(r);
-        let typed_null = typed_struct.is_some_and(|t| t.is_null(r));
-
-        // Fast-check `__name__` (always) and shredded hot-label matchers (only when `typed_value`
-        // is non-null; when `typed_null` is true, hot labels may reside in `residual_val`).
-        let mut early_reject = false;
-        for (m_name, _, _, cm) in matchers {
-            if m_name == COL_NAME {
-                if !cm.matches(metric_name) {
-                    early_reject = true;
-                    break;
-                }
-            } else if !typed_null && let Some(idx) = hot_labels.iter().position(|h| h == m_name) {
-                let v = hot_col_value(&hot_cols[idx], metadata, r)?.unwrap_or("");
-                if !cm.matches(v) {
-                    early_reject = true;
-                    break;
-                }
-            }
-        }
-        if early_reject {
+        if name_matchers.iter().any(|cm| !cm.matches(metric_name)) {
             continue;
         }
 
-        // Single-pass decode of hot + residual labels for full matcher verification and output.
-        let mut row_labels: BTreeMap<String, String> = BTreeMap::new();
-        row_labels.insert(COL_NAME.to_owned(), metric_name.to_owned());
+        let typed_null = typed_struct.is_some_and(|t| t.is_null(r));
+
+        // Fast-check shredded hot-label matchers before touching the residual Variant blob.
         if !typed_null {
-            for col in &hot_cols {
-                if let Some(v) = hot_col_value(col, metadata, r)? {
-                    row_labels.insert(col.name.to_owned(), v.to_owned());
+            let mut rejected = false;
+            for &(idx, _, cm) in &hot_matchers {
+                let v = hot_col_value(&hot_cols[idx], metadata, r)?.unwrap_or("");
+                if !cm.matches(v) {
+                    rejected = true;
+                    break;
                 }
             }
-        }
-        if !residual_val.is_null(r) {
-            let v = Variant::try_new(metadata.value(r), residual_val.value(r))?;
-            if let Some(obj) = v.as_object() {
-                for (k, val) in obj.iter() {
-                    if !k.is_empty()
-                        && k != COL_NAME
-                        && let Some(s) = val.as_string()
-                        && !s.is_empty()
-                    {
-                        row_labels.insert(k.to_owned(), s.to_owned());
-                    }
-                }
+            if rejected {
+                continue;
             }
         }
 
-        // Evaluate all remaining matchers with exact Prometheus semantics (absent == "").
-        // When `typed_null` is true, hot-label matchers were not evaluated above and must run here.
-        let mut matched = true;
-        for (m_name, _, _, cm) in matchers {
-            if m_name == COL_NAME || (!typed_null && hot_labels.iter().any(|h| h == m_name)) {
+        // Parse the residual Variant object once (zero allocations) and evaluate remaining
+        // matchers via O(log k) borrowed field lookups before allocating any owned label strings.
+        let residual_variant = (!residual_val.is_null(r))
+            .then(|| Variant::try_new(metadata.value(r), residual_val.value(r)))
+            .transpose()?;
+        let residual_obj = residual_variant.as_ref().and_then(Variant::as_object);
+
+        if typed_null {
+            let mut rejected = false;
+            for &(_, m_name, cm) in &hot_matchers {
+                let v = residual_obj
+                    .as_ref()
+                    .and_then(|o| o.get(m_name))
+                    .and_then(variant_to_str)
+                    .unwrap_or("");
+                if !cm.matches(v) {
+                    rejected = true;
+                    break;
+                }
+            }
+            if rejected {
                 continue;
             }
-            let val = row_labels.get(m_name).map(String::as_str).unwrap_or("");
-            if !cm.matches(val) {
-                matched = false;
+        }
+
+        let mut residual_rejected = false;
+        for &(m_name, cm) in &residual_matchers {
+            let v = residual_obj
+                .as_ref()
+                .and_then(|o| o.get(m_name))
+                .and_then(variant_to_str)
+                .unwrap_or("");
+            if !cm.matches(v) {
+                residual_rejected = true;
                 break;
             }
         }
-        if !matched {
+        if residual_rejected {
             continue;
         }
 
+        // Slice ascending chunk timestamps to `[start_ms, end_ms]` via binary search before
+        // allocating any owned labels.
         let start = offsets[r] as usize;
         let end = offsets[r + 1] as usize;
-        let mut timestamps = Vec::with_capacity(end - start);
-        let mut values = Vec::with_capacity(end - start);
-        for i in start..end {
-            let ts = ts_values[i];
-            if ts >= start_ms && ts <= end_ms {
-                timestamps.push(ts);
-                values.push(val_values[i]);
-            }
-        }
-        if timestamps.is_empty() {
+        let row_ts = &ts_values[start..end];
+        let lo = row_ts.partition_point(|&ts| ts < start_ms);
+        let hi = row_ts.partition_point(|&ts| ts <= end_ms);
+        if lo >= hi {
             continue;
         }
 
-        for k in row_labels.keys() {
-            union_labels.insert(k.clone());
+        let mut row_labels: Vec<(String, String)> =
+            Vec::with_capacity(1 + hot_cols.len() + residual_obj.as_ref().map_or(0, |o| o.len()));
+        row_labels.push((COL_NAME.to_owned(), metric_name.to_owned()));
+        if !typed_null {
+            for col in &hot_cols {
+                if let Some(v) = hot_col_value(col, metadata, r)? {
+                    row_labels.push((col.name.to_owned(), v.to_owned()));
+                }
+            }
         }
-        let first_ts = timestamps[0];
+        if let Some(obj) = residual_obj {
+            for (k, val) in obj.iter() {
+                if !k.is_empty()
+                    && k != COL_NAME
+                    && let Some(s) = variant_to_str(val)
+                    && !s.is_empty()
+                {
+                    row_labels.push((k.to_owned(), s.to_owned()));
+                }
+            }
+        }
+
+        // Stable sort + deduplicate identical keys (last write wins) so `build_promql_batch` can
+        // merge labels with `label_names` in a single linear pass.
+        row_labels.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut w = 0usize;
+        for i in 0..row_labels.len() {
+            if w > 0 && row_labels[w - 1].0 == row_labels[i].0 {
+                row_labels.swap(w - 1, i);
+            } else {
+                if w != i {
+                    row_labels.swap(w, i);
+                }
+                w += 1;
+            }
+        }
+        row_labels.truncate(w);
+
+        for (k, _) in &row_labels {
+            if !union_labels.contains(k.as_str()) {
+                union_labels.insert(k.clone());
+            }
+        }
+
         out_chunks.push(MatchedChunk {
             series_id: sid,
-            min_ts: first_ts,
+            min_ts: row_ts[lo],
+            max_ts: row_ts[hi - 1],
             labels: row_labels,
-            timestamps,
-            values,
+            samples: ChunkSamples::Slice {
+                batch_idx,
+                start: start + lo,
+                end: start + hi,
+            },
         });
     }
 
@@ -836,14 +955,15 @@ fn build_promql_batch(
     schema: &SchemaRef,
     label_names: &[String],
     chunks: &[MatchedChunk],
+    batches: &[RecordBatch],
     block_start: i64,
     block_end: i64,
 ) -> std::result::Result<RecordBatch, arrow_schema::ArrowError> {
     let rows = chunks.len();
     let mut label_builders: Vec<StringViewBuilder> = (0..label_names.len())
-        .map(|_| StringViewBuilder::with_capacity(rows))
+        .map(|_| StringViewBuilder::with_capacity(rows).with_deduplicate_strings())
         .collect();
-    let total_samples: usize = chunks.iter().map(|c| c.timestamps.len()).sum();
+    let total_samples: usize = chunks.iter().map(|c| c.samples.len()).sum();
     let mut flat_ts = Vec::with_capacity(total_samples);
     let mut flat_val = Vec::with_capacity(total_samples);
     let mut offsets = Vec::with_capacity(rows + 1);
@@ -851,12 +971,21 @@ fn build_promql_batch(
     let mut sid_b = UInt64Builder::with_capacity(rows);
 
     for chunk in chunks {
+        // Both `label_names` and `chunk.labels` are strictly sorted by key.
+        let mut ci = 0usize;
         for (idx, name) in label_names.iter().enumerate() {
-            let val = chunk.labels.get(name).map(String::as_str).unwrap_or("");
-            label_builders[idx].append_value(val);
+            if let Some((k, v)) = chunk.labels.get(ci)
+                && k == name
+            {
+                label_builders[idx].append_value(v);
+                ci += 1;
+            } else {
+                label_builders[idx].append_value("");
+            }
         }
-        flat_ts.extend_from_slice(&chunk.timestamps);
-        flat_val.extend_from_slice(&chunk.values);
+        let (ts, vals) = chunk.samples.slices(batches);
+        flat_ts.extend_from_slice(ts);
+        flat_val.extend_from_slice(vals);
         let next_offset = i32::try_from(flat_ts.len()).map_err(|_| {
             arrow_schema::ArrowError::InvalidArgumentError(
                 "total matched samples exceed i32::MAX".to_owned(),
