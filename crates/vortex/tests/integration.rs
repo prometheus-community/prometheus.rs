@@ -981,7 +981,17 @@ mod promql_tests {
         };
         let rows = series::decode(&batches).unwrap();
         assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].timestamps(), &[240_000]);
         assert!((rows[0].values()[0] - 1.0).abs() < 1e-9);
+        assert_eq!(
+            rows[0].labels().collect::<Vec<_>>(),
+            vec![
+                ("handler", "/query"),
+                ("job", "api"),
+                ("namespace", "ns-a"),
+                ("note", "line1\nline2"),
+            ]
+        );
 
         // 2. Staleness check at t=90s: ns-b emitted STALE_NAN at 90s so only ns-a survives.
         let InstantResult::Vector(stale_batches) = engine
@@ -993,7 +1003,18 @@ mod promql_tests {
         };
         let stale_rows = series::decode(&stale_batches).unwrap();
         assert_eq!(stale_rows.len(), 1);
+        assert_eq!(stale_rows[0].timestamps(), &[90_000]);
         assert_eq!(stale_rows[0].values()[0], 90.0);
+        assert_eq!(
+            stale_rows[0].labels().collect::<Vec<_>>(),
+            vec![
+                ("__name__", "http_requests_total"),
+                ("handler", "/query"),
+                ("job", "api"),
+                ("namespace", "ns-a"),
+                ("note", "line1\nline2"),
+            ]
+        );
 
         // 3. `sum by (namespace)` range query at t=0..60s (step 30s).
         let range_batches = engine
@@ -1007,8 +1028,16 @@ mod promql_tests {
         let mut range_rows = series::decode(&range_batches).unwrap();
         range_rows.sort_by(|a, b| a.labels().cmp(b.labels()));
         assert_eq!(range_rows.len(), 2);
+        assert_eq!(
+            range_rows[0].labels().collect::<Vec<_>>(),
+            vec![("namespace", "ns-a")]
+        );
         assert_eq!(range_rows[0].timestamps(), &[0, 30_000, 60_000]);
         assert_eq!(range_rows[0].values(), &[0.0, 30.0, 60.0]);
+        assert_eq!(
+            range_rows[1].labels().collect::<Vec<_>>(),
+            vec![("namespace", "ns-b")]
+        );
         assert_eq!(range_rows[1].timestamps(), &[0, 30_000, 60_000]);
         assert_eq!(range_rows[1].values(), &[10.0, 70.0, 130.0]);
 
@@ -1057,6 +1086,290 @@ mod promql_tests {
             panic!("expected vector result");
         };
         assert!(series::decode(&empty_batches).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn promql_pruning_sentinel_pushdown_variants_and_api_validation() {
+        use arrow_schema::{DataType, Field};
+        use datafusion::prelude::SessionContext;
+        use prometheus_vortex::ByteBuffer;
+        use promql_engine::{EngineError, SelectHints, SeriesSource, Shard};
+        use promql_parser::ast::{LabelMatcher, MatchOp};
+
+        let session = default_session();
+        let cfg = SchemaConfig::default();
+
+        // Multi-metric file covering non-lexicographic `instance` pushdown, partial-null `pod`,
+        // and residual equality / absent semantics.
+        let mut b = ChunkBatchBuilder::new(cfg.clone());
+        b.push_series(
+            "http_requests_total",
+            [
+                ("namespace", "ns-a"),
+                ("instance", "10.0.0.1:8080"),
+                ("pod", "p-1"),
+                ("handler", "/query"),
+                ("note", "present"),
+            ],
+            [Sample::new(60_000, 11.0)],
+        )
+        .unwrap();
+        b.push_series(
+            "http_requests_total",
+            [
+                ("namespace", "ns-a"),
+                ("instance", "10.0.0.2:8080"),
+                ("handler", "/write"),
+            ],
+            [Sample::new(60_000, 22.0)],
+        )
+        .unwrap();
+        b.push_series(
+            "other_metric",
+            [("namespace", "ns-a"), ("instance", "10.0.0.1:8080")],
+            [Sample::new(60_000, 99.0)],
+        )
+        .unwrap();
+        let built = b.finish().unwrap();
+        let (buf, meta) = write_vortex_bytes(&session, &built, CompressionPreset::Compact)
+            .await
+            .unwrap();
+
+        // Sentinel entries backed by nonexistent paths or corrupt bytes must be pruned before I/O.
+        let missing_path = unique_test_file("must_not_be_opened.vortex");
+        let mut time_meta = meta.clone();
+        time_meta.min_ts = 500_000;
+        time_meta.max_ts = 600_000;
+
+        let mut name_meta = meta.clone();
+        name_meta.metric_names = vec!["unrelated_metric".to_owned()];
+
+        let mut hot_meta = meta.clone();
+        hot_meta.hot_label_bounds.insert(
+            "namespace".to_owned(),
+            prometheus_schema::ColumnBounds::single("ns-z"),
+        );
+
+        let mut empty_meta = meta.clone();
+        empty_meta.row_count = 0;
+
+        let valid_entry =
+            VortexFileEntry::from_buffer(buf, meta.clone(), built.batch.schema()).unwrap();
+        assert_eq!(valid_entry.meta(), &meta);
+
+        let mut source = LocalVortexSource::new(session.clone());
+        source.push(valid_entry);
+        source.push(
+            VortexFileEntry::from_path(&missing_path, time_meta, built.batch.schema()).unwrap(),
+        );
+        source.push(
+            VortexFileEntry::from_buffer(
+                ByteBuffer::from(b"not-a-vortex-file".to_vec()),
+                empty_meta,
+                built.batch.schema(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(source.entries().len(), 3);
+
+        let engine = Engine::new();
+        for (query, expected_val) in [
+            // Non-lexicographic `instance` pushdown + `__name__` filter across multi-metric file.
+            (r#"http_requests_total{instance="10.0.0.1:8080"}"#, 11.0),
+            // Partial-null `pod`: present, absent (`=""`), and `!=`.
+            (r#"http_requests_total{pod="p-1"}"#, 11.0),
+            (r#"http_requests_total{pod=""}"#, 22.0),
+            (r#"http_requests_total{pod!="p-1"}"#, 22.0),
+            // No-pushdown scan + residual equality and regex absent semantics.
+            (r#"{handler="/query"}"#, 11.0),
+            (r#"http_requests_total{note=""}"#, 22.0),
+            (r#"http_requests_total{note=~".+"}"#, 11.0),
+            (r#"http_requests_total{note=~".*",handler="/write"}"#, 22.0),
+            // Regex `__name__` rejecting non-matching rows in the same file.
+            (r#"{__name__=~"other.*"}"#, 99.0),
+        ] {
+            let InstantResult::Vector(v) = engine
+                .instant_query_async(&source, query, 60_000)
+                .await
+                .unwrap()
+            else {
+                panic!("expected vector for `{query}`");
+            };
+            let decoded = series::decode(&v).unwrap();
+            assert_eq!(decoded.len(), 1, "query `{query}`");
+            assert_eq!(decoded[0].values()[0], expected_val, "query `{query}`");
+        }
+
+        // `__name__` and hot-label out-of-bounds sentinels are skipped without opening the missing
+        // file when pruned, and fail with an I/O error when an unpruned query matches their meta.
+        let name_pruned_source = LocalVortexSource::from_entries(
+            session.clone(),
+            vec![
+                VortexFileEntry::from_path(&missing_path, name_meta, built.batch.schema()).unwrap(),
+            ],
+        );
+        let InstantResult::Vector(name_pruned_v) = engine
+            .instant_query_async(&name_pruned_source, r#"http_requests_total"#, 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("expected vector");
+        };
+        assert!(series::decode(&name_pruned_v).unwrap().is_empty());
+        assert!(
+            engine
+                .instant_query_async(&name_pruned_source, r#"unrelated_metric"#, 60_000)
+                .await
+                .is_err()
+        );
+
+        let mut hot_pruned_source = LocalVortexSource::from_entries(
+            session.clone(),
+            vec![
+                VortexFileEntry::from_path(&missing_path, hot_meta, built.batch.schema()).unwrap(),
+            ],
+        );
+        let InstantResult::Vector(pruned_v) = engine
+            .instant_query_async(
+                &hot_pruned_source,
+                r#"http_requests_total{namespace="ns-a"}"#,
+                60_000,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected vector");
+        };
+        assert!(series::decode(&pruned_v).unwrap().is_empty());
+        assert!(
+            engine
+                .instant_query_async(
+                    &hot_pruned_source,
+                    r#"http_requests_total{namespace="ns-z"}"#,
+                    60_000
+                )
+                .await
+                .is_err()
+        );
+
+        // Corrupt buffer surfaces execution error when not pruned.
+        hot_pruned_source = LocalVortexSource::from_entries(
+            session.clone(),
+            vec![
+                VortexFileEntry::from_buffer(
+                    ByteBuffer::from(b"corrupt".to_vec()),
+                    meta.clone(),
+                    built.batch.schema(),
+                )
+                .unwrap(),
+            ],
+        );
+        assert!(
+            engine
+                .instant_query_async(&hot_pruned_source, r#"http_requests_total"#, 60_000)
+                .await
+                .is_err()
+        );
+
+        // Unshredded (`hot_labels = []`) file through `LocalVortexSource`.
+        let mut b_unshredded =
+            ChunkBatchBuilder::new(SchemaConfig::new(Vec::<String>::new()).unwrap());
+        b_unshredded
+            .push_series("up", [("region", "eu-west")], [Sample::new(60_000, 7.0)])
+            .unwrap();
+        let built_u = b_unshredded.finish().unwrap();
+        let (buf_u, meta_u) = write_vortex_bytes(&session, &built_u, CompressionPreset::Compact)
+            .await
+            .unwrap();
+        let u_source = LocalVortexSource::from_entries(
+            session.clone(),
+            vec![VortexFileEntry::from_buffer(buf_u, meta_u, built_u.batch.schema()).unwrap()],
+        );
+        let InstantResult::Vector(u_v) = engine
+            .instant_query_async(&u_source, r#"up{region="eu-west"}"#, 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("expected vector");
+        };
+        let u_rows = series::decode(&u_v).unwrap();
+        assert_eq!(u_rows.len(), 1);
+        assert_eq!(u_rows[0].values()[0], 7.0);
+        assert_eq!(
+            u_rows[0].labels().collect::<Vec<_>>(),
+            vec![("__name__", "up"), ("region", "eu-west")]
+        );
+
+        // Empty `LocalVortexSource` returns empty vector cleanly.
+        let empty_source = LocalVortexSource::new(session.clone());
+        let InstantResult::Vector(ev) = engine
+            .instant_query_async(&empty_source, "up", 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("expected vector");
+        };
+        assert!(series::decode(&ev).unwrap().is_empty());
+
+        // `VortexFileEntry` rejects invalid Arrow schema and mismatched `FileMeta`.
+        let bad_schema = std::sync::Arc::new(Schema::new(vec![Field::new(
+            "only",
+            DataType::Int64,
+            false,
+        )]));
+        assert!(
+            VortexFileEntry::from_path(&missing_path, meta.clone(), bad_schema.clone()).is_err()
+        );
+        assert!(
+            VortexFileEntry::from_buffer(ByteBuffer::empty(), meta.clone(), bad_schema).is_err()
+        );
+        let mut wrong_hot = meta.clone();
+        wrong_hot.hot_labels = vec!["job".to_owned()];
+        assert!(
+            VortexFileEntry::from_buffer(ByteBuffer::empty(), wrong_hot, built.batch.schema())
+                .is_err()
+        );
+        let mut wrong_ver = meta.clone();
+        wrong_ver.schema_version = "99".to_owned();
+        assert!(
+            VortexFileEntry::from_buffer(ByteBuffer::empty(), wrong_ver, built.batch.schema())
+                .is_err()
+        );
+        let mut wrong_layout = meta.clone();
+        wrong_layout.layout = "unknown".to_owned();
+        assert!(
+            VortexFileEntry::from_buffer(ByteBuffer::empty(), wrong_layout, built.batch.schema())
+                .is_err()
+        );
+
+        // Invalid regex must surface `EngineError::Regex` (`is_user_error() == true`), including
+        // when `shard.index >= shard.count`.
+        let err = engine
+            .instant_query_async(&source, r#"http_requests_total{job=~"["}"#, 60_000)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Regex { .. }), "got {err:?}");
+        assert!(err.is_user_error());
+
+        let ctx = SessionContext::new();
+        let bad_re = [LabelMatcher {
+            op: MatchOp::RegexEqual,
+            name: "job".to_owned(),
+            value: "[".to_owned(),
+            pos_range: Default::default(),
+        }];
+        let oob_err = source
+            .select(
+                &ctx.state(),
+                &bad_re,
+                SelectHints::range(0, 60_000).with_shard(Shard::new(2, 2)),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            EngineError::from(oob_err),
+            EngineError::Regex { .. }
+        ));
     }
 
     #[tokio::test]

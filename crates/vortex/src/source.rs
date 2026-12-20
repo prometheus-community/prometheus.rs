@@ -1038,3 +1038,363 @@ fn build_promql_batch(
         ],
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use arrow_array::builder::{BinaryViewBuilder, Float64Builder, TimestampMillisecondBuilder};
+    use arrow_buffer::NullBuffer;
+    use parquet_variant::VariantBuilderExt;
+    use parquet_variant_compute::VariantArrayBuilder;
+    use prometheus_schema::{ColumnBounds, SchemaConfig, hot_variant_schema};
+
+    use super::*;
+
+    fn compile(
+        matchers: &[(&str, MatchOp, &str)],
+    ) -> Vec<(String, MatchOp, String, CompiledMatcher)> {
+        matchers
+            .iter()
+            .map(|(n, op, v)| {
+                let m = LabelMatcher {
+                    op: *op,
+                    name: (*n).to_owned(),
+                    value: (*v).to_owned(),
+                    pos_range: Default::default(),
+                };
+                (
+                    m.name.clone(),
+                    m.op,
+                    m.value.clone(),
+                    CompiledMatcher::compile(&m).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn single_row_batch(
+        schema: &SchemaRef,
+        labels_col: ArrayRef,
+        ts: i64,
+        val: f64,
+    ) -> RecordBatch {
+        let mut name_b = StringViewBuilder::new();
+        name_b.append_value("up");
+        let mut sid_b = UInt64Builder::new();
+        sid_b.append_value(42);
+        let mut min_b = TimestampMillisecondBuilder::new();
+        min_b.append_value(ts);
+        let mut max_b = TimestampMillisecondBuilder::new();
+        max_b.append_value(ts);
+
+        let mut sts_b = TimestampMillisecondBuilder::new();
+        sts_b.append_value(ts);
+        let mut sval_b = Float64Builder::new();
+        sval_b.append_value(val);
+        let sample_struct = StructArray::try_new(
+            sample_struct_fields(),
+            vec![
+                Arc::new(sts_b.finish()) as ArrayRef,
+                Arc::new(sval_b.finish()) as ArrayRef,
+            ],
+            None,
+        )
+        .unwrap();
+        let samples = ListArray::try_new(
+            Arc::new(Field::new(
+                "item",
+                DataType::Struct(sample_struct_fields()),
+                false,
+            )),
+            OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1])),
+            Arc::new(sample_struct),
+            None,
+        )
+        .unwrap();
+
+        let sub = projected_subschema(
+            schema,
+            &[
+                COL_NAME,
+                COL_SERIES_ID,
+                COL_MIN_TS,
+                COL_MAX_TS,
+                COL_LABELS,
+                COL_SAMPLES,
+            ],
+        );
+        RecordBatch::try_new(
+            sub,
+            vec![
+                Arc::new(name_b.finish()),
+                Arc::new(sid_b.finish()),
+                Arc::new(min_b.finish()),
+                Arc::new(max_b.finish()),
+                labels_col,
+                Arc::new(samples),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn filter_batch_rows_handles_typed_null_and_hot_fallback_and_corrupt_variant() {
+        let cfg = SchemaConfig::new(["namespace"]).unwrap();
+        let schema = hot_variant_schema(&cfg);
+
+        // 1. `typed_value` struct is NULL for row 0, while its child StringView holds a stale
+        // placeholder `"shadowed"` and the true unshredded labels live in `residual_val`.
+        let mut vb = VariantArrayBuilder::new(1);
+        let mut obj = vb.new_object();
+        obj.insert("namespace", "prod");
+        obj.insert("handler", "/api");
+        obj.insert("", "ignored_empty_key");
+        obj.finish();
+        let unshredded = vb.build();
+
+        let mut ph_val = BinaryViewBuilder::new();
+        ph_val.append_null();
+        let mut ph_tv = StringViewBuilder::new();
+        ph_tv.append_value("shadowed");
+        let hot_field_struct = StructArray::try_new(
+            Fields::from(vec![
+                Field::new("value", DataType::BinaryView, true),
+                Field::new("typed_value", DataType::Utf8View, true),
+            ]),
+            vec![Arc::new(ph_val.finish()), Arc::new(ph_tv.finish())],
+            None,
+        )
+        .unwrap();
+        let typed_null_struct = StructArray::try_new(
+            Fields::from(vec![Field::new(
+                "namespace",
+                hot_field_struct.data_type().clone(),
+                false,
+            )]),
+            vec![Arc::new(hot_field_struct)],
+            Some(NullBuffer::from(vec![false])),
+        )
+        .unwrap();
+        let labels_typed_null = StructArray::try_new(
+            match schema.field_with_name(COL_LABELS).unwrap().data_type() {
+                DataType::Struct(fs) => fs.clone(),
+                _ => unreachable!(),
+            },
+            vec![
+                Arc::new(unshredded.metadata_column().clone()),
+                Arc::new(unshredded.value_column().clone()),
+                Arc::new(typed_null_struct),
+            ],
+            None,
+        )
+        .unwrap();
+        let batch_null = single_row_batch(&schema, Arc::new(labels_typed_null), 1_000, 1.0);
+
+        // Positive hot matcher must match `"prod"` from residual_val (not early-reject as `""`).
+        let mut out = Vec::new();
+        let mut union = BTreeSet::new();
+        filter_batch_rows(
+            &batch_null,
+            0,
+            cfg.hot_labels(),
+            &compile(&[("namespace", MatchOp::Equal, "prod")]),
+            0,
+            2_000,
+            None,
+            &mut out,
+            &mut union,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].labels,
+            vec![
+                ("__name__".to_owned(), "up".to_owned()),
+                ("handler".to_owned(), "/api".to_owned()),
+                ("namespace".to_owned(), "prod".to_owned()),
+            ]
+        );
+
+        // Negative hot matcher must reject `"prod"` (no false positive from skipping hot check).
+        out.clear();
+        filter_batch_rows(
+            &batch_null,
+            0,
+            cfg.hot_labels(),
+            &compile(&[("namespace", MatchOp::NotEqual, "prod")]),
+            0,
+            2_000,
+            None,
+            &mut out,
+            &mut union,
+        )
+        .unwrap();
+        assert!(out.is_empty());
+
+        // Parent struct null must mask child `"shadowed"`.
+        out.clear();
+        filter_batch_rows(
+            &batch_null,
+            0,
+            cfg.hot_labels(),
+            &compile(&[("namespace", MatchOp::Equal, "shadowed")]),
+            0,
+            2_000,
+            None,
+            &mut out,
+            &mut union,
+        )
+        .unwrap();
+        assert!(out.is_empty());
+
+        // 2. Non-null `typed_value` struct where `namespace.typed_value` is null and the string
+        // lives in `namespace.value` (binary Variant fallback).
+        let mut fb_vb = VariantArrayBuilder::new(1);
+        fb_vb.append_variant(Variant::from("staging"));
+        let fb_arr = fb_vb.build();
+        let mut empty_res = BinaryViewBuilder::new();
+        empty_res.append_null();
+        let mut null_tv = StringViewBuilder::new();
+        null_tv.append_null();
+        let hot_fallback_struct = StructArray::try_new(
+            Fields::from(vec![
+                Field::new("value", DataType::BinaryView, true),
+                Field::new("typed_value", DataType::Utf8View, true),
+            ]),
+            vec![
+                Arc::new(fb_arr.value_column().clone()),
+                Arc::new(null_tv.finish()),
+            ],
+            None,
+        )
+        .unwrap();
+        let typed_fallback = StructArray::try_new(
+            Fields::from(vec![Field::new(
+                "namespace",
+                hot_fallback_struct.data_type().clone(),
+                false,
+            )]),
+            vec![Arc::new(hot_fallback_struct)],
+            None,
+        )
+        .unwrap();
+        let labels_fallback = StructArray::try_new(
+            match schema.field_with_name(COL_LABELS).unwrap().data_type() {
+                DataType::Struct(fs) => fs.clone(),
+                _ => unreachable!(),
+            },
+            vec![
+                Arc::new(fb_arr.metadata_column().clone()),
+                Arc::new(empty_res.finish()),
+                Arc::new(typed_fallback),
+            ],
+            None,
+        )
+        .unwrap();
+        let batch_fb = single_row_batch(&schema, Arc::new(labels_fallback), 1_000, 1.0);
+        out.clear();
+        filter_batch_rows(
+            &batch_fb,
+            0,
+            cfg.hot_labels(),
+            &compile(&[("namespace", MatchOp::Equal, "staging")]),
+            0,
+            2_000,
+            None,
+            &mut out,
+            &mut union,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].labels,
+            vec![
+                ("__name__".to_owned(), "up".to_owned()),
+                ("namespace".to_owned(), "staging".to_owned()),
+            ]
+        );
+
+        // 3. Corrupt residual Variant bytes propagate an error.
+        let unshredded_cfg = SchemaConfig::new(Vec::<String>::new()).unwrap();
+        let unshredded_schema = hot_variant_schema(&unshredded_cfg);
+        let mut bad_meta = BinaryViewBuilder::new();
+        bad_meta.append_value([0xffu8, 0xff]);
+        let mut bad_val = BinaryViewBuilder::new();
+        bad_val.append_value([0xffu8]);
+        let bad_labels = StructArray::try_new(
+            match unshredded_schema
+                .field_with_name(COL_LABELS)
+                .unwrap()
+                .data_type()
+            {
+                DataType::Struct(fs) => fs.clone(),
+                _ => unreachable!(),
+            },
+            vec![Arc::new(bad_meta.finish()), Arc::new(bad_val.finish())],
+            None,
+        )
+        .unwrap();
+        let bad_batch = single_row_batch(&unshredded_schema, Arc::new(bad_labels), 1_000, 1.0);
+        assert!(
+            filter_batch_rows(
+                &bad_batch,
+                0,
+                unshredded_cfg.hot_labels(),
+                &compile(&[]),
+                0,
+                2_000,
+                None,
+                &mut out,
+                &mut union,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn file_may_match_never_prunes_non_eq_empty_or_non_hot_matchers() {
+        let mut bounds = BTreeMap::new();
+        bounds.insert("namespace".to_owned(), ColumnBounds::single("ns-a"));
+        let meta = FileMeta {
+            min_ts: 1_000,
+            max_ts: 2_000,
+            row_count: 1,
+            sample_count: 1,
+            size_bytes: 64,
+            metric_names: vec!["up".to_owned()],
+            hot_label_bounds: bounds,
+            schema_version: SCHEMA_VERSION.to_owned(),
+            layout: LAYOUT_CHUNK_HOT_VARIANT_V1.to_owned(),
+            hot_labels: vec!["namespace".to_owned(), "pod".to_owned()],
+        };
+
+        // Inverted range is always pruned.
+        assert!(!file_may_match(&meta, &compile(&[]), 1_500, 1_400));
+
+        // Non-eq, empty hot value, and non-hot equality must never prune.
+        for m in [
+            vec![("namespace", MatchOp::NotEqual, "ns-a")],
+            vec![("namespace", MatchOp::RegexEqual, "ns-.*")],
+            vec![("namespace", MatchOp::RegexNotEqual, "ns-z")],
+            vec![("pod", MatchOp::Equal, "")],
+            vec![("handler", MatchOp::Equal, "/other")],
+        ] {
+            assert!(file_may_match(&meta, &compile(&m), 1_000, 2_000));
+        }
+
+        // Absent hot label with non-empty equality and out-of-bounds hot label must prune.
+        assert!(!file_may_match(
+            &meta,
+            &compile(&[("pod", MatchOp::Equal, "p-1")]),
+            1_000,
+            2_000
+        ));
+        assert!(!file_may_match(
+            &meta,
+            &compile(&[("namespace", MatchOp::Equal, "ns-z")]),
+            1_000,
+            2_000
+        ));
+    }
+}
