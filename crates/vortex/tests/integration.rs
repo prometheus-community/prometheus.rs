@@ -1374,6 +1374,9 @@ mod promql_tests {
 
     #[tokio::test]
     async fn promql_disk_backed_out_of_order_overlapping_and_sharded_select() {
+        use std::collections::BTreeSet;
+
+        use arrow_array::types::UInt64Type;
         use datafusion::physical_plan::collect;
         use datafusion::prelude::SessionContext;
         use promql_engine::{SelectHints, SeriesSource, Shard};
@@ -1382,22 +1385,35 @@ mod promql_tests {
         let session = default_session();
         let cfg = SchemaConfig::default();
 
-        // Write two on-disk `.vortex` files with overlapping timestamps and register out-of-order.
+        // Write two on-disk `.vortex` files with interleaved series (`ns-1` and `ns-2` in both)
+        // and distinct values at overlapping timestamp `20_000`, plus interleaved timestamps for
+        // `ns-2` (`[10k, 30k]` vs `[20k, 40k]`).
         let mut b_early = ChunkBatchBuilder::new(cfg.clone());
         b_early
             .push_series(
                 "up",
                 [("namespace", "ns-1"), ("pod", "p-1")],
-                [Sample::new(10_000, 1.0), Sample::new(20_000, 1.0)],
+                [Sample::new(10_000, 1.0), Sample::new(20_000, 10.0)],
             )
             .unwrap();
         b_early
             .push_series(
                 "up",
                 [("namespace", "ns-2"), ("pod", "p-2")],
-                [Sample::new(10_000, 1.0), Sample::new(20_000, 1.0)],
+                [Sample::new(10_000, 3.0), Sample::new(30_000, 5.0)],
             )
             .unwrap();
+        for i in 3..=10 {
+            let ns = format!("ns-{i}");
+            let pod = format!("p-{i}");
+            b_early
+                .push_series(
+                    "up",
+                    [("namespace", ns.as_str()), ("pod", pod.as_str())],
+                    [Sample::new(10_000, i as f64), Sample::new(20_000, i as f64)],
+                )
+                .unwrap();
+        }
         let built_early = b_early.finish().unwrap();
 
         let mut b_late = ChunkBatchBuilder::new(cfg);
@@ -1405,7 +1421,14 @@ mod promql_tests {
             .push_series(
                 "up",
                 [("namespace", "ns-1"), ("pod", "p-1")],
-                [Sample::new(20_000, 1.0), Sample::new(30_000, 2.0)],
+                [Sample::new(20_000, 99.0), Sample::new(30_000, 2.0)],
+            )
+            .unwrap();
+        b_late
+            .push_series(
+                "up",
+                [("namespace", "ns-2"), ("pod", "p-2")],
+                [Sample::new(20_000, 4.0), Sample::new(40_000, 6.0)],
             )
             .unwrap();
         let built_late = b_late.finish().unwrap();
@@ -1421,7 +1444,7 @@ mod promql_tests {
                 .await
                 .unwrap();
 
-        // Register late file first to verify cross-file chronological sorting.
+        // Register late file first to verify cross-file chronological sorting and overlap merge.
         let source = LocalVortexSource::from_entries(
             session,
             vec![
@@ -1432,19 +1455,48 @@ mod promql_tests {
         );
 
         let engine = Engine::new();
-        let InstantResult::Vector(v) = engine
-            .instant_query_async(&source, r#"up{namespace="ns-1"}"#, 30_000)
+
+        // 1. Range query verifies `early` sorted ahead of `late` (winning overlap at `20_000` with
+        // 10.0, not 99.0) and interleaved `ns-2` timestamps `[10k, 20k, 30k]` all survive.
+        let range_batches = engine
+            .range_query_async(
+                &source,
+                r#"up{namespace=~"ns-[12]"}"#,
+                &RangeQuery::new(10_000, 30_000, 10_000),
+            )
+            .await
+            .unwrap();
+        let mut range_rows = series::decode(&range_batches).unwrap();
+        range_rows.sort_by(|a, b| a.labels().cmp(b.labels()));
+        assert_eq!(range_rows.len(), 2);
+        assert_eq!(
+            range_rows[0].labels().collect::<Vec<_>>(),
+            vec![("__name__", "up"), ("namespace", "ns-1"), ("pod", "p-1")]
+        );
+        assert_eq!(range_rows[0].timestamps(), &[10_000, 20_000, 30_000]);
+        assert_eq!(range_rows[0].values(), &[1.0, 10.0, 2.0]);
+        assert_eq!(
+            range_rows[1].labels().collect::<Vec<_>>(),
+            vec![("__name__", "up"), ("namespace", "ns-2"), ("pod", "p-2")]
+        );
+        assert_eq!(range_rows[1].timestamps(), &[10_000, 20_000, 30_000]);
+        assert_eq!(range_rows[1].values(), &[3.0, 4.0, 5.0]);
+
+        // 2. Bare Matrix query over overlapping files must succeed without `SAME_LABELSET` error.
+        let InstantResult::Matrix(matrix_batches) = engine
+            .instant_query_async(&source, r#"up{namespace="ns-1"}[1m]"#, 30_000)
             .await
             .unwrap()
         else {
-            panic!("expected vector");
+            panic!("expected matrix result");
         };
-        let rows = series::decode(&v).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].values()[0], 2.0);
+        let matrix_rows = series::decode(&matrix_batches).unwrap();
+        assert_eq!(matrix_rows.len(), 1);
+        assert_eq!(matrix_rows[0].timestamps(), &[10_000, 20_000, 30_000]);
+        assert_eq!(matrix_rows[0].values(), &[1.0, 10.0, 2.0]);
 
-        // Verify `SelectHints::shard` partitions series disjointly, rejects count=0, and
-        // short-circuits index >= count.
+        // 3. Verify `SelectHints::shard` partitions all 10 series disjointly across 3 shards,
+        // validates canonical schemas, rejects count=0, and short-circuits index >= count.
         let ctx = SessionContext::new();
         let state = ctx.state();
         let matchers = [LabelMatcher {
@@ -1456,21 +1508,223 @@ mod promql_tests {
         let bad_hints = SelectHints::range(0, 40_000).with_shard(Shard::new(0, 0));
         assert!(source.select(&state, &matchers, bad_hints).await.is_err());
 
-        let oob_hints = SelectHints::range(0, 40_000).with_shard(Shard::new(2, 2));
+        let oob_hints = SelectHints::range(0, 40_000).with_shard(Shard::new(3, 3));
         let oob_plan = source.select(&state, &matchers, oob_hints).await.unwrap();
+        series::validate(oob_plan.schema().as_ref()).unwrap();
         assert!(collect(oob_plan, ctx.task_ctx()).await.unwrap().is_empty());
 
-        let mut sharded_series = 0usize;
-        for idx in 0..2 {
-            let hints = SelectHints::range(0, 40_000).with_shard(Shard::new(idx, 2));
-            let plan = source.select(&state, &matchers, hints).await.unwrap();
-            let batches = collect(plan, ctx.task_ctx()).await.unwrap();
-            sharded_series += batches.iter().map(|b| b.num_rows()).sum::<usize>();
+        let full_plan = source
+            .select(&state, &matchers, SelectHints::range(0, 40_000))
+            .await
+            .unwrap();
+        series::validate(full_plan.schema().as_ref()).unwrap();
+        let full_batches = collect(full_plan, ctx.task_ctx()).await.unwrap();
+        let mut expected_sids = BTreeSet::new();
+        for batch in &full_batches {
+            let sids = batch
+                .column_by_name(series::SERIES_ID)
+                .unwrap()
+                .as_primitive::<UInt64Type>();
+            for r in 0..batch.num_rows() {
+                expected_sids.insert(sids.value(r));
+            }
         }
-        // Overlapping chunks for ns-1 merge into one deduplicated row, plus 1 row for ns-2.
-        assert_eq!(sharded_series, 2);
+        assert_eq!(expected_sids.len(), 10);
+
+        let mut seen_sids = BTreeSet::new();
+        for idx in 0..3u64 {
+            let hints = SelectHints::range(0, 40_000).with_shard(Shard::new(idx, 3));
+            let plan = source.select(&state, &matchers, hints).await.unwrap();
+            series::validate(plan.schema().as_ref()).unwrap();
+            let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+            let mut shard_sids = BTreeSet::new();
+            for batch in &batches {
+                let sids = batch
+                    .column_by_name(series::SERIES_ID)
+                    .unwrap()
+                    .as_primitive::<UInt64Type>();
+                for r in 0..batch.num_rows() {
+                    let sid = sids.value(r);
+                    assert_eq!(sid % 3, idx);
+                    shard_sids.insert(sid);
+                }
+            }
+            assert!(seen_sids.is_disjoint(&shard_sids));
+            seen_sids.extend(shard_sids);
+        }
+        assert_eq!(seen_sids, expected_sids);
 
         let _ = tokio::fs::remove_dir_all(p_early.parent().unwrap()).await;
         let _ = tokio::fs::remove_dir_all(p_late.parent().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn promql_chunk_trimming_gap_chunks_block_edges_and_blocking_default() {
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::SessionContext;
+        use promql_engine::{SelectHints, SeriesSource};
+        use promql_parser::ast::{LabelMatcher, MatchOp};
+
+        let session = default_session();
+        let cfg = SchemaConfig::default()
+            .with_max_samples_per_chunk(Some(2))
+            .unwrap();
+        let mut b = ChunkBatchBuilder::new(cfg);
+        // Series split into 3 chunks: [0, 10k], [20k, 30k], [40k, 50k].
+        b.push_series(
+            "trimmed_metric",
+            [("namespace", "ns-1")],
+            [
+                Sample::new(0, 0.0),
+                Sample::new(10_000, 1.0),
+                Sample::new(20_000, 2.0),
+                Sample::new(30_000, 3.0),
+                Sample::new(40_000, 4.0),
+                Sample::new(50_000, 5.0),
+            ],
+        )
+        .unwrap();
+        // Gap chunk spanning [10k, 50k] with zero samples inside [20k, 40k].
+        b.push_series(
+            "trimmed_metric",
+            [("namespace", "ns-gap"), ("gap_only", "drop_me")],
+            [Sample::new(10_000, 10.0), Sample::new(50_000, 50.0)],
+        )
+        .unwrap();
+        let built = b.finish().unwrap();
+        let (buf, meta) = write_vortex_bytes(&session, &built, CompressionPreset::Compact)
+            .await
+            .unwrap();
+        let entry = VortexFileEntry::from_buffer(buf, meta, built.batch.schema()).unwrap();
+        let source = LocalVortexSource::from_entries(session, vec![entry.clone()]);
+
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let matchers = [LabelMatcher {
+            op: MatchOp::Equal,
+            name: "__name__".to_owned(),
+            value: "trimmed_metric".to_owned(),
+            pos_range: Default::default(),
+        }];
+
+        // 1. Straddling query `[20_000, 40_000]` with `window_ms = 5_000`:
+        // - chunk 0 (`[0, 10k]`) pruned, chunk 1 (`[20k, 30k]`) kept, chunk 2 (`[40k, 50k]`)
+        //   trimmed to `[40k]`, gap chunk omitted along with its `gap_only` label.
+        let plan = source
+            .select(
+                &state,
+                &matchers,
+                SelectHints::range(20_000, 40_000).with_window_ms(5_000),
+            )
+            .await
+            .unwrap();
+        series::validate(plan.schema().as_ref()).unwrap();
+        let labels_field = plan
+            .schema()
+            .field_with_name(series::LABELS)
+            .unwrap()
+            .clone();
+        if let arrow_schema::DataType::Struct(fields) = labels_field.data_type() {
+            assert!(
+                fields.find("gap_only").is_none(),
+                "gap chunk label leaked into schema"
+            );
+        } else {
+            panic!("expected struct labels");
+        }
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.num_rows(), 2);
+        let bs = batch
+            .column_by_name(series::BLOCK_START)
+            .unwrap()
+            .as_primitive::<TimestampMillisecondType>();
+        let be = batch
+            .column_by_name(series::BLOCK_END)
+            .unwrap()
+            .as_primitive::<TimestampMillisecondType>();
+        assert_eq!(bs.value(0), 25_000);
+        assert_eq!(be.value(0), 40_001);
+
+        let samples_list = batch
+            .column_by_name(series::SAMPLES)
+            .unwrap()
+            .as_list::<i32>();
+        let offsets = samples_list.value_offsets();
+        let ts_vals = samples_list
+            .values()
+            .as_struct()
+            .column(0)
+            .as_primitive::<TimestampMillisecondType>()
+            .values();
+        assert_eq!(
+            &ts_vals[offsets[0] as usize..offsets[1] as usize],
+            &[20_000, 30_000]
+        );
+        assert_eq!(
+            &ts_vals[offsets[1] as usize..offsets[2] as usize],
+            &[40_000]
+        );
+
+        // 2. When `window_ms > end_ms - start_ms`, `block_end` clamps to `block_start + 1`.
+        let clamped_plan = source
+            .select(
+                &state,
+                &matchers,
+                SelectHints::range(20_000, 25_000).with_window_ms(10_000),
+            )
+            .await
+            .unwrap();
+        series::validate(clamped_plan.schema().as_ref()).unwrap();
+        let clamped_batches = collect(clamped_plan, ctx.task_ctx()).await.unwrap();
+        let cb = &clamped_batches[0];
+        assert_eq!(
+            cb.column_by_name(series::BLOCK_START)
+                .unwrap()
+                .as_primitive::<TimestampMillisecondType>()
+                .value(0),
+            30_000
+        );
+        assert_eq!(
+            cb.column_by_name(series::BLOCK_END)
+                .unwrap()
+                .as_primitive::<TimestampMillisecondType>()
+                .value(0),
+            30_001
+        );
+
+        // 3. Inverted range (`start_ms > end_ms`) returns empty plan cleanly.
+        let inv_plan = source
+            .select(&state, &matchers, SelectHints::range(30_000, 20_000))
+            .await
+            .unwrap();
+        series::validate(inv_plan.schema().as_ref()).unwrap();
+        assert!(collect(inv_plan, ctx.task_ctx()).await.unwrap().is_empty());
+
+        // 4. `LocalVortexSource::default()` constructed outside Tokio works across multiple
+        // `Engine::blocking()` calls (each owning an independent Tokio runtime).
+        std::thread::spawn(move || {
+            let mut blocking_source = LocalVortexSource::default();
+            blocking_source.push(entry);
+            for _ in 0..2 {
+                let blocking_engine = Engine::blocking().unwrap();
+                let InstantResult::Vector(v) = blocking_engine
+                    .instant_query(
+                        &blocking_source,
+                        r#"trimmed_metric{namespace="ns-1"}"#,
+                        30_000,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected vector");
+                };
+                let rows = series::decode(&v).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].values()[0], 3.0);
+            }
+        })
+        .join()
+        .unwrap();
     }
 }
