@@ -1136,7 +1136,8 @@ mod promql_tests {
             .unwrap();
 
         // Sentinel entries backed by nonexistent paths or corrupt bytes must be pruned before I/O.
-        let missing_path = unique_test_file("must_not_be_opened.vortex");
+        let tmp_dir = TempTestDir::new();
+        let missing_path = tmp_dir.child("must_not_be_opened.vortex");
         let mut time_meta = meta.clone();
         time_meta.min_ts = 500_000;
         time_meta.max_ts = 600_000;
@@ -1433,8 +1434,9 @@ mod promql_tests {
             .unwrap();
         let built_late = b_late.finish().unwrap();
 
-        let p_early = unique_test_file("early.vortex");
-        let p_late = unique_test_file("late.vortex");
+        let tmp_dir = TempTestDir::new();
+        let p_early = tmp_dir.child("early.vortex");
+        let p_late = tmp_dir.child("late.vortex");
         let meta_early =
             write_vortex_file(&session, &p_early, &built_early, CompressionPreset::Compact)
                 .await
@@ -1553,9 +1555,6 @@ mod promql_tests {
             seen_sids.extend(shard_sids);
         }
         assert_eq!(seen_sids, expected_sids);
-
-        let _ = tokio::fs::remove_dir_all(p_early.parent().unwrap()).await;
-        let _ = tokio::fs::remove_dir_all(p_late.parent().unwrap()).await;
     }
 
     #[tokio::test]
