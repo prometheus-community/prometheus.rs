@@ -207,29 +207,34 @@ impl SeriesSource for LocalVortexSource {
         matchers: &[LabelMatcher],
         hints: SelectHints,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        if let Some(sh) = hints.shard {
-            if sh.count == 0 {
-                return Err(DataFusionError::Plan(
-                    "shard count must be greater than zero".to_owned(),
-                ));
-            }
-            if sh.index >= sh.count {
-                let empty_schema = canonical_raw_schema(&[]);
-                return Ok(
-                    MemorySourceConfig::try_new_exec(&[vec![]], empty_schema, None)?
-                        as Arc<dyn ExecutionPlan>,
-                );
-            }
+        if let Some(sh) = hints.shard
+            && sh.count == 0
+        {
+            return Err(DataFusionError::Plan(
+                "shard count must be greater than zero".to_owned(),
+            ));
         }
 
+        // Preserve `EngineError::Regex` via `DataFusionError::External` so `promql-engine`
+        // classifies invalid user regexes as user errors (HTTP 4xx) even when a shard is empty.
         let compiled: Vec<(String, MatchOp, String, CompiledMatcher)> = matchers
             .iter()
             .map(|m| {
                 CompiledMatcher::compile(m)
                     .map(|cm| (m.name.clone(), m.op, m.value.clone(), cm))
-                    .map_err(|e| DataFusionError::Plan(e.to_string()))
+                    .map_err(|e| DataFusionError::External(Box::new(e)))
             })
             .collect::<DFResult<Vec<_>>>()?;
+
+        if let Some(sh) = hints.shard
+            && sh.index >= sh.count
+        {
+            let empty_schema = canonical_raw_schema(&[]);
+            return Ok(
+                MemorySourceConfig::try_new_exec(&[vec![]], empty_schema, None)?
+                    as Arc<dyn ExecutionPlan>,
+            );
+        }
 
         // Resolve lazily when constructed via `Default` so pre-runtime and `Engine::blocking()`
         // callers inherit the active Tokio runtime handle.
