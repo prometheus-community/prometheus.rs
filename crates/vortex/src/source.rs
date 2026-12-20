@@ -14,8 +14,9 @@
 //! `promql-rs` [`SeriesSource`] implementation backed by local `.vortex` files.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::builder::{StringViewBuilder, UInt64Builder};
 use arrow_array::cast::AsArray;
@@ -49,11 +50,12 @@ use vortex::buffer::ByteBuffer;
 use vortex::dtype::{DType, Nullability};
 use vortex::expr::{Expression, and, eq, get_item, gt_eq, lit, lt_eq, root, select, variant_get};
 use vortex::extension::datetime::{TimeUnit, Timestamp, TimestampOptions};
+use vortex::file::{Footer, OpenOptionsSessionExt, VortexFile};
 use vortex::functions::variant_get::VariantPath as VxVariantPath;
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 
-use crate::{default_session, open_vortex_buffer, open_vortex_file};
+use crate::default_session;
 
 /// Storage backing for one `.vortex` file registered in [`LocalVortexSource`].
 #[derive(Debug, Clone)]
@@ -63,12 +65,26 @@ enum FileBacking {
 }
 
 /// One `.vortex` file paired with its [`FileMeta`] and validated Arrow [`SchemaRef`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VortexFileEntry {
     backing: FileBacking,
     meta: FileMeta,
     schema: SchemaRef,
     hot_labels: Vec<String>,
+    /// Lazily cached Vortex footer (runtime-agnostic so clones and `Engine::blocking()` reuse
+    /// parsed footers across runtimes without extra tail I/O).
+    cached_footer: Arc<OnceLock<Footer>>,
+}
+
+impl fmt::Debug for VortexFileEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VortexFileEntry")
+            .field("backing", &self.backing)
+            .field("meta", &self.meta)
+            .field("hot_labels", &self.hot_labels)
+            .field("footer_cached", &self.cached_footer.get().is_some())
+            .finish()
+    }
 }
 
 impl VortexFileEntry {
@@ -84,6 +100,7 @@ impl VortexFileEntry {
             meta,
             schema,
             hot_labels,
+            cached_footer: Arc::new(OnceLock::new()),
         })
     }
 
@@ -99,6 +116,7 @@ impl VortexFileEntry {
             meta,
             schema,
             hot_labels,
+            cached_footer: Arc::new(OnceLock::new()),
         })
     }
 
@@ -142,12 +160,24 @@ fn validate_entry(meta: &FileMeta, schema: &Schema) -> crate::Result<Vec<String>
 /// scans, evaluates remaining Prometheus matchers in a single pass over residual Variant blobs,
 /// and emits contiguous chronological chunks per `series_id` in `promql-rs`'s canonical 5-column
 /// Arrow shape.
-#[derive(Debug)]
 pub struct LocalVortexSource {
     /// Explicit caller-provided session, or `None` to resolve [`default_session`] lazily inside
     /// `select` once a Tokio runtime is active (required for `Engine::blocking()`).
     session: Option<VortexSession>,
     entries: Vec<VortexFileEntry>,
+    /// Cached `VortexFile::with_caching()` handles aligned with `entries`. Only populated when
+    /// `session` is `Some` so `Default` / `Engine::blocking()` callers never retain a handle tied
+    /// to an expired Tokio runtime.
+    cached_files: Vec<OnceLock<VortexFile>>,
+}
+
+impl fmt::Debug for LocalVortexSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalVortexSource")
+            .field("has_session", &self.session.is_some())
+            .field("entries", &self.entries)
+            .finish()
+    }
 }
 
 impl Default for LocalVortexSource {
@@ -155,6 +185,7 @@ impl Default for LocalVortexSource {
         Self {
             session: None,
             entries: Vec::new(),
+            cached_files: Vec::new(),
         }
     }
 }
@@ -168,6 +199,7 @@ impl LocalVortexSource {
         Self {
             session: Some(session),
             entries: Vec::new(),
+            cached_files: Vec::new(),
         }
     }
 
@@ -175,15 +207,18 @@ impl LocalVortexSource {
     ///
     /// Caller-supplied sessions must carry a live Vortex runtime handle.
     pub fn from_entries(session: VortexSession, entries: Vec<VortexFileEntry>) -> Self {
+        let cached_files = (0..entries.len()).map(|_| OnceLock::new()).collect();
         Self {
             session: Some(session),
             entries,
+            cached_files,
         }
     }
 
     /// Appends a [`VortexFileEntry`] to this source.
     pub fn push(&mut self, entry: VortexFileEntry) {
         self.entries.push(entry);
+        self.cached_files.push(OnceLock::new());
     }
 
     /// Returns all registered entries.
@@ -238,18 +273,21 @@ impl SeriesSource for LocalVortexSource {
 
         // Resolve lazily when constructed via `Default` so pre-runtime and `Engine::blocking()`
         // callers inherit the active Tokio runtime handle.
+        let has_explicit_session = self.session.is_some();
         let session = self.session.clone().unwrap_or_else(default_session);
 
         let mut matched_chunks: Vec<MatchedChunk> = Vec::new();
         let mut union_labels: BTreeSet<String> = BTreeSet::new();
 
-        for entry in &self.entries {
+        for (idx, entry) in self.entries.iter().enumerate() {
             if !file_may_match(&entry.meta, &compiled, hints.start_ms, hints.end_ms) {
                 continue;
             }
+            let cached_file = has_explicit_session.then(|| &self.cached_files[idx]);
             scan_entry(
                 &session,
                 entry,
+                cached_file,
                 &compiled,
                 hints.start_ms,
                 hints.end_ms,
@@ -472,10 +510,40 @@ fn projected_subschema(schema: &Schema, cols: &[&str]) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
+async fn open_entry(
+    session: &VortexSession,
+    entry: &VortexFileEntry,
+    cached_file: Option<&OnceLock<VortexFile>>,
+) -> crate::Result<VortexFile> {
+    if let Some(cell) = cached_file
+        && let Some(file) = cell.get()
+    {
+        return Ok(file.clone());
+    }
+
+    let mut opts = session.open_options();
+    if let Some(footer) = entry.cached_footer.get() {
+        opts = opts.with_footer(footer.clone());
+    }
+    let file = match &entry.backing {
+        FileBacking::Path(p) => opts.open_path(p).await?,
+        FileBacking::Buffer(b) => opts.open_buffer(b.clone())?,
+    };
+    let _ = entry.cached_footer.set(file.footer().clone());
+
+    if let Some(cell) = cached_file {
+        let cached = file.with_caching();
+        let _ = cell.set(cached.clone());
+        return Ok(cached);
+    }
+    Ok(file)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn scan_entry(
     session: &VortexSession,
     entry: &VortexFileEntry,
+    cached_file: Option<&OnceLock<VortexFile>>,
     matchers: &[(String, MatchOp, String, CompiledMatcher)],
     start_ms: i64,
     end_ms: i64,
@@ -483,10 +551,7 @@ async fn scan_entry(
     out_chunks: &mut Vec<MatchedChunk>,
     union_labels: &mut BTreeSet<String>,
 ) -> crate::Result<()> {
-    let file = match &entry.backing {
-        FileBacking::Path(p) => open_vortex_file(session, p).await?,
-        FileBacking::Buffer(b) => open_vortex_buffer(session, b.clone())?,
-    };
+    let file = open_entry(session, entry, cached_file).await?;
 
     // Project only the 6 active columns (omitting the nullable `histogram` column).
     const PROJ: [&str; 6] = [
