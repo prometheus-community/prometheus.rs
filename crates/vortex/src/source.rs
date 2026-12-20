@@ -160,6 +160,7 @@ fn validate_entry(meta: &FileMeta, schema: &Schema) -> crate::Result<Vec<String>
 /// scans, evaluates remaining Prometheus matchers in a single pass over residual Variant blobs,
 /// and emits contiguous chronological chunks per `series_id` in `promql-rs`'s canonical 5-column
 /// Arrow shape.
+#[derive(Default)]
 pub struct LocalVortexSource {
     /// Explicit caller-provided session, or `None` to resolve [`default_session`] lazily inside
     /// `select` once a Tokio runtime is active (required for `Engine::blocking()`).
@@ -177,16 +178,6 @@ impl fmt::Debug for LocalVortexSource {
             .field("has_session", &self.session.is_some())
             .field("entries", &self.entries)
             .finish()
-    }
-}
-
-impl Default for LocalVortexSource {
-    fn default() -> Self {
-        Self {
-            session: None,
-            entries: Vec::new(),
-            cached_files: Vec::new(),
-        }
     }
 }
 
