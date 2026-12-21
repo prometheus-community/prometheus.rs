@@ -298,8 +298,9 @@ pub trait Catalog: Send + Sync {
     async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<FileDescriptor>>;
 
     /// Atomically verifies `expected_active_inputs` are active, retires them with `retired_at_ms`,
-    /// and activates `new_outputs`. Returns [`CatalogError::Conflict`] if any expected input was
-    /// already retired or missing.
+    /// and activates `new_outputs`. All inputs and outputs must share one tenant and resolution.
+    /// Returns [`CatalogError::Conflict`] if any expected input was already retired or missing, or
+    /// [`CatalogError::InvalidInput`] if invariants are violated.
     async fn commit_compaction(&self, commit: CompactionCommit) -> Result<u64>;
 
     /// Returns retired file tombstones from the synced snapshot for garbage collection.
