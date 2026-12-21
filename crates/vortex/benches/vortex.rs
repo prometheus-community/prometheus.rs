@@ -203,6 +203,7 @@ fn main() {
                         .expect("query");
                     black_box(res);
                 }
+                b.set_bytes(src.entries()[0].meta().size_bytes);
             });
         }
     }
