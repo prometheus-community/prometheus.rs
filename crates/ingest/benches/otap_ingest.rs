@@ -13,6 +13,14 @@
 
 //! Benchmarks comparing zero-protobuf OTAP Arrow normalization against Remote Write 2.0 decoding.
 //!
+//! `protocol=otap`, `protocol=otap_delta`, and `protocol=otap_quasidelta` measure in-memory
+//! Arrow normalization (matching in-process `prometheus/scrape.rs` or post-IPC pipelines).
+//! When compiled with `--all-features`, `protocol=otap_ipc` additionally includes Arrow Flight
+//! `FlightData` IPC frame decoding for an end-to-end wire-to-Arrow comparison alongside
+//! `rw2_protobuf`, `rw2_snappy`, and `rw2_zstd`. Every benchmark uses the uncompressed RW 2.0
+//! payload byte length for `b.set_bytes` so `MB/s` throughput is directly comparable across
+//! protocols for the same metric dataset.
+//!
 //! Recommended CLI invocation:
 //! ```sh
 //! mise run bench -p prometheus-ingest --bench otap_ingest -- -- \
@@ -49,6 +57,13 @@ const NAMESPACES: [&str; 2] = ["prod-us", "prod-eu"];
 const METHODS: [&str; 3] = ["GET", "POST", "PUT"];
 const STATUSES: [&str; 3] = ["200", "201", "500"];
 const REPLICAS: [&str; 2] = ["ha-0", "ha-1"];
+
+#[derive(Clone, Copy)]
+enum OtapLayout {
+    Plain,
+    Delta,
+    QuasiDelta,
+}
 
 fn push_varint(buf: &mut Vec<u8>, mut val: u64) {
     while val >= 0x80 {
@@ -176,17 +191,21 @@ fn delta_encode_u32(values: &[u32]) -> Vec<u32> {
 fn build_otap_batch(
     num_series: usize,
     samples_per_series: usize,
-    delta_ids: bool,
+    layout: OtapLayout,
 ) -> OtapMetricBatch {
     let plain = HashMap::from([("encoding".to_owned(), "plain".to_owned())]);
-    let id_meta = if delta_ids {
-        HashMap::from([("encoding".to_owned(), "delta".to_owned())])
+    let delta = HashMap::from([("encoding".to_owned(), "delta".to_owned())]);
+    let quasidelta = HashMap::from([("encoding".to_owned(), "quasidelta".to_owned())]);
+
+    let use_delta_ids = !matches!(layout, OtapLayout::Plain);
+    let id_meta = if use_delta_ids {
+        delta.clone()
     } else {
         plain.clone()
     };
 
     let raw_metric_ids: Vec<u16> = (0..METRICS.len() as u16).collect();
-    let metric_ids = if delta_ids {
+    let metric_ids = if use_delta_ids {
         delta_encode_u16(&raw_metric_ids)
     } else {
         raw_metric_ids
@@ -241,9 +260,7 @@ fn build_otap_batch(
     let replica_ids: Vec<u16> = REPLICAS.iter().map(|s| intern_val(s)).collect();
     let status_ids: Vec<u16> = STATUSES.iter().map(|s| intern_val(s)).collect();
 
-    let mut attr_pids = Vec::with_capacity(total_points * 6);
-    let mut attr_keys = Vec::with_capacity(total_points * 6);
-    let mut attr_vals = Vec::with_capacity(total_points * 6);
+    let mut attr_rows: Vec<(u32, u8, u16)> = Vec::with_capacity(total_points * 6);
 
     let mut next_dp_id = 0u32;
     for i in 0..num_series {
@@ -265,19 +282,17 @@ fn build_otap_batch(
             dp_ts.push((1_700_000_000_000i64 + (s as i64) * 15_000) * 1_000_000);
             dp_vals.push((i as f64) * 1.25 + (s as f64));
             for (k, v) in attrs {
-                attr_pids.push(dp_id);
-                attr_keys.push(k);
-                attr_vals.push(v);
+                attr_rows.push((dp_id, k, v));
             }
         }
     }
 
-    let dp_id_arr = if delta_ids {
+    let dp_id_arr = if use_delta_ids {
         delta_encode_u32(&dp_ids)
     } else {
         dp_ids
     };
-    let dp_pid_arr = if delta_ids {
+    let dp_pid_arr = if use_delta_ids {
         delta_encode_u16(&dp_pids)
     } else {
         dp_pids
@@ -286,7 +301,7 @@ fn build_otap_batch(
     let dp = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
             Field::new("id", DataType::UInt32, false).with_metadata(id_meta.clone()),
-            Field::new("parent_id", DataType::UInt16, false).with_metadata(id_meta.clone()),
+            Field::new("parent_id", DataType::UInt16, false).with_metadata(id_meta),
             Field::new(
                 "time_unix_nano",
                 DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
@@ -303,6 +318,40 @@ fn build_otap_batch(
     )
     .unwrap();
 
+    let (attr_pid_arr, attr_keys, attr_vals, attr_pid_meta) = match layout {
+        OtapLayout::Plain => {
+            let pids: Vec<u32> = attr_rows.iter().map(|r| r.0).collect();
+            let ks: Vec<u8> = attr_rows.iter().map(|r| r.1).collect();
+            let vs: Vec<u16> = attr_rows.iter().map(|r| r.2).collect();
+            (pids, ks, vs, plain)
+        }
+        OtapLayout::Delta => {
+            let pids = delta_encode_u32(&attr_rows.iter().map(|r| r.0).collect::<Vec<_>>());
+            let ks: Vec<u8> = attr_rows.iter().map(|r| r.1).collect();
+            let vs: Vec<u16> = attr_rows.iter().map(|r| r.2).collect();
+            (pids, ks, vs, delta)
+        }
+        OtapLayout::QuasiDelta => {
+            // Sort by (key, value, parent_id) and quasi-delta encode parent_id matching otel-arrow.
+            attr_rows.sort_by_key(|&(pid, k, v)| (k, v, pid));
+            let mut pids = Vec::with_capacity(attr_rows.len());
+            let mut ks = Vec::with_capacity(attr_rows.len());
+            let mut vs = Vec::with_capacity(attr_rows.len());
+            for (idx, &(pid, k, v)) in attr_rows.iter().enumerate() {
+                let encoded_pid =
+                    if idx > 0 && attr_rows[idx - 1].1 == k && attr_rows[idx - 1].2 == v {
+                        pid.wrapping_sub(attr_rows[idx - 1].0)
+                    } else {
+                        pid
+                    };
+                pids.push(encoded_pid);
+                ks.push(k);
+                vs.push(v);
+            }
+            (pids, ks, vs, quasidelta)
+        }
+    };
+
     let key_dict = DictionaryArray::<UInt8Type>::try_new(
         UInt8Array::from(attr_keys),
         Arc::new(StringArray::from(key_dict_vals)),
@@ -313,15 +362,10 @@ fn build_otap_batch(
         Arc::new(StringArray::from(val_dict_vals)),
     )
     .unwrap();
-    let attr_len = attr_pids.len();
-    let attr_pid_arr = if delta_ids {
-        delta_encode_u32(&attr_pids)
-    } else {
-        attr_pids
-    };
+    let attr_len = attr_pid_arr.len();
     let dp_attrs = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
-            Field::new("parent_id", DataType::UInt32, false).with_metadata(id_meta),
+            Field::new("parent_id", DataType::UInt32, false).with_metadata(attr_pid_meta),
             Field::new("key", key_dict.data_type().clone(), false),
             Field::new("type", DataType::UInt8, false),
             Field::new("str", val_dict.data_type().clone(), true),
@@ -345,8 +389,11 @@ fn main() {
     let mut suite = Suite::from_env("prometheus-ingest").with_alloc(&ALLOC);
 
     for &(num_series, samples_per_series) in &[(100usize, 1usize), (1_000, 1), (1_000, 4)] {
-        let otap_plain = build_otap_batch(num_series, samples_per_series, false);
-        let otap_delta = build_otap_batch(num_series, samples_per_series, true);
+        let total_samples = (num_series * samples_per_series) as u64;
+        let otap_plain = build_otap_batch(num_series, samples_per_series, OtapLayout::Plain);
+        let otap_delta = build_otap_batch(num_series, samples_per_series, OtapLayout::Delta);
+        let otap_quasidelta =
+            build_otap_batch(num_series, samples_per_series, OtapLayout::QuasiDelta);
         let raw_rw2 = build_rw2_payload(num_series, samples_per_series);
         let raw_rw2_len = raw_rw2.len() as u64;
         let rw2_snappy = snap::raw::Encoder::new().compress_vec(&raw_rw2).unwrap();
@@ -355,7 +402,14 @@ fn main() {
             ruzstd::encoding::CompressionLevel::Fastest,
         );
 
-        for (proto, otap) in [("otap", otap_plain), ("otap_delta", otap_delta)] {
+        #[cfg(feature = "flight")]
+        let otap_ipc_frames = prometheus_ingest::encode_otap_flight_data(&otap_plain).unwrap();
+
+        for (proto, otap) in [
+            ("otap", otap_plain),
+            ("otap_delta", otap_delta),
+            ("otap_quasidelta", otap_quasidelta),
+        ] {
             let bench_name = format!(
                 "IngestNormalize/protocol={proto}/series={num_series}/samples_per_series={samples_per_series}"
             );
@@ -368,13 +422,53 @@ fn main() {
                     )
                     .unwrap();
                 let mut normalizer = OtapNormalizer::new(cfg);
-                // Warm reusable buffers once so timed iterations measure steady-state cost.
-                black_box(normalizer.normalize(black_box(&otap)).unwrap());
+                // Warm reusable buffers once and verify sample counts match across protocols.
+                let warm = normalizer.normalize(black_box(&otap)).unwrap();
+                assert_eq!(warm.stats.written_samples, total_samples);
+                black_box(warm);
                 b.set_bytes(raw_rw2_len);
                 b.report_allocs();
                 b.reset_timer();
                 while b.keep_running() {
                     let out = normalizer.normalize(black_box(&otap)).unwrap();
+                    black_box(out);
+                }
+            });
+        }
+
+        #[cfg(feature = "flight")]
+        {
+            let ipc_name = format!(
+                "IngestNormalize/protocol=otap_ipc/series={num_series}/samples_per_series={samples_per_series}"
+            );
+            suite = suite.bench(&ipc_name, move |b| {
+                let cfg = OtapConfig::default()
+                    .with_ingest(
+                        IngestConfig::default()
+                            .with_replica_labels(["replica"])
+                            .unwrap(),
+                    )
+                    .unwrap();
+                let max_bytes = cfg.max_batch_bytes();
+                let mut normalizer = OtapNormalizer::new(cfg);
+                let decoded = prometheus_ingest::decode_otap_flight_data(
+                    black_box(&otap_ipc_frames),
+                    max_bytes,
+                )
+                .unwrap();
+                let warm = normalizer.normalize(&decoded).unwrap();
+                assert_eq!(warm.stats.written_samples, total_samples);
+                black_box(warm);
+                b.set_bytes(raw_rw2_len);
+                b.report_allocs();
+                b.reset_timer();
+                while b.keep_running() {
+                    let decoded = prometheus_ingest::decode_otap_flight_data(
+                        black_box(&otap_ipc_frames),
+                        max_bytes,
+                    )
+                    .unwrap();
+                    let out = normalizer.normalize(&decoded).unwrap();
                     black_box(out);
                 }
             });
@@ -390,7 +484,9 @@ fn main() {
                     .unwrap(),
             );
             let mut decoder = Rw2Decoder::new(cfg);
-            black_box(decoder.decode_protobuf(black_box(&raw_rw2)).unwrap());
+            let warm = decoder.decode_protobuf(black_box(&raw_rw2)).unwrap();
+            assert_eq!(warm.stats.written_samples, total_samples);
+            black_box(warm);
             b.set_bytes(raw_rw2_len);
             b.report_allocs();
             b.reset_timer();
@@ -414,7 +510,9 @@ fn main() {
                         .unwrap(),
                 );
                 let mut decoder = Rw2Decoder::new(cfg);
-                black_box(decoder.decode_compressed(enc, black_box(&payload)).unwrap());
+                let warm = decoder.decode_compressed(enc, black_box(&payload)).unwrap();
+                assert_eq!(warm.stats.written_samples, total_samples);
+                black_box(warm);
                 b.set_bytes(raw_rw2_len);
                 b.report_allocs();
                 b.reset_timer();
