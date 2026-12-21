@@ -14,6 +14,9 @@
 //! Arrow Flight `do_put` server handler for streaming OTAP metric batches.
 //!
 //! Enabled via the optional `flight` feature so core builds without gRPC stay lean.
+//! Uses standard Arrow Flight `do_put` IPC framing (`FlightDescriptor::cmd` or `otap.payload_type`
+//! schema metadata to identify each [`OtapPayloadType`], and [`OTAP_FLUSH_APP_METADATA`] to delimit
+//! multi-batch flushes on one stream) rather than `otel-arrow`'s protobuf `BatchArrowRecords` RPC.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -320,10 +323,33 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
                             let flush_requested =
                                 msg.app_metadata.as_ref() == OTAP_FLUSH_APP_METADATA;
 
-                            if !msg.data_header.is_empty() {
+                            if msg.data_header.is_empty() {
+                                if !msg.data_body.is_empty() {
+                                    st.done = true;
+                                    return Some((
+                                        Err(Status::invalid_argument(
+                                            "FlightData frame with empty data_header cannot carry non-empty data_body"
+                                                .to_owned(),
+                                        )),
+                                        st,
+                                    ));
+                                }
+                            } else {
                                 match is_schema_flight_message(&msg) {
                                     Ok(true) => match ActiveTableDecoder::from_schema_msg(&msg) {
-                                        Ok(dec) => st.active = Some(dec),
+                                        Ok(dec) => {
+                                            if st.pending_batch.has_table(dec.payload_type) {
+                                                st.done = true;
+                                                return Some((
+                                                    Err(Status::invalid_argument(format!(
+                                                        "duplicate OTAP table {:?} received before flush",
+                                                        dec.payload_type
+                                                    ))),
+                                                    st,
+                                                ));
+                                            }
+                                            st.active = Some(dec);
+                                        }
                                         Err(e) => {
                                             st.done = true;
                                             return Some((Err(e.grpc_status()), st));
@@ -342,6 +368,16 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
                                         };
                                         match dec.decode_message(&msg) {
                                             Ok(Some(batch)) => {
+                                                if st.pending_batch.has_table(dec.payload_type) {
+                                                    st.done = true;
+                                                    return Some((
+                                                        Err(Status::invalid_argument(format!(
+                                                            "duplicate OTAP table {:?} received before flush",
+                                                            dec.payload_type
+                                                        ))),
+                                                        st,
+                                                    ));
+                                                }
                                                 st.pending_batch.set_table(dec.payload_type, batch);
                                             }
                                             Ok(None) => {}
