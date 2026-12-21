@@ -13,7 +13,8 @@
 
 //! `promql-rs` [`SeriesSource`] implementation backed by local `.vortex` files.
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -426,62 +427,70 @@ fn merge_overlapping_chunks(chunks: &mut Vec<MatchedChunk>, batches: &[RecordBat
     }
 
     let mut merged: Vec<MatchedChunk> = Vec::with_capacity(chunks.len());
-    for chunk in chunks.drain(..) {
-        if let Some(prev) = merged.last_mut()
-            && prev.series_id == chunk.series_id
-            && prev.max_ts >= chunk.min_ts
+    let mut iter = chunks.drain(..).peekable();
+    let mut run: Vec<MatchedChunk> = Vec::new();
+    while let Some(first) = iter.next() {
+        let sid = first.series_id;
+        let mut run_max = first.max_ts;
+        run.clear();
+        run.push(first);
+        while let Some(next) = iter.peek()
+            && next.series_id == sid
+            && run_max >= next.min_ts
         {
-            let (next_ts, next_val) = chunk.samples.slices(batches);
-            merge_sample_runs(prev, batches, next_ts, next_val);
-            continue;
+            run_max = run_max.max(next.max_ts);
+            run.push(iter.next().expect("peeked"));
         }
-        merged.push(chunk);
+        if run.len() == 1 {
+            merged.push(run.pop().expect("single chunk run"));
+        } else {
+            merged.push(kway_merge_run(&mut run, batches));
+        }
     }
+    drop(iter);
     *chunks = merged;
 }
 
-/// Two-pointer sorted merge of `(next_ts, next_val)` into `prev`, keeping `prev`'s value on equal
-/// timestamps (first-chunk-wins).
-fn merge_sample_runs(
-    prev: &mut MatchedChunk,
-    batches: &[RecordBatch],
-    next_ts: &[i64],
-    next_val: &[f64],
-) {
-    let (prev_ts, prev_val) = prev.samples.slices(batches);
-    let mut out_ts = Vec::with_capacity(prev_ts.len() + next_ts.len());
-    let mut out_val = Vec::with_capacity(prev_val.len() + next_val.len());
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < prev_ts.len() && j < next_ts.len() {
-        match prev_ts[i].cmp(&next_ts[j]) {
-            std::cmp::Ordering::Less => {
-                out_ts.push(prev_ts[i]);
-                out_val.push(prev_val[i]);
-                i += 1;
+/// Merges one maximal overlapping run of chunks for a single `series_id` in a single `O(N log K)`
+/// pass, allocating once and keeping the earliest chunk's value on duplicate timestamps.
+fn kway_merge_run(run: &mut Vec<MatchedChunk>, batches: &[RecordBatch]) -> MatchedChunk {
+    let total_samples: usize = run.iter().map(|c| c.samples.len()).sum();
+    let mut out_ts = Vec::with_capacity(total_samples);
+    let mut out_val = Vec::with_capacity(total_samples);
+
+    {
+        let slices: Vec<(&[i64], &[f64])> = run.iter().map(|c| c.samples.slices(batches)).collect();
+        let mut heap: BinaryHeap<Reverse<(i64, usize, usize)>> =
+            BinaryHeap::with_capacity(slices.len());
+        for (run_pos, (ts, _)) in slices.iter().enumerate() {
+            if !ts.is_empty() {
+                heap.push(Reverse((ts[0], run_pos, 0)));
             }
-            std::cmp::Ordering::Equal => {
-                out_ts.push(prev_ts[i]);
-                out_val.push(prev_val[i]);
-                i += 1;
-                j += 1;
+        }
+        let mut last_ts: Option<i64> = None;
+        while let Some(Reverse((ts, run_pos, sample_idx))) = heap.pop() {
+            let (ts_slice, val_slice) = slices[run_pos];
+            if last_ts != Some(ts) {
+                out_ts.push(ts);
+                out_val.push(val_slice[sample_idx]);
+                last_ts = Some(ts);
             }
-            std::cmp::Ordering::Greater => {
-                out_ts.push(next_ts[j]);
-                out_val.push(next_val[j]);
-                j += 1;
+            let next_idx = sample_idx + 1;
+            if next_idx < ts_slice.len() {
+                heap.push(Reverse((ts_slice[next_idx], run_pos, next_idx)));
             }
         }
     }
-    out_ts.extend_from_slice(&prev_ts[i..]);
-    out_val.extend_from_slice(&prev_val[i..]);
-    out_ts.extend_from_slice(&next_ts[j..]);
-    out_val.extend_from_slice(&next_val[j..]);
-    prev.min_ts = out_ts[0];
-    prev.max_ts = *out_ts.last().expect("merged non-empty");
-    prev.samples = ChunkSamples::Merged {
+
+    let mut winner = run.swap_remove(0);
+    run.clear();
+    winner.min_ts = out_ts[0];
+    winner.max_ts = *out_ts.last().expect("merged non-empty");
+    winner.samples = ChunkSamples::Merged {
         timestamps: out_ts,
         values: out_val,
     };
+    winner
 }
 
 /// Checks file-level `FileMeta` bounds before opening or scanning a `.vortex` file.
@@ -1439,5 +1448,59 @@ mod tests {
             1_000,
             2_000
         ));
+    }
+
+    #[test]
+    fn merge_overlapping_chunks_handles_staggered_chain_and_disjoint_runs() {
+        use prometheus_schema::{STALE_NAN, STALE_NAN_BITS};
+
+        let make_chunk = |series_id: u64, samples: &[(i64, f64)]| MatchedChunk {
+            series_id,
+            min_ts: samples[0].0,
+            max_ts: samples.last().unwrap().0,
+            labels: vec![("__name__".to_owned(), "up".to_owned())],
+            samples: ChunkSamples::Merged {
+                timestamps: samples.iter().map(|(t, _)| *t).collect(),
+                values: samples.iter().map(|(_, v)| *v).collect(),
+            },
+        };
+
+        let mut chunks = Vec::new();
+        // Disjoint prefix chunk on series 1.
+        chunks.push(make_chunk(1, &[(0, 0.0)]));
+        // Chain of 64 staggered chunks overlapping at every boundary: [10, 20], [20, 30], ...
+        for k in 0..64i64 {
+            let t0 = 10 + k * 10;
+            let v0 = if k == 5 { STALE_NAN } else { (k * 100) as f64 };
+            chunks.push(make_chunk(1, &[(t0, v0), (t0 + 10, (k * 100 + 1) as f64)]));
+        }
+        // Disjoint suffix chunk on series 1 and separate series 2.
+        chunks.push(make_chunk(1, &[(10_000, 9.0)]));
+        chunks.push(make_chunk(2, &[(10, 42.0), (20, 43.0)]));
+
+        merge_overlapping_chunks(&mut chunks, &[]);
+        assert_eq!(chunks.len(), 4);
+        assert_eq!((chunks[0].min_ts, chunks[0].max_ts), (0, 0));
+        assert_eq!((chunks[1].min_ts, chunks[1].max_ts), (10, 650));
+        let (ts, vals) = chunks[1].samples.slices(&[]);
+        let expected_ts: Vec<i64> = (0..=64).map(|k| 10 + k * 10).collect();
+        assert_eq!(ts, expected_ts.as_slice());
+        assert_eq!(vals[0], 0.0);
+        // Boundary `t = 60` appeared in chunk k=4 (as 401.0) and chunk k=5 (as STALE_NAN); k=4 wins.
+        assert_eq!(vals[5], 401.0);
+        assert_eq!(vals[64], 6301.0);
+        assert_eq!((chunks[2].min_ts, chunks[2].max_ts), (10_000, 10_000));
+        assert_eq!(chunks[3].series_id, 2);
+
+        // Verify exact STALE_NAN bits survive when the winning chunk carries STALE_NAN.
+        let mut stale = vec![
+            make_chunk(1, &[(10, STALE_NAN), (20, 2.0)]),
+            make_chunk(1, &[(10, 99.0), (30, 3.0)]),
+        ];
+        merge_overlapping_chunks(&mut stale, &[]);
+        assert_eq!(stale.len(), 1);
+        let (_, svals) = stale[0].samples.slices(&[]);
+        assert_eq!(svals[0].to_bits(), STALE_NAN_BITS);
+        assert_eq!((svals[1], svals[2]), (2.0, 3.0));
     }
 }
