@@ -16,7 +16,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
@@ -33,8 +35,8 @@ use prometheus_ingest::{
     encode_otap_flight_data,
 };
 use prometheus_router::{
-    HttpState, Peer, RendezvousRouter, Router, ShardByLabels, ShardKey, ShardRouter,
-    StaticDiscovery, http_router, otap_flight_service,
+    FlightForwarder, HttpState, Peer, RendezvousRouter, Router, RouterError, ShardByLabels,
+    ShardKey, ShardRouter, StaticDiscovery, http_router, otap_flight_service,
 };
 use prometheus_schema::{COL_LABELS, COL_NAME, COL_SERIES_ID};
 use tonic::transport::{Endpoint, Server};
@@ -52,6 +54,7 @@ struct ReceivedBatch {
 struct MockIngester {
     received: Mutex<Vec<ReceivedBatch>>,
     fail_mode: Mutex<Option<fn() -> IngestError>>,
+    hang: AtomicBool,
 }
 
 impl MockIngester {
@@ -59,7 +62,12 @@ impl MockIngester {
         Self {
             received: Mutex::new(Vec::new()),
             fail_mode: Mutex::new(None),
+            hang: AtomicBool::new(false),
         }
+    }
+
+    fn set_hang(&self, hang: bool) {
+        self.hang.store(hang, Ordering::Release);
     }
 
     fn set_fail(&self, f: Option<fn() -> IngestError>) {
@@ -116,6 +124,9 @@ impl CanonicalBatchSink for MockIngester {
         batch: CanonicalBatch,
     ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>> {
         Box::pin(async move {
+            if self.hang.load(Ordering::Acquire) {
+                std::future::pending::<()>().await;
+            }
             if let Some(f) = *self.fail_mode.lock().unwrap() {
                 return Err(f());
             }
@@ -886,4 +897,35 @@ async fn otap_flight_honors_x_scope_orgid_metadata_and_rejects_invalid_values() 
     h0.abort();
     h1.abort();
     h2.abort();
+}
+
+#[tokio::test]
+async fn forwarder_times_out_when_ingester_sink_hangs_after_response_headers() {
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    ing0.set_hang(true);
+
+    let forwarder = Arc::new(FlightForwarder::new(Duration::from_millis(150)));
+    let router = Arc::new(Router::with_components(
+        Arc::new(StaticDiscovery::new(vec![p0])),
+        Arc::new(RendezvousRouter),
+        forwarder,
+        ShardByLabels::default(),
+    ));
+    let body = encode_rw2_snappy(&[("up", "api", "pod-1", &[(1_000, 1.0)])]);
+    let mut decoder = prometheus_ingest::Rw2Decoder::new(Rw2Config::default());
+    let decoded = decoder
+        .decode_http(RW2_CONTENT_TYPE, ["snappy"], &body)
+        .unwrap();
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        router.route_batch("prod", &decoded.batch),
+    )
+    .await
+    .expect("route_batch hung past end-to-end forward timeout")
+    .unwrap_err();
+    assert!(matches!(err, RouterError::PartialFailure { .. }));
+    assert_eq!(err.http_status_code(), 503);
+
+    h0.abort();
 }

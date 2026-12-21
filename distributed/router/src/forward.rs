@@ -29,6 +29,12 @@ use crate::Peer;
 /// Default connect and per-request timeout for Arrow Flight forwarding to `prom-ingester`.
 pub const DEFAULT_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default interval between HTTP/2 keepalive pings on pooled ingester channels.
+const DEFAULT_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default timeout waiting for an HTTP/2 keepalive acknowledgment before treating a peer as dead.
+const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Async transport seam sending one partitioned canonical `chunk_hot_variant_v1` batch to a peer.
 pub trait ShardForwarder: Send + Sync {
     /// Forwards `batch` belonging to `tenant_id` to `peer` and returns the acknowledged written
@@ -75,7 +81,10 @@ impl FlightForwarder {
                 IngestError::InvalidConfig(format!("invalid peer endpoint {endpoint:?}: {e}"))
             })?
             .connect_timeout(self.timeout)
-            .timeout(self.timeout);
+            .timeout(self.timeout)
+            .http2_keep_alive_interval(DEFAULT_HTTP2_KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(DEFAULT_HTTP2_KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true);
         let ch = ep.connect().await.map_err(|e| {
             IngestError::Unavailable(format!("failed to connect to ingester {endpoint}: {e}"))
         })?;
@@ -99,7 +108,22 @@ impl ShardForwarder for FlightForwarder {
         Box::pin(async move {
             let channel = self.channel(&peer.endpoint).await?;
             let mut client = FlightServiceClient::new(channel);
-            match send_canonical_batch(&mut client, tenant_id, &batch).await {
+            // `Endpoint::timeout` only bounds waiting for initial response headers, whereas
+            // `CanonicalFlightService::do_put` returns headers immediately and runs ingestion while
+            // the client drains the ack stream. Wrap the whole call to bound stuck ingesters.
+            let res = match tokio::time::timeout(
+                self.timeout,
+                send_canonical_batch(&mut client, tenant_id, &batch),
+            )
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_) => Err(IngestError::Unavailable(format!(
+                    "forwarding to ingester {} ({}) timed out after {:?}",
+                    peer.id, peer.endpoint, self.timeout
+                ))),
+            };
+            match res {
                 Ok(written) => Ok(written),
                 Err(err) => {
                     // Evict broken transport channels so subsequent writes reconnect cleanly.
