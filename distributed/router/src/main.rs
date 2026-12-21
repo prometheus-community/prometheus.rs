@@ -30,6 +30,7 @@ use tonic::transport::Server as TonicServer;
 const DEFAULT_WEB_LISTEN: &str = "0.0.0.0:9090";
 const DEFAULT_FLIGHT_LISTEN: &str = "0.0.0.0:9095";
 const DEFAULT_DNS_POLL_SECS: u64 = 10;
+const DEFAULT_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(15);
 
 const USAGE: &str = "\
 usage: prom-router [flags]
@@ -292,7 +293,14 @@ async fn run(cli: CliConfig) -> Result<(), String> {
     }
 
     let flight_server = flight.map(|(listener, _, svc)| (listener, svc));
-    let res = serve_servers(http_listener, http_state, flight_server, shutdown_signal()).await;
+    let res = serve_servers(
+        http_listener,
+        http_state,
+        flight_server,
+        shutdown_signal(),
+        DEFAULT_SHUTDOWN_GRACE_PERIOD,
+    )
+    .await;
     if let Some(poller) = dns_poller {
         poller.abort();
     }
@@ -354,6 +362,22 @@ fn format_join_result<E: std::fmt::Display>(
     }
 }
 
+async fn drain_task<E: std::fmt::Display>(
+    name: &str,
+    handle: tokio::task::JoinHandle<Result<(), E>>,
+    deadline: tokio::time::Instant,
+) -> Option<String> {
+    let abort_handle = handle.abort_handle();
+    match tokio::time::timeout_at(deadline, handle).await {
+        Ok(res) => format_join_result(name, res),
+        Err(_) => {
+            eprintln!("prom-router {name} drain timed out; aborting remaining connections");
+            abort_handle.abort();
+            None
+        }
+    }
+}
+
 async fn serve_servers(
     http_listener: tokio::net::TcpListener,
     http_state: Arc<HttpState>,
@@ -362,6 +386,7 @@ async fn serve_servers(
         FlightServiceServer<RouterOtapFlightService>,
     )>,
     shutdown: impl std::future::Future<Output = ()> + Send,
+    grace_period: Duration,
 ) -> Result<(), String> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let http_state_for_serve = Arc::clone(&http_state);
@@ -404,14 +429,25 @@ async fn serve_servers(
 
     http_state.set_stopping();
     let _ = shutdown_tx.send(true);
-    if let Some(h) = http_handle
-        && let Some(err) = format_join_result("HTTP server", h.await)
-    {
+    let deadline = tokio::time::Instant::now() + grace_period;
+    let (http_err, flight_err) = tokio::join!(
+        async {
+            match http_handle {
+                Some(h) => drain_task("HTTP server", h, deadline).await,
+                None => None,
+            }
+        },
+        async {
+            match flight_handle {
+                Some(h) => drain_task("Flight server", h, deadline).await,
+                None => None,
+            }
+        },
+    );
+    if let Some(err) = http_err {
         first_error.get_or_insert(err);
     }
-    if let Some(h) = flight_handle
-        && let Some(err) = format_join_result("Flight server", h.await)
-    {
+    if let Some(err) = flight_err {
         first_error.get_or_insert(err);
     }
 
@@ -522,5 +558,49 @@ mod tests {
             err.contains("binding Flight"),
             "expected Flight bind error, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn serve_servers_aborts_idle_otap_stream_after_grace_period() {
+        let discovery = Arc::new(StaticDiscovery::new(vec![Peer::from_endpoint(
+            "http://127.0.0.1:19999",
+        )]));
+        let router = Arc::new(Router::new(discovery));
+        let http_state = Arc::new(HttpState::new(Arc::clone(&router), Rw2Config::default()));
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let flight_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let flight_addr = flight_listener.local_addr().unwrap();
+        let flight_svc =
+            otap_flight_service(router, OtapConfig::default(), DEFAULT_TENANT_ID).into_server();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_servers(
+            http_listener,
+            http_state,
+            Some((flight_listener, flight_svc)),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_millis(150),
+        ));
+
+        let ch = tonic::transport::Endpoint::from_shared(format!("http://{flight_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = arrow_flight::flight_service_client::FlightServiceClient::new(ch);
+        // Keep an open, idle bidirectional `do_put` stream alive across shutdown.
+        let _open_stream = client
+            .do_put(futures_util::stream::pending::<arrow_flight::FlightData>())
+            .await
+            .unwrap();
+
+        let _ = shutdown_tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("shutdown hung with an idle OTAP stream open")
+            .unwrap();
+        assert_eq!(res, Ok(()));
     }
 }
