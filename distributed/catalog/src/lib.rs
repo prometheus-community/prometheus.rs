@@ -1,0 +1,304 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Minimal [`Catalog`] trait and embedded [`ObjectStoreCatalog`] commit log for Distributed
+//! Prometheus.rs.
+//!
+//! Tracks active and retired `.vortex` file descriptors directly on object storage via
+//! `PutMode::Create` numbered commits, periodic checkpoints, and `list_with_offset` incremental
+//! tailing, without requiring an external database or standalone catalog service for MVP.
+
+mod object_store_catalog;
+
+pub use object_store_catalog::{
+    DEFAULT_CATALOG_PREFIX, DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_COMMIT_RETRIES,
+    ObjectStoreCatalog, ObjectStoreCatalogConfig,
+};
+
+use async_trait::async_trait;
+use prometheus_schema::FileMeta;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Errors returned by [`Catalog`] implementations.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum CatalogError {
+    /// Input descriptor, compaction request, or configuration violated catalog invariants.
+    #[error("invalid catalog input: {0}")]
+    InvalidInput(String),
+
+    /// Optimistic compare-and-swap failed because one or more expected active inputs were already
+    /// retired or missing.
+    #[error(
+        "compaction conflict: expected active inputs missing or retired: {missing_or_retired:?}"
+    )]
+    Conflict {
+        /// File IDs from `expected_active_inputs` that were no longer active.
+        missing_or_retired: Vec<String>,
+    },
+
+    /// Commit failed after exhausting optimistic `PutMode::Create` retries under contention.
+    #[error("commit retries exhausted after {attempts} attempts: {last_error}")]
+    RetriesExhausted {
+        /// Number of attempts executed.
+        attempts: usize,
+        /// Last error observed.
+        last_error: String,
+    },
+
+    /// Underlying `object_store` I/O failure.
+    #[error("object store error: {0}")]
+    ObjectStore(#[from] object_store::Error),
+
+    /// JSON serialization or deserialization failure in commit log or checkpoint files.
+    #[error("catalog codec error: {0}")]
+    Codec(#[from] serde_json::Error),
+}
+
+/// Convenience result alias for [`CatalogError`].
+pub type Result<T> = std::result::Result<T, CatalogError>;
+
+/// Time-series resolution tier stored in the catalog.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    /// Raw scraped or ingested samples (`res=raw`).
+    #[default]
+    Raw,
+    /// 5-minute downsampled rollup (`res=5m`).
+    FiveMin,
+    /// 1-hour downsampled rollup (`res=1h`).
+    OneHour,
+}
+
+/// Compact metadata describing one immutable `.vortex` file tracked by the catalog.
+///
+/// Heavy per-column label min/max statistics stay inside `.vortex` footers rather than catalog
+/// commits so manifest size and querier RAM stay bounded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDescriptor {
+    /// Globally unique file identifier (for example a ULID).
+    pub file_id: String,
+    /// Object-store path relative to the bucket root.
+    pub path: String,
+    /// Tenant owning this file.
+    pub tenant_id: String,
+    /// Compaction level (`0` = L0, `1` = L1, `2` = L2, ...).
+    pub level: u8,
+    /// Resolution tier (`raw`, `five_min`, `one_hour`).
+    #[serde(default)]
+    pub resolution: Resolution,
+    /// Minimum sample timestamp in Unix milliseconds (inclusive).
+    pub min_ts: i64,
+    /// Maximum sample timestamp in Unix milliseconds (inclusive).
+    pub max_ts: i64,
+    /// File size in bytes on object storage.
+    pub size_bytes: u64,
+    /// Number of chunk rows in the file.
+    pub row_count: u64,
+    /// Total number of individual samples across all chunk rows.
+    pub sample_count: u64,
+    /// Sorted unique metric names (`__name__`) present in the file.
+    pub metric_names: Vec<String>,
+    /// Columnar schema version (matching `prometheus_schema::FileMeta::schema_version`).
+    pub schema_version: String,
+    /// Physical layout identifier (for example `chunk_hot_variant_v1`).
+    pub layout: String,
+    /// Shredded hot label names in schema sort-key order.
+    pub hot_labels: Vec<String>,
+}
+
+impl FileDescriptor {
+    /// Builds a [`FileDescriptor`] from a finalized [`FileMeta`] produced by `prometheus-schema`
+    /// or `prometheus-vortex`.
+    #[must_use]
+    pub fn from_file_meta(
+        file_id: impl Into<String>,
+        path: impl Into<String>,
+        tenant_id: impl Into<String>,
+        level: u8,
+        resolution: Resolution,
+        meta: &FileMeta,
+    ) -> Self {
+        Self {
+            file_id: file_id.into(),
+            path: path.into(),
+            tenant_id: tenant_id.into(),
+            level,
+            resolution,
+            min_ts: meta.min_ts,
+            max_ts: meta.max_ts,
+            size_bytes: meta.size_bytes,
+            row_count: meta.row_count,
+            sample_count: meta.sample_count,
+            metric_names: meta.metric_names.clone(),
+            schema_version: meta.schema_version.clone(),
+            layout: meta.layout.clone(),
+            hot_labels: meta.hot_labels.clone(),
+        }
+    }
+
+    /// Validates required fields and timestamp bounds.
+    pub fn validate(&self) -> Result<()> {
+        if self.file_id.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "file_id must not be empty".to_owned(),
+            ));
+        }
+        if self.path.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "path must not be empty".to_owned(),
+            ));
+        }
+        if self.tenant_id.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "tenant_id must not be empty".to_owned(),
+            ));
+        }
+        if self.row_count > 0 && self.min_ts > self.max_ts {
+            return Err(CatalogError::InvalidInput(format!(
+                "file `{}` has min_ts {} > max_ts {}",
+                self.file_id, self.min_ts, self.max_ts
+            )));
+        }
+        if self.schema_version.is_empty() {
+            return Err(CatalogError::InvalidInput(format!(
+                "file `{}` has empty schema_version",
+                self.file_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if this file contains rows and overlaps `[start_ms, end_ms]` inclusive.
+    #[inline]
+    #[must_use]
+    pub fn overlaps_time(&self, start_ms: i64, end_ms: i64) -> bool {
+        self.row_count > 0 && self.max_ts >= start_ms && self.min_ts <= end_ms
+    }
+
+    /// Returns `true` if `metric_name` appears in [`Self::metric_names`].
+    #[inline]
+    #[must_use]
+    pub fn may_match_name(&self, metric_name: &str) -> bool {
+        self.metric_names
+            .binary_search_by(|m| m.as_str().cmp(metric_name))
+            .is_ok()
+    }
+}
+
+/// Tombstone recorded when a compaction retires an active file, retained for asynchronous GC grace
+/// periods so in-flight queriers finish reading safely.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredFile {
+    /// Retired file identifier.
+    pub file_id: String,
+    /// Object-store path of the retired file.
+    pub path: String,
+    /// Tenant owning the retired file.
+    pub tenant_id: String,
+    /// Unix millisecond timestamp when the file was retired.
+    pub retired_at_ms: i64,
+}
+
+/// Query predicate passed to [`Catalog::prune_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneQuery {
+    /// Tenant whose active files should be pruned.
+    pub tenant_id: String,
+    /// Inclusive lower bound timestamp in Unix milliseconds.
+    pub min_ts: i64,
+    /// Inclusive upper bound timestamp in Unix milliseconds.
+    pub max_ts: i64,
+    /// Optional set of target metric names (`__name__`); `None` matches all metric names.
+    pub metric_names: Option<Vec<String>>,
+    /// Resolution tier to query.
+    pub resolution: Resolution,
+    /// Optional schema version filter so compactors or queriers skip incompatible files.
+    pub schema_version: Option<String>,
+}
+
+impl PruneQuery {
+    /// Creates a raw-resolution pruning query covering `[min_ts, max_ts]` for `tenant_id`.
+    #[must_use]
+    pub fn new(tenant_id: impl Into<String>, min_ts: i64, max_ts: i64) -> Self {
+        Self {
+            tenant_id: tenant_id.into(),
+            min_ts,
+            max_ts,
+            metric_names: None,
+            resolution: Resolution::Raw,
+            schema_version: None,
+        }
+    }
+
+    /// Restricts pruning to files containing at least one metric in `names`.
+    #[must_use]
+    pub fn with_metric_names<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.metric_names = Some(names.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Sets the target [`Resolution`].
+    #[must_use]
+    pub const fn with_resolution(mut self, resolution: Resolution) -> Self {
+        self.resolution = resolution;
+        self
+    }
+
+    /// Restricts pruning to files matching `schema_version`.
+    #[must_use]
+    pub fn with_schema_version(mut self, schema_version: impl Into<String>) -> Self {
+        self.schema_version = Some(schema_version.into());
+        self
+    }
+}
+
+/// Optimistic compare-and-swap request retiring compacted inputs and activating new outputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionCommit {
+    /// Active file IDs that must still be active for the commit to succeed.
+    pub expected_active_inputs: Vec<String>,
+    /// Newly uploaded compacted files to activate atomically.
+    pub new_outputs: Vec<FileDescriptor>,
+    /// Unix millisecond timestamp stamped onto retired tombstones for GC grace periods.
+    pub retired_at_ms: i64,
+}
+
+/// Backend-agnostic catalog contract shared by `prom-ingester`, `prom-querier`, and
+/// `prom-compactor`.
+#[async_trait]
+pub trait Catalog: Send + Sync {
+    /// Appends one or more newly uploaded L0 `.vortex` file descriptors and returns the committed
+    /// log sequence version.
+    async fn register_l0(&self, files: Vec<FileDescriptor>) -> Result<u64>;
+
+    /// Returns active file descriptors overlapping `query` from the catalog's synced snapshot.
+    async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<FileDescriptor>>;
+
+    /// Atomically verifies `expected_active_inputs` are active, retires them with `retired_at_ms`,
+    /// and activates `new_outputs`. Returns [`CatalogError::Conflict`] if any expected input was
+    /// already retired or missing.
+    async fn commit_compaction(&self, commit: CompactionCommit) -> Result<u64>;
+
+    /// Returns retired file tombstones from the synced snapshot for garbage collection.
+    async fn retired_files(&self) -> Result<Vec<RetiredFile>>;
+
+    /// Refreshes the local snapshot to the latest committed version and returns that version.
+    async fn refresh(&self) -> Result<u64>;
+}
