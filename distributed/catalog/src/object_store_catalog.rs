@@ -115,7 +115,11 @@ impl CatalogSnapshot {
             self.retired.insert(retired.file_id.clone(), retired);
         }
         for file in entry.add {
-            self.retired.remove(&file.file_id);
+            // File IDs are immutable and unique; skip late adds of already-retired files so a
+            // blind-append `register_l0` retry cannot resurrect a tombstoned file.
+            if self.retired.contains_key(&file.file_id) {
+                continue;
+            }
             self.active.insert(file.file_id.clone(), file);
         }
         self.version = entry.version;
@@ -535,20 +539,24 @@ impl Catalog for ObjectStoreCatalog {
                         None => missing.push(id.clone()),
                     }
                 }
-                let dup_active = commit
-                    .new_outputs
-                    .iter()
-                    .find(|o| snap.active.contains_key(&o.file_id))
-                    .map(|o| o.file_id.clone());
-                (retire, missing, dup_active)
+                let dup_output = commit.new_outputs.iter().find_map(|o| {
+                    if snap.active.contains_key(&o.file_id) {
+                        Some((o.file_id.clone(), "active"))
+                    } else if snap.retired.contains_key(&o.file_id) {
+                        Some((o.file_id.clone(), "retired"))
+                    } else {
+                        None
+                    }
+                });
+                (retire, missing, dup_output)
             };
 
             if !missing_or_retired.is_empty() {
                 return Err(CatalogError::Conflict { missing_or_retired });
             }
-            if let Some(dup) = duplicate_active {
+            if let Some((dup, state)) = duplicate_active {
                 return Err(CatalogError::InvalidInput(format!(
-                    "output file_id `{dup}` is already active in catalog"
+                    "output file_id `{dup}` is already {state} in catalog"
                 )));
             }
 
