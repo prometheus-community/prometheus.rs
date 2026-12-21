@@ -1497,6 +1497,33 @@ mod promql_tests {
         assert_eq!(matrix_rows[0].timestamps(), &[10_000, 20_000, 30_000]);
         assert_eq!(matrix_rows[0].values(), &[1.0, 10.0, 2.0]);
 
+        // Duplicate-timestamp winner at 20s must not flip when a shorter range trims `early`
+        // down to `[20s]` (matching `late`'s first timestamp) even though `late` is registered first.
+        for (query, expected_ts, expected_vals) in [
+            (
+                r#"up{namespace="ns-1"}[30s]"#,
+                &[10_000i64, 20_000][..],
+                &[1.0f64, 10.0][..],
+            ),
+            (
+                r#"up{namespace="ns-1"}[14s]"#,
+                &[20_000i64][..],
+                &[10.0f64][..],
+            ),
+        ] {
+            let InstantResult::Matrix(m) = engine
+                .instant_query_async(&source, query, 25_000)
+                .await
+                .unwrap()
+            else {
+                panic!("expected matrix result for `{query}`");
+            };
+            let decoded = series::decode(&m).unwrap();
+            assert_eq!(decoded.len(), 1, "query `{query}`");
+            assert_eq!(decoded[0].timestamps(), expected_ts, "query `{query}`");
+            assert_eq!(decoded[0].values(), expected_vals, "query `{query}`");
+        }
+
         // 3. Verify `SelectHints::shard` partitions all 10 series disjointly across 3 shards,
         // validates canonical schemas, rejects count=0, and short-circuits index >= count.
         let ctx = SessionContext::new();
