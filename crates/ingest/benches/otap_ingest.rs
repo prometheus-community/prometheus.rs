@@ -360,11 +360,13 @@ fn main() {
                 "IngestNormalize/protocol={proto}/series={num_series}/samples_per_series={samples_per_series}"
             );
             suite = suite.bench(&bench_name, move |b| {
-                let cfg = OtapConfig::default().with_ingest(
-                    IngestConfig::default()
-                        .with_replica_labels(["replica"])
-                        .unwrap(),
-                );
+                let cfg = OtapConfig::default()
+                    .with_ingest(
+                        IngestConfig::default()
+                            .with_replica_labels(["replica"])
+                            .unwrap(),
+                    )
+                    .unwrap();
                 let mut normalizer = OtapNormalizer::new(cfg);
                 // Warm reusable buffers once so timed iterations measure steady-state cost.
                 black_box(normalizer.normalize(black_box(&otap)).unwrap());

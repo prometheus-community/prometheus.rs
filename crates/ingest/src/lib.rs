@@ -31,7 +31,9 @@ pub use decompress::{
 };
 pub use error::IngestError;
 pub use otap::{
-    DATA_POINT_FLAG_NO_RECORDED_VALUE, OtapConfig, OtapMetricBatch, OtapNormalizer, OtapPayloadType,
+    DATA_POINT_FLAG_NO_RECORDED_VALUE, DEFAULT_MAX_OTAP_LABELS_PER_SERIES,
+    DEFAULT_MAX_OTAP_SAMPLES_PER_BATCH, DEFAULT_MAX_OTAP_TOTAL_LABELS_PER_BATCH, OtapConfig,
+    OtapMetricBatch, OtapNormalizer, OtapPayloadType,
 };
 #[cfg(feature = "flight")]
 pub use otap_flight::{

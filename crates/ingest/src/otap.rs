@@ -22,7 +22,7 @@
 //! stripping, and canonical XXH3 `series_id` hashing.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use arrow_array::cast::AsArray;
@@ -37,8 +37,16 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, TimeUnit};
 use prometheus_schema::{COL_NAME, ChunkBatchBuilder, STALE_NAN, Sample};
 
+use crate::decompress::DEFAULT_MAX_BODY_BYTES;
 use crate::error::IngestError;
 use crate::schema::{IngestBatch, IngestConfig, IngestStats};
+
+/// Default maximum scalar data points accepted in a single OTAP batch.
+pub const DEFAULT_MAX_OTAP_SAMPLES_PER_BATCH: usize = 1_000_000;
+/// Default maximum normalized labels allowed on a single OTAP series.
+pub const DEFAULT_MAX_OTAP_LABELS_PER_SERIES: usize = 1_024;
+/// Default maximum cumulative normalized label entries emitted by a single OTAP batch.
+pub const DEFAULT_MAX_OTAP_TOTAL_LABELS_PER_BATCH: usize = 4_000_000;
 
 /// OTLP/OTAP `DataPointFlags::NoRecordedValue` bit (`1 << 0`), mapped to Prometheus `STALE_NAN`.
 pub const DATA_POINT_FLAG_NO_RECORDED_VALUE: u32 = 1;
@@ -348,20 +356,28 @@ impl OtapMetricBatch {
     }
 }
 
-/// Configuration for [`OtapNormalizer`].
+/// Configuration for [`OtapNormalizer`] and Arrow Flight OTAP ingestion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OtapConfig {
     /// Shared canonical schema and HA replica label settings.
-    pub ingest: IngestConfig,
+    ingest: IngestConfig,
     /// Sorted list of OTel resource attribute keys promoted to metric labels (PROM-38).
     promote_resource_attributes: Vec<String>,
     /// When `true`, promotes every resource attribute (except stripped replica labels).
-    pub promote_all_resource_attributes: bool,
+    promote_all_resource_attributes: bool,
     /// When `true`, promotes instrumentation scope attributes to metric labels.
-    pub promote_scope_attributes: bool,
+    promote_scope_attributes: bool,
     /// When `true` (default), derives `job` from `service.namespace` + `service.name`
-    /// and `instance` from `service.instance.id` unless already present on the data point.
-    pub translate_service_to_job_instance: bool,
+    /// and `instance` from `service.instance.id`.
+    translate_service_to_job_instance: bool,
+    /// Maximum cumulative buffered bytes per Arrow Flight OTAP batch.
+    max_batch_bytes: usize,
+    /// Maximum scalar data points allowed per OTAP batch.
+    max_samples_per_batch: usize,
+    /// Maximum normalized labels allowed on a single series.
+    max_labels_per_series: usize,
+    /// Maximum cumulative normalized labels allowed across all series in a batch.
+    max_total_labels_per_batch: usize,
 }
 
 impl Default for OtapConfig {
@@ -372,29 +388,68 @@ impl Default for OtapConfig {
             promote_all_resource_attributes: false,
             promote_scope_attributes: false,
             translate_service_to_job_instance: true,
+            max_batch_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_samples_per_batch: DEFAULT_MAX_OTAP_SAMPLES_PER_BATCH,
+            max_labels_per_series: DEFAULT_MAX_OTAP_LABELS_PER_SERIES,
+            max_total_labels_per_batch: DEFAULT_MAX_OTAP_TOTAL_LABELS_PER_BATCH,
         }
     }
 }
 
 impl OtapConfig {
-    /// Sets the shared [`IngestConfig`].
+    /// Returns the shared [`IngestConfig`].
     #[must_use]
-    pub fn with_ingest(mut self, ingest: IngestConfig) -> Self {
+    pub const fn ingest(&self) -> &IngestConfig {
+        &self.ingest
+    }
+
+    /// Sets the shared [`IngestConfig`], rejecting overlap with promoted resource attributes.
+    pub fn with_ingest(mut self, ingest: IngestConfig) -> Result<Self, IngestError> {
+        for key in &self.promote_resource_attributes {
+            if ingest.is_replica_label(key) {
+                return Err(IngestError::InvalidConfig(format!(
+                    "resource attribute `{key}` cannot be in both promote_resource_attributes and replica_labels"
+                )));
+            }
+        }
         self.ingest = ingest;
-        self
+        Ok(self)
     }
 
     /// Configures the allowlist of OTel resource attribute keys promoted into metric labels.
-    #[must_use]
-    pub fn with_promote_resource_attributes<I, S>(mut self, keys: I) -> Self
+    pub fn with_promote_resource_attributes<I, S>(mut self, keys: I) -> Result<Self, IngestError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.promote_resource_attributes = keys.into_iter().map(Into::into).collect();
-        self.promote_resource_attributes.sort();
-        self.promote_resource_attributes.dedup();
-        self
+        let mut set = BTreeSet::new();
+        for key in keys {
+            let key = key.into();
+            if key.is_empty() {
+                return Err(IngestError::InvalidConfig(
+                    "promoted resource attribute name must not be empty".to_owned(),
+                ));
+            }
+            if key == COL_NAME {
+                return Err(IngestError::InvalidConfig(
+                    "`__name__` must not be in promote_resource_attributes".to_owned(),
+                ));
+            }
+            if self.ingest.is_replica_label(&key) {
+                return Err(IngestError::InvalidConfig(format!(
+                    "resource attribute `{key}` cannot be in both promote_resource_attributes and replica_labels"
+                )));
+            }
+            set.insert(key);
+        }
+        if self.promote_all_resource_attributes && !set.is_empty() {
+            return Err(IngestError::InvalidConfig(
+                "promote_resource_attributes cannot be set when promote_all_resource_attributes is enabled"
+                    .to_owned(),
+            ));
+        }
+        self.promote_resource_attributes = set.into_iter().collect();
+        Ok(self)
     }
 
     /// Returns the sorted allowlist of promoted resource attribute keys.
@@ -404,10 +459,24 @@ impl OtapConfig {
     }
 
     /// Enables or disables promoting all resource attributes.
-    #[must_use]
-    pub const fn with_promote_all_resource_attributes(mut self, enable: bool) -> Self {
+    pub fn with_promote_all_resource_attributes(
+        mut self,
+        enable: bool,
+    ) -> Result<Self, IngestError> {
+        if enable && !self.promote_resource_attributes.is_empty() {
+            return Err(IngestError::InvalidConfig(
+                "promote_all_resource_attributes cannot be enabled with a non-empty promote_resource_attributes allowlist"
+                    .to_owned(),
+            ));
+        }
         self.promote_all_resource_attributes = enable;
-        self
+        Ok(self)
+    }
+
+    /// Returns whether all resource attributes are promoted.
+    #[must_use]
+    pub const fn promote_all_resource_attributes(&self) -> bool {
+        self.promote_all_resource_attributes
     }
 
     /// Enables or disables promoting instrumentation scope attributes.
@@ -417,12 +486,95 @@ impl OtapConfig {
         self
     }
 
+    /// Returns whether instrumentation scope attributes are promoted.
+    #[must_use]
+    pub const fn promote_scope_attributes(&self) -> bool {
+        self.promote_scope_attributes
+    }
+
     /// Enables or disables translating `service.namespace`/`service.name` -> `job`
     /// and `service.instance.id` -> `instance`.
     #[must_use]
     pub const fn with_translate_service_to_job_instance(mut self, enable: bool) -> Self {
         self.translate_service_to_job_instance = enable;
         self
+    }
+
+    /// Returns whether `service.*` resource attributes are translated to `job` and `instance`.
+    #[must_use]
+    pub const fn translate_service_to_job_instance(&self) -> bool {
+        self.translate_service_to_job_instance
+    }
+
+    /// Sets the maximum cumulative buffered byte size per Arrow Flight OTAP batch.
+    pub fn with_max_batch_bytes(mut self, max_bytes: usize) -> Result<Self, IngestError> {
+        if max_bytes == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_batch_bytes must be greater than zero".to_owned(),
+            ));
+        }
+        self.max_batch_bytes = max_bytes;
+        Ok(self)
+    }
+
+    /// Returns the maximum cumulative buffered byte size per Arrow Flight OTAP batch.
+    #[must_use]
+    pub const fn max_batch_bytes(&self) -> usize {
+        self.max_batch_bytes
+    }
+
+    /// Sets the maximum scalar data points accepted in a single OTAP batch.
+    pub fn with_max_samples_per_batch(mut self, max_samples: usize) -> Result<Self, IngestError> {
+        if max_samples == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_samples_per_batch must be greater than zero".to_owned(),
+            ));
+        }
+        self.max_samples_per_batch = max_samples;
+        Ok(self)
+    }
+
+    /// Returns the maximum scalar data points accepted in a single OTAP batch.
+    #[must_use]
+    pub const fn max_samples_per_batch(&self) -> usize {
+        self.max_samples_per_batch
+    }
+
+    /// Sets the maximum normalized labels allowed on a single series.
+    pub fn with_max_labels_per_series(mut self, max_labels: usize) -> Result<Self, IngestError> {
+        if max_labels == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_labels_per_series must be greater than zero".to_owned(),
+            ));
+        }
+        self.max_labels_per_series = max_labels;
+        Ok(self)
+    }
+
+    /// Returns the maximum normalized labels allowed on a single series.
+    #[must_use]
+    pub const fn max_labels_per_series(&self) -> usize {
+        self.max_labels_per_series
+    }
+
+    /// Sets the maximum cumulative normalized label entries emitted by a single OTAP batch.
+    pub fn with_max_total_labels_per_batch(
+        mut self,
+        max_total_labels: usize,
+    ) -> Result<Self, IngestError> {
+        if max_total_labels == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_total_labels_per_batch must be greater than zero".to_owned(),
+            ));
+        }
+        self.max_total_labels_per_batch = max_total_labels;
+        Ok(self)
+    }
+
+    /// Returns the maximum cumulative normalized label entries emitted by a single OTAP batch.
+    #[must_use]
+    pub const fn max_total_labels_per_batch(&self) -> usize {
+        self.max_total_labels_per_batch
     }
 
     #[inline]
@@ -1971,12 +2123,36 @@ impl OtapNormalizer {
         self.fmt_buf.clear();
 
         let num_dp_rows = dp_batch.num_rows();
+        if num_dp_rows > self.config.max_samples_per_batch {
+            return Err(IngestError::PayloadTooLarge {
+                limit: self.config.max_samples_per_batch,
+            });
+        }
+        // Duplicate `NumberDataPoints.id` values allow relational join amplification (many data
+        // points multiplying one large attribute group). Strictly increasing IDs are already
+        // unique at zero cost; only non-increasing IDs need a seen-ID check.
+        let mut seen_dp_ids: Option<HashSet<u32>> =
+            if dp_ids.is_some() && !dp_ids_strictly_increasing {
+                Some(HashSet::with_capacity(num_dp_rows))
+            } else {
+                None
+            };
+        let mut total_labels = 0usize;
+
         for row in 0..num_dp_rows {
             let metric_id = dp_parent_ids.next_required(row, "parent_id")?;
             let dp_id = dp_ids
                 .as_mut()
                 .map(|r| r.next_required(row, "id"))
                 .transpose()?;
+            if let Some(id) = dp_id
+                && let Some(seen) = seen_dp_ids.as_mut()
+                && !seen.insert(id)
+            {
+                return Err(IngestError::InvalidRequest(format!(
+                    "duplicate NumberDataPoints id {id} at row {row}"
+                )));
+            }
             let attr_slice = match dp_id {
                 Some(id) => dp_attr_lookup.lookup(id, &self.dp_attr_index)?,
                 None => AttrSlice::Empty,
@@ -2125,6 +2301,18 @@ impl OtapNormalizer {
                     }
                 }
                 pending_labels.truncate(write);
+            }
+
+            if pending_labels.len() > self.config.max_labels_per_series {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: self.config.max_labels_per_series,
+                });
+            }
+            total_labels = total_labels.saturating_add(pending_labels.len());
+            if total_labels > self.config.max_total_labels_per_batch {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: self.config.max_total_labels_per_batch,
+                });
             }
 
             pending_metric_id = Some(metric_id);
@@ -2382,7 +2570,9 @@ mod tests {
                     .with_replica_labels(["replica"])
                     .unwrap(),
             )
-            .with_promote_resource_attributes(["cloud.region", "host.cpus"]);
+            .unwrap()
+            .with_promote_resource_attributes(["cloud.region", "host.cpus"])
+            .unwrap();
         let mut norm = OtapNormalizer::new(cfg);
         let out = norm.normalize(&otap).unwrap();
 

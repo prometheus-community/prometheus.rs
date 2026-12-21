@@ -267,7 +267,7 @@ fn otap_matches_go_rw2_fixture_row_for_row() {
         .decode_http(RW2_CONTENT_TYPE, ["snappy"], &snappy_bytes)
         .unwrap();
 
-    let mut otap = OtapNormalizer::new(OtapConfig::default().with_ingest(ingest_cfg));
+    let mut otap = OtapNormalizer::new(OtapConfig::default().with_ingest(ingest_cfg).unwrap());
     let otap_out = otap
         .normalize(&build_otap_matching_go_rw2_fixture())
         .unwrap();
