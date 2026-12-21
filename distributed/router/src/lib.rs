@@ -75,8 +75,9 @@ pub enum RouterError {
 }
 
 impl RouterError {
-    /// Maps this router error to an HTTP status code, prioritizing 429 backpressure and 503
-    /// unavailability over generic errors.
+    /// Maps this router error to an HTTP status code, prioritizing 503 unavailability over 429
+    /// backpressure and generic errors so default Prometheus clients (which disable
+    /// `retry_on_http_429`) retry batches affected by an unavailable shard.
     #[must_use]
     pub fn http_status_code(&self) -> u16 {
         match self {
@@ -86,15 +87,15 @@ impl RouterError {
             Self::PartialFailure { failures, .. } => {
                 if failures
                     .iter()
-                    .any(|f| matches!(f.error, IngestError::RateLimited(_)))
-                {
-                    return 429;
-                }
-                if failures
-                    .iter()
                     .any(|f| matches!(f.error, IngestError::Unavailable(_)))
                 {
                     return 503;
+                }
+                if failures
+                    .iter()
+                    .any(|f| matches!(f.error, IngestError::RateLimited(_)))
+                {
+                    return 429;
                 }
                 failures.first().map_or(500, |f| f.error.http_status_code())
             }
@@ -120,17 +121,17 @@ impl RouterError {
                     .join("; ");
                 if failures
                     .iter()
-                    .any(|f| matches!(f.error, IngestError::RateLimited(_)))
+                    .any(|f| matches!(f.error, IngestError::Unavailable(_)))
                 {
-                    return IngestError::RateLimited(format!(
+                    return IngestError::Unavailable(format!(
                         "{summary} (partial written={written_samples})"
                     ));
                 }
                 if failures
                     .iter()
-                    .any(|f| matches!(f.error, IngestError::Unavailable(_)))
+                    .any(|f| matches!(f.error, IngestError::RateLimited(_)))
                 {
-                    return IngestError::Unavailable(format!(
+                    return IngestError::RateLimited(format!(
                         "{summary} (partial written={written_samples})"
                     ));
                 }
@@ -273,5 +274,50 @@ impl Router {
                 failures,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shard_failure(peer_id: &str, error: IngestError) -> ShardFailure {
+        ShardFailure {
+            peer_id: peer_id.to_owned(),
+            endpoint: format!("http://{peer_id}:9095"),
+            error,
+        }
+    }
+
+    #[test]
+    fn partial_failure_prioritizes_unavailable_over_rate_limited() {
+        let err = RouterError::PartialFailure {
+            written_samples: 10,
+            failures: vec![
+                shard_failure("ingester-0", IngestError::RateLimited("busy".to_owned())),
+                shard_failure(
+                    "ingester-1",
+                    IngestError::Unavailable("restarting".to_owned()),
+                ),
+            ],
+        };
+        assert_eq!(err.http_status_code(), 503);
+        assert!(matches!(
+            err.into_ingest_error(),
+            IngestError::Unavailable(_)
+        ));
+
+        let rl_only = RouterError::PartialFailure {
+            written_samples: 5,
+            failures: vec![shard_failure(
+                "ingester-0",
+                IngestError::RateLimited("disk 85%".to_owned()),
+            )],
+        };
+        assert_eq!(rl_only.http_status_code(), 429);
+        assert!(matches!(
+            rl_only.into_ingest_error(),
+            IngestError::RateLimited(_)
+        ));
     }
 }
