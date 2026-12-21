@@ -30,9 +30,11 @@ mod wire;
 #[cfg(feature = "flight")]
 pub use canonical_flight::{
     CANONICAL_FLIGHT_PATH, CanonicalBatch, CanonicalBatchSink, CanonicalFlightService,
-    DEFAULT_MAX_CANONICAL_BATCH_BYTES, DEFAULT_TENANT_ID, TENANT_HEADER, compact_record_batch,
-    connect_canonical_client, count_batch_samples, decode_canonical_flight_data,
-    encode_canonical_flight_data, send_canonical_batch,
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL, DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+    DEFAULT_MAX_CANONICAL_BATCH_BYTES, DEFAULT_REQUEST_TIMEOUT, DEFAULT_TENANT_ID, TENANT_HEADER,
+    compact_record_batch, connect_canonical_client, count_batch_samples,
+    decode_canonical_flight_data, encode_canonical_flight_data, send_canonical_batch,
+    send_canonical_batch_with_timeout,
 };
 pub use decompress::{
     Compression, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, RW2_ACCEPT,

@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StructArray};
@@ -54,6 +55,18 @@ pub const DEFAULT_TENANT_ID: &str = "anonymous";
 
 /// Default maximum total IPC payload bytes accepted for a single canonical Flight batch (32 MiB).
 pub const DEFAULT_MAX_CANONICAL_BATCH_BYTES: usize = DEFAULT_MAX_BODY_BYTES;
+
+/// Default timeout for establishing a canonical Arrow Flight connection.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default interval between client HTTP/2 keepalive pings on canonical Flight connections.
+pub const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default timeout waiting for an HTTP/2 keepalive ping reply before closing the channel.
+pub const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default end-to-end deadline for [`send_canonical_batch`], covering the RPC and final ack.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Validated canonical `chunk_hot_variant_v1` Arrow batch received over Arrow Flight.
 #[derive(Clone, Debug)]
@@ -219,12 +232,21 @@ pub fn decode_canonical_flight_data(
     Ok(out)
 }
 
-/// Connects a [`FlightServiceClient`] to `endpoint` (for example `"http://127.0.0.1:9095"`).
+/// Connects a [`FlightServiceClient`] to `endpoint` (for example `"http://127.0.0.1:9095"`) using
+/// default connect/request timeouts and HTTP/2 keepalive settings.
+///
+/// Callers needing custom TLS, timeouts, or keepalive settings can configure a
+/// [`tonic::transport::Endpoint`] directly and wrap its channel in [`FlightServiceClient::new`].
 pub async fn connect_canonical_client(
     endpoint: impl Into<String>,
 ) -> Result<FlightServiceClient<Channel>, IngestError> {
     let channel = Endpoint::from_shared(endpoint.into())
         .map_err(|e| IngestError::InvalidConfig(format!("invalid Flight endpoint: {e}")))?
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .timeout(DEFAULT_REQUEST_TIMEOUT)
+        .http2_keep_alive_interval(DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
         .connect()
         .await
         .map_err(|e| IngestError::Unavailable(format!("failed to connect Flight endpoint: {e}")))?;
@@ -232,12 +254,30 @@ pub async fn connect_canonical_client(
 }
 
 /// Sends a canonical `chunk_hot_variant_v1` [`RecordBatch`] to a remote Arrow Flight `do_put`
-/// endpoint (such as `prom-ingester`) and returns the acknowledged written sample count.
+/// endpoint (such as `prom-ingester`) with [`DEFAULT_REQUEST_TIMEOUT`] and returns the
+/// acknowledged written sample count.
 pub async fn send_canonical_batch(
     client: &mut FlightServiceClient<Channel>,
     tenant_id: &str,
     batch: &RecordBatch,
 ) -> Result<u64, IngestError> {
+    send_canonical_batch_with_timeout(client, tenant_id, batch, DEFAULT_REQUEST_TIMEOUT).await
+}
+
+/// Sends a canonical `chunk_hot_variant_v1` [`RecordBatch`] to a remote Arrow Flight `do_put`
+/// endpoint and returns the acknowledged written sample count, returning
+/// [`IngestError::Unavailable`] if the RPC or streaming acknowledgment exceeds `timeout`.
+pub async fn send_canonical_batch_with_timeout(
+    client: &mut FlightServiceClient<Channel>,
+    tenant_id: &str,
+    batch: &RecordBatch,
+    timeout: Duration,
+) -> Result<u64, IngestError> {
+    if timeout.is_zero() {
+        return Err(IngestError::InvalidConfig(
+            "canonical Flight request timeout must be greater than zero".to_owned(),
+        ));
+    }
     let frames = encode_canonical_flight_data(tenant_id, batch)?;
     let mut request = Request::new(futures_util::stream::iter(frames));
     let tenant_header = tenant_id.parse().map_err(|_| {
@@ -246,40 +286,50 @@ pub async fn send_canonical_batch(
         ))
     })?;
     request.metadata_mut().insert(TENANT_HEADER, tenant_header);
+    // Propagate the deadline via `grpc-timeout` so the server can cancel work on expiry.
+    request.set_timeout(timeout);
 
-    let response = client
-        .do_put(request)
-        .await
-        .map_err(ingest_error_from_status)?;
-    let mut acks = response.into_inner();
-    let first = acks
-        .message()
-        .await
-        .map_err(ingest_error_from_status)?
-        .ok_or_else(|| {
-            IngestError::Unavailable(
-                "canonical Flight stream closed without an acknowledgment".to_owned(),
-            )
+    // Tonic's `GrpcTimeout` only bounds waiting for response headers; wrap both `do_put` and the
+    // response stream read so a stalled sink cannot hang after `do_put` returns headers.
+    tokio::time::timeout(timeout, async move {
+        let response = client
+            .do_put(request)
+            .await
+            .map_err(ingest_error_from_status)?;
+        let mut acks = response.into_inner();
+        let first = acks
+            .message()
+            .await
+            .map_err(ingest_error_from_status)?
+            .ok_or_else(|| {
+                IngestError::Unavailable(
+                    "canonical Flight stream closed without an acknowledgment".to_owned(),
+                )
+            })?;
+        let bytes: [u8; 8] = first.app_metadata.as_ref().try_into().map_err(|_| {
+            IngestError::Internal(format!(
+                "canonical Flight acknowledgment had {} bytes, expected 8",
+                first.app_metadata.len()
+            ))
         })?;
-    let bytes: [u8; 8] = first.app_metadata.as_ref().try_into().map_err(|_| {
-        IngestError::Internal(format!(
-            "canonical Flight acknowledgment had {} bytes, expected 8",
-            first.app_metadata.len()
-        ))
-    })?;
-    let written = u64::from_le_bytes(bytes);
-    // Wait for EOF so a trailing gRPC error or an unexpected second ack is surfaced.
-    if acks
-        .message()
-        .await
-        .map_err(ingest_error_from_status)?
-        .is_some()
-    {
-        return Err(IngestError::Internal(
-            "canonical Flight stream returned more than one acknowledgment".to_owned(),
-        ));
-    }
-    Ok(written)
+        let written = u64::from_le_bytes(bytes);
+        // Wait for EOF so a trailing gRPC error or an unexpected second ack is surfaced.
+        if acks
+            .message()
+            .await
+            .map_err(ingest_error_from_status)?
+            .is_some()
+        {
+            return Err(IngestError::Internal(
+                "canonical Flight stream returned more than one acknowledgment".to_owned(),
+            ));
+        }
+        Ok(written)
+    })
+    .await
+    .map_err(|_| {
+        IngestError::Unavailable(format!("canonical Flight send timed out after {timeout:?}"))
+    })?
 }
 
 fn ingest_error_from_status(status: Status) -> IngestError {
@@ -1435,5 +1485,53 @@ mod tests {
             }
             server.abort();
         }
+    }
+
+    struct HangingSink;
+
+    impl CanonicalBatchSink for HangingSink {
+        fn ingest(
+            &self,
+            _batch: CanonicalBatch,
+        ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn send_canonical_batch_with_timeout_bounds_stalled_ack_and_rejects_zero() {
+        let cfg = SchemaConfig::default();
+        let batch = sample_canonical_batch(&cfg, 1);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream_from_listener(listener);
+        let service = CanonicalFlightService::new(Arc::new(HangingSink));
+        let server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let mut client = connect_canonical_client(format!("http://{addr}"))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            send_canonical_batch_with_timeout(&mut client, "tenant-a", &batch, Duration::ZERO)
+                .await,
+            Err(IngestError::InvalidConfig(_))
+        ));
+
+        let err = send_canonical_batch_with_timeout(
+            &mut client,
+            "tenant-a",
+            &batch,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, IngestError::Unavailable(_)), "got {err:?}");
+        server.abort();
     }
 }
