@@ -1726,4 +1726,99 @@ mod promql_tests {
         .join()
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn promql_validates_file_layout_and_preserves_unsorted_hot_labels() {
+        use vortex::arrow::ArrowSessionExt;
+        use vortex::buffer::ByteBufferMut;
+        use vortex::file::WriteOptionsSessionExt;
+
+        let session = default_session();
+        let cfg_nj = SchemaConfig::new(["namespace", "job"]).unwrap();
+        let mut b = ChunkBatchBuilder::new(cfg_nj);
+        b.push_series(
+            "up",
+            [("namespace", "ns-a"), ("job", "api")],
+            [Sample::new(60_000, 1.0)],
+        )
+        .unwrap();
+        let built = b.finish().unwrap();
+        let (bytes, meta) = write_vortex_bytes(&session, &built, CompressionPreset::Compact)
+            .await
+            .unwrap();
+
+        // Registering `[namespace, job]` bytes with schema + FileMeta claiming `[job, namespace]`
+        // must fail instead of silently swapping label values via positional Arrow export.
+        let cfg_jn = SchemaConfig::new(["job", "namespace"]).unwrap();
+        let swapped_schema = hot_variant_schema(&cfg_jn);
+        let mut swapped_meta = meta.clone();
+        swapped_meta.hot_labels = vec!["job".to_owned(), "namespace".to_owned()];
+
+        let engine = Engine::new();
+        let bad_entry = VortexFileEntry::from_buffer(
+            bytes.clone(),
+            swapped_meta.clone(),
+            Arc::clone(&swapped_schema),
+        )
+        .unwrap();
+        let bad_source = LocalVortexSource::from_entries(session.clone(), vec![bad_entry]);
+        let err = engine
+            .instant_query_async(&bad_source, "up", 60_000)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("prom.hot_labels"),
+            "expected prom.hot_labels mismatch error, got {err}"
+        );
+        // Failed validation must not cache the footer; a second query still fails identically.
+        assert!(
+            engine
+                .instant_query_async(&bad_source, "up", 60_000)
+                .await
+                .is_err()
+        );
+
+        // A raw Vortex file without `prom.hot_labels` metadata segments is still rejected on the
+        // chunk validation check when hot-label order disagrees with the registered schema.
+        let vx = session
+            .arrow()
+            .from_arrow_record_batch(built.batch.clone(), built.batch.schema().as_ref())
+            .unwrap();
+        let mut raw_buf = ByteBufferMut::empty();
+        session
+            .write_options()
+            .write(&mut raw_buf, vx.to_array_stream())
+            .await
+            .unwrap();
+        let raw_bytes = raw_buf.freeze();
+        swapped_meta.size_bytes = raw_bytes.len() as u64;
+        let raw_entry =
+            VortexFileEntry::from_buffer(raw_bytes, swapped_meta, swapped_schema).unwrap();
+        let raw_source = LocalVortexSource::from_entries(session.clone(), vec![raw_entry]);
+        let raw_err = engine
+            .instant_query_async(&raw_source, "up", 60_000)
+            .await
+            .unwrap_err();
+        assert!(
+            raw_err.to_string().contains("hot_labels"),
+            "expected chunk hot_labels mismatch error, got {raw_err}"
+        );
+
+        // Matching unsorted hot labels `[namespace, job]` succeed with unswapped values.
+        let ok_entry = VortexFileEntry::from_buffer(bytes, meta, built.batch.schema()).unwrap();
+        let ok_source = LocalVortexSource::from_entries(session, vec![ok_entry]);
+        let InstantResult::Vector(v) = engine
+            .instant_query_async(&ok_source, "up", 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("expected vector");
+        };
+        let rows = series::decode(&v).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].labels().collect::<Vec<_>>(),
+            vec![("__name__", "up"), ("job", "api"), ("namespace", "ns-a")]
+        );
+    }
 }

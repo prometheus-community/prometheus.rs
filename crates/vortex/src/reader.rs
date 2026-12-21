@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef as ArrowArrayRef, RecordBatch, StructArray as ArrowStructArray};
-use arrow_schema::{DataType, Field, Fields, Schema};
+use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 use prometheus_schema::{
     COL_LABELS, Error as SchemaError, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS, META_LAYOUT,
     META_SCHEMA_VERSION, SCHEMA_VERSION, validate_schema,
@@ -79,26 +79,58 @@ pub async fn read_all_batches(file: &VortexFile, schema: &Schema) -> Result<Vec<
     } else {
         vec![all]
     };
-    let schema_ref = Arc::new(schema.clone());
-    let target_field = Field::new_struct("", schema.fields().clone(), false);
-    let labels_idx = schema.index_of(COL_LABELS)?;
-    let sorted_target_field = if !is_strictly_sorted(&expected_hot) {
-        Some(target_field_with_sorted_typed_value(schema, labels_idx)?)
-    } else {
-        None
-    };
+    let exporter = ChunkArrowExporter::new(Arc::new(schema.clone()), &expected_hot)?;
     let mut ctx = file.session().create_execution_ctx();
     let mut out = Vec::with_capacity(chunks.len());
     for arr in chunks {
         if arr.is_empty() {
             continue;
         }
-        let (arr, export_order) = validate_chunk_hot_labels(arr, &expected_hot, &mut ctx)?;
+        out.push(exporter.export(arr, &expected_hot, &mut ctx)?);
+    }
+    Ok(out)
+}
+
+/// Validates and exports projected or full Vortex chunk arrays into Arrow [`RecordBatch`]es,
+/// matching `schema`'s hot-label order even when Vortex exports canonical `Variant::shredded()`
+/// fields lexicographically.
+pub(crate) struct ChunkArrowExporter {
+    schema: SchemaRef,
+    target_field: Field,
+    labels_idx: usize,
+    sorted_target_field: Option<Field>,
+}
+
+impl ChunkArrowExporter {
+    pub(crate) fn new(schema: SchemaRef, expected_hot: &[String]) -> Result<Self> {
+        let target_field = Field::new_struct("", schema.fields().clone(), false);
+        let labels_idx = schema.index_of(COL_LABELS)?;
+        let sorted_target_field = (!is_strictly_sorted(expected_hot))
+            .then(|| target_field_with_sorted_typed_value(schema.as_ref(), labels_idx))
+            .transpose()?;
+        Ok(Self {
+            schema,
+            target_field,
+            labels_idx,
+            sorted_target_field,
+        })
+    }
+
+    pub(crate) fn export(
+        &self,
+        arr: VxArrayRef,
+        expected_hot: &[String],
+        ctx: &mut ExecutionCtx,
+    ) -> Result<RecordBatch> {
+        let (arr, export_order) = validate_chunk_hot_labels(arr, expected_hot, ctx)?;
         let export_target = match export_order {
-            TypedValueExportOrder::Schema => &target_field,
-            TypedValueExportOrder::Sorted => sorted_target_field.as_ref().unwrap_or(&target_field),
+            TypedValueExportOrder::Schema => &self.target_field,
+            TypedValueExportOrder::Sorted => self
+                .sorted_target_field
+                .as_ref()
+                .unwrap_or(&self.target_field),
         };
-        let arrow = arr.execute_arrow(Some(export_target), &mut ctx)?;
+        let arrow = arr.execute_arrow(Some(export_target), ctx)?;
         let Some(struct_arr) = arrow.as_struct_opt() else {
             return Err(SchemaError::InvalidSchema(format!(
                 "vortex chunk must export to an Arrow StructArray, got {}",
@@ -115,15 +147,20 @@ pub async fn read_all_batches(file: &VortexFile, schema: &Schema) -> Result<Vec<
         }
         let mut columns = struct_arr.columns().to_vec();
         if export_order == TypedValueExportOrder::Sorted {
-            columns[labels_idx] =
-                reorder_labels_typed_value(&columns[labels_idx], schema.field(labels_idx))?;
+            columns[self.labels_idx] = reorder_labels_typed_value(
+                &columns[self.labels_idx],
+                self.schema.field(self.labels_idx),
+            )?;
         }
-        out.push(RecordBatch::try_new(Arc::clone(&schema_ref), columns)?);
+        Ok(RecordBatch::try_new(Arc::clone(&self.schema), columns)?)
     }
-    Ok(out)
 }
 
-fn validate_file_layout(file: &VortexFile, schema: &Schema, expected_hot: &[String]) -> Result<()> {
+pub(crate) fn validate_file_layout(
+    file: &VortexFile,
+    schema: &Schema,
+    expected_hot: &[String],
+) -> Result<()> {
     let Some(file_fields) = file.dtype().as_struct_fields_opt() else {
         return Err(SchemaError::InvalidSchema(format!(
             "vortex file root dtype must be a struct, got {}",
