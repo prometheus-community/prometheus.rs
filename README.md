@@ -21,7 +21,7 @@ This is an early skeleton and folder layout may evolve as crates land.
 
 | Path | Scope |
 | :--- | :--- |
-| [`crates/ingest`](./crates/ingest) | `prometheus-ingest` crate: direct-to-Arrow ingestion decoders (Remote Write 2.0). |
+| [`crates/ingest`](./crates/ingest) | `prometheus-ingest` crate: direct-to-Arrow ingestion decoders (Remote Write 2.0, OTAP). |
 | [`crates/schema`](./crates/schema) | `prometheus-schema` canonical columnar Arrow data model (`chunk_hot_variant_v1`). |
 | [`crates/storage`](./crates/storage) | `prometheus-storage` crate with `MemTable`, an in-memory columnar table with atomic commits, hard memory limits, and tenants. No persistent storage yet. |
 | [`crates/vortex`](./crates/vortex) | `prometheus-vortex` local `.vortex` columnar writer and reader. |

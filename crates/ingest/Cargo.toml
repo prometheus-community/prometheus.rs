@@ -40,3 +40,7 @@ tokio.workspace = true
 [[bench]]
 name = "rw2_decode"
 harness = false
+
+[[bench]]
+name = "otap_ingest"
+harness = false
