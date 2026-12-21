@@ -16,7 +16,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use arrow_array::builder::{StringViewBuilder, UInt64Builder};
 use arrow_array::cast::AsArray;
@@ -153,6 +153,26 @@ fn validate_entry(meta: &FileMeta, schema: &Schema) -> crate::Result<Vec<String>
     Ok(hot_labels)
 }
 
+/// Cached `VortexFile::with_caching()` handle aligned with one [`VortexFileEntry`].
+enum CachedFile {
+    /// `BufferSegmentSource` is synchronous and runtime-agnostic.
+    Buffer(OnceLock<VortexFile>),
+    /// `FileSegmentSource` spawns an I/O driver on the active Tokio runtime at open time.
+    /// Retain at most one handle keyed by that runtime's `Id` and replace it when queried from a
+    /// different runtime so a dropped runtime never wedges the source and short-lived runtimes do
+    /// not accumulate stale handles.
+    Path(RwLock<Option<(tokio::runtime::Id, VortexFile)>>),
+}
+
+impl CachedFile {
+    fn for_backing(backing: &FileBacking) -> Self {
+        match backing {
+            FileBacking::Buffer(_) => Self::Buffer(OnceLock::new()),
+            FileBacking::Path(_) => Self::Path(RwLock::new(None)),
+        }
+    }
+}
+
 /// [`SeriesSource`] reading one or more local `.vortex` files (`chunk_hot_variant_v1`).
 ///
 /// Honors `SelectHints` (`start_ms`, `end_ms`, `window_ms`, `shard`), prunes files via
@@ -166,10 +186,7 @@ pub struct LocalVortexSource {
     /// `select` once a Tokio runtime is active (required for `Engine::blocking()`).
     session: Option<VortexSession>,
     entries: Vec<VortexFileEntry>,
-    /// Cached `VortexFile::with_caching()` handles aligned with `entries`. Only populated when
-    /// `session` is `Some` so `Default` / `Engine::blocking()` callers never retain a handle tied
-    /// to an expired Tokio runtime.
-    cached_files: Vec<OnceLock<VortexFile>>,
+    cached_files: Vec<CachedFile>,
 }
 
 impl fmt::Debug for LocalVortexSource {
@@ -184,8 +201,9 @@ impl fmt::Debug for LocalVortexSource {
 impl LocalVortexSource {
     /// Creates an empty [`LocalVortexSource`] using `session`.
     ///
-    /// Caller-supplied sessions must carry a live Vortex runtime handle (for example, created via
-    /// [`default_session`] inside an active Tokio runtime).
+    /// [`default_session`] binds lazily to the active Tokio runtime on each query, and cached
+    /// path-backed handles are keyed by runtime `Id` so they recover across runtime restarts.
+    /// Sessions pinned to an explicit runtime handle must keep that handle alive.
     pub fn new(session: VortexSession) -> Self {
         Self {
             session: Some(session),
@@ -196,9 +214,12 @@ impl LocalVortexSource {
 
     /// Creates a [`LocalVortexSource`] populated with `entries`.
     ///
-    /// Caller-supplied sessions must carry a live Vortex runtime handle.
+    /// See [`Self::new`] for session runtime-lifetime requirements.
     pub fn from_entries(session: VortexSession, entries: Vec<VortexFileEntry>) -> Self {
-        let cached_files = (0..entries.len()).map(|_| OnceLock::new()).collect();
+        let cached_files = entries
+            .iter()
+            .map(|e| CachedFile::for_backing(&e.backing))
+            .collect();
         Self {
             session: Some(session),
             entries,
@@ -208,8 +229,9 @@ impl LocalVortexSource {
 
     /// Appends a [`VortexFileEntry`] to this source.
     pub fn push(&mut self, entry: VortexFileEntry) {
+        self.cached_files
+            .push(CachedFile::for_backing(&entry.backing));
         self.entries.push(entry);
-        self.cached_files.push(OnceLock::new());
     }
 
     /// Returns all registered entries.
@@ -317,7 +339,6 @@ impl SeriesSource for LocalVortexSource {
 
         // Resolve lazily when constructed via `Default` so pre-runtime and `Engine::blocking()`
         // callers inherit the active Tokio runtime handle.
-        let has_explicit_session = self.session.is_some();
         let session = self.session.clone().unwrap_or_else(default_session);
 
         let mut retained_batches: Vec<RecordBatch> = Vec::new();
@@ -328,11 +349,10 @@ impl SeriesSource for LocalVortexSource {
             if !file_may_match(&entry.meta, &compiled, hints.start_ms, hints.end_ms) {
                 continue;
             }
-            let cached_file = has_explicit_session.then(|| &self.cached_files[idx]);
             scan_entry(
                 &session,
                 entry,
-                cached_file,
+                &self.cached_files[idx],
                 &compiled,
                 hints.start_ms,
                 hints.end_ms,
@@ -567,13 +587,28 @@ fn projected_subschema(schema: &Schema, cols: &[&str]) -> SchemaRef {
 async fn open_entry(
     session: &VortexSession,
     entry: &VortexFileEntry,
-    cached_file: Option<&OnceLock<VortexFile>>,
+    cached_file: &CachedFile,
 ) -> crate::Result<VortexFile> {
-    if let Some(cell) = cached_file
-        && let Some(file) = cell.get()
-    {
-        return Ok(file.clone());
-    }
+    let runtime_id = match cached_file {
+        CachedFile::Buffer(cell) => {
+            if let Some(file) = cell.get() {
+                return Ok(file.clone());
+            }
+            None
+        }
+        CachedFile::Path(slot) => {
+            let id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+            if let Some(cur_id) = id {
+                let guard = slot.read().unwrap_or_else(|e| e.into_inner());
+                if let Some((cached_id, file)) = guard.as_ref()
+                    && *cached_id == cur_id
+                {
+                    return Ok(file.clone());
+                }
+            }
+            id
+        }
+    };
 
     let cached_footer = entry.cached_footer.get().cloned();
     let mut opts = session.open_options();
@@ -593,19 +628,29 @@ async fn open_entry(
         let _ = entry.cached_footer.set(file.footer().clone());
     }
 
-    if let Some(cell) = cached_file {
-        let cached = file.with_caching();
-        let _ = cell.set(cached.clone());
-        return Ok(cached);
+    match cached_file {
+        CachedFile::Buffer(cell) => {
+            let cached = file.with_caching();
+            let _ = cell.set(cached.clone());
+            Ok(cached)
+        }
+        CachedFile::Path(slot) => {
+            if let Some(cur_id) = runtime_id {
+                let cached = file.with_caching();
+                *slot.write().unwrap_or_else(|e| e.into_inner()) = Some((cur_id, cached.clone()));
+                Ok(cached)
+            } else {
+                Ok(file)
+            }
+        }
     }
-    Ok(file)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn scan_entry(
     session: &VortexSession,
     entry: &VortexFileEntry,
-    cached_file: Option<&OnceLock<VortexFile>>,
+    cached_file: &CachedFile,
     matchers: &[(String, MatchOp, String, CompiledMatcher)],
     start_ms: i64,
     end_ms: i64,
