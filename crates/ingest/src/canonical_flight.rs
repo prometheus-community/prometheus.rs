@@ -277,7 +277,7 @@ fn ingest_error_from_status(status: Status) -> IngestError {
 struct CanonicalStreamDecoder {
     max_batch_bytes: usize,
     expected_schema: Option<SchemaRef>,
-    fallback_tenant: String,
+    header_tenant: Option<String>,
     active_tenant: Option<String>,
     active_schema: Option<SchemaRef>,
     dictionaries_by_id: HashMap<i64, ArrayRef>,
@@ -290,11 +290,10 @@ impl CanonicalStreamDecoder {
         expected_schema: Option<SchemaRef>,
         header_tenant: Option<String>,
     ) -> Self {
-        let fallback_tenant = header_tenant.unwrap_or_else(|| DEFAULT_TENANT_ID.to_owned());
         Self {
             max_batch_bytes,
             expected_schema,
-            fallback_tenant,
+            header_tenant,
             active_tenant: None,
             active_schema: None,
             dictionaries_by_id: HashMap::new(),
@@ -337,7 +336,10 @@ impl CanonicalStreamDecoder {
                             .to_owned(),
                     ));
                 }
-                let tenant = resolve_tenant(msg.flight_descriptor.as_ref(), &self.fallback_tenant)?;
+                let tenant = resolve_tenant(
+                    msg.flight_descriptor.as_ref(),
+                    self.header_tenant.as_deref(),
+                )?;
                 self.active_tenant = Some(tenant);
                 self.active_schema = Some(schema);
                 self.dictionaries_by_id.clear();
@@ -405,7 +407,8 @@ impl CanonicalStreamDecoder {
                 let tenant_id = self
                     .active_tenant
                     .clone()
-                    .unwrap_or_else(|| self.fallback_tenant.clone());
+                    .or_else(|| self.header_tenant.clone())
+                    .unwrap_or_else(|| DEFAULT_TENANT_ID.to_owned());
                 // Reset per-batch byte accounting once the batch is materialized and handed off.
                 self.buffered_bytes = 0;
                 Ok(Some(CanonicalBatch {
@@ -423,13 +426,14 @@ impl CanonicalStreamDecoder {
 
 fn resolve_tenant(
     descriptor: Option<&FlightDescriptor>,
-    fallback_tenant: &str,
+    header_tenant: Option<&str>,
 ) -> Result<String, IngestError> {
+    let default_tenant = || header_tenant.unwrap_or(DEFAULT_TENANT_ID).to_owned();
     let Some(desc) = descriptor else {
-        return Ok(fallback_tenant.to_owned());
+        return Ok(default_tenant());
     };
     if desc.path.is_empty() {
-        return Ok(fallback_tenant.to_owned());
+        return Ok(default_tenant());
     }
     if desc.path[0] != CANONICAL_FLIGHT_PATH {
         return Err(IngestError::InvalidRequest(format!(
@@ -443,9 +447,18 @@ fn resolve_tenant(
                 "FlightDescriptor tenant path segment must not be empty".to_owned(),
             ));
         }
+        // Reject mismatches so a caller-supplied descriptor cannot override an authenticated
+        // proxy's `x-scope-orgid` header, including an explicit `anonymous` header.
+        if let Some(hdr) = header_tenant
+            && hdr != tenant
+        {
+            return Err(IngestError::InvalidRequest(format!(
+                "FlightDescriptor tenant {tenant:?} does not match `{TENANT_HEADER}` header {hdr:?}"
+            )));
+        }
         return Ok(tenant.clone());
     }
-    Ok(fallback_tenant.to_owned())
+    Ok(default_tenant())
 }
 
 /// Tonic [`FlightService`] implementation accepting canonical `chunk_hot_variant_v1` batches via
@@ -979,5 +992,33 @@ mod tests {
             parse_tenant_header(&non_ascii).unwrap_err().code(),
             Code::InvalidArgument
         );
+    }
+
+    #[test]
+    fn resolve_tenant_rejects_header_and_descriptor_mismatch() {
+        let desc = |tenant: &str| FlightDescriptor {
+            r#type: DescriptorType::Path as i32,
+            cmd: Vec::new().into(),
+            path: vec![CANONICAL_FLIGHT_PATH.to_owned(), tenant.to_owned()],
+        };
+
+        assert_eq!(resolve_tenant(None, None).unwrap(), DEFAULT_TENANT_ID);
+        assert_eq!(resolve_tenant(None, Some("tenant-a")).unwrap(), "tenant-a");
+        assert_eq!(
+            resolve_tenant(Some(&desc("tenant-b")), None).unwrap(),
+            "tenant-b"
+        );
+        assert_eq!(
+            resolve_tenant(Some(&desc("tenant-a")), Some("tenant-a")).unwrap(),
+            "tenant-a"
+        );
+        assert!(matches!(
+            resolve_tenant(Some(&desc("tenant-b")), Some("tenant-a")),
+            Err(IngestError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            resolve_tenant(Some(&desc("tenant-b")), Some(DEFAULT_TENANT_ID)),
+            Err(IngestError::InvalidRequest(_))
+        ));
     }
 }
