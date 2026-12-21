@@ -55,44 +55,11 @@ pub trait OtapBatchSink: Send + Sync + 'static {
 /// Each table starts with an IPC schema `FlightData` carrying a `FlightDescriptor::cmd` set to its
 /// decimal [`OtapPayloadType`] discriminant followed by its dictionary and record-batch IPC frames.
 pub fn encode_otap_flight_data(otap: &OtapMetricBatch) -> Result<Vec<FlightData>, IngestError> {
-    let tables: [(OtapPayloadType, Option<&RecordBatch>); 9] = [
-        (OtapPayloadType::ResourceAttrs, otap.resource_attrs.as_ref()),
-        (OtapPayloadType::ScopeAttrs, otap.scope_attrs.as_ref()),
-        (
-            OtapPayloadType::UnivariateMetrics,
-            otap.univariate_metrics.as_ref(),
-        ),
-        (
-            OtapPayloadType::NumberDataPoints,
-            otap.number_data_points.as_ref(),
-        ),
-        (
-            OtapPayloadType::NumberDpAttrs,
-            otap.number_dp_attrs.as_ref(),
-        ),
-        (OtapPayloadType::MetricAttrs, otap.metric_attrs.as_ref()),
-        (
-            OtapPayloadType::HistogramDataPoints,
-            otap.histogram_data_points.as_ref(),
-        ),
-        (
-            OtapPayloadType::ExpHistogramDataPoints,
-            otap.exp_histogram_data_points.as_ref(),
-        ),
-        (
-            OtapPayloadType::SummaryDataPoints,
-            otap.summary_data_points.as_ref(),
-        ),
-    ];
-
     let write_options = IpcWriteOptions::default();
     let generator = IpcDataGenerator::default();
     let mut out = Vec::new();
 
-    for (kind, batch_opt) in tables {
-        let Some(batch) = batch_opt else {
-            continue;
-        };
+    for (kind, batch) in otap.iter_tables() {
         if batch.num_rows() == 0 {
             continue;
         }

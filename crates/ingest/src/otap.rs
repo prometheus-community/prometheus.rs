@@ -90,6 +90,24 @@ pub enum OtapPayloadType {
     ExpHistogramDataPoints = 14,
     /// Attributes attached to [`Self::NumberDataPoints`] (`ArrowPayloadType::NumberDpAttrs = 15`).
     NumberDpAttrs = 15,
+    /// Attributes attached to [`Self::SummaryDataPoints`] (`ArrowPayloadType::SummaryDpAttrs = 16`).
+    SummaryDpAttrs = 16,
+    /// Attributes attached to [`Self::HistogramDataPoints`] (`ArrowPayloadType::HistogramDpAttrs = 17`).
+    HistogramDpAttrs = 17,
+    /// Attributes attached to [`Self::ExpHistogramDataPoints`] (`ArrowPayloadType::ExpHistogramDpAttrs = 18`).
+    ExpHistogramDpAttrs = 18,
+    /// Exemplars attached to [`Self::NumberDataPoints`] (`ArrowPayloadType::NumberDpExemplars = 19`).
+    NumberDpExemplars = 19,
+    /// Exemplars attached to [`Self::HistogramDataPoints`] (`ArrowPayloadType::HistogramDpExemplars = 20`).
+    HistogramDpExemplars = 20,
+    /// Exemplars attached to [`Self::ExpHistogramDataPoints`] (`ArrowPayloadType::ExpHistogramDpExemplars = 21`).
+    ExpHistogramDpExemplars = 21,
+    /// Attributes attached to [`Self::NumberDpExemplars`] (`ArrowPayloadType::NumberDpExemplarAttrs = 22`).
+    NumberDpExemplarAttrs = 22,
+    /// Attributes attached to [`Self::HistogramDpExemplars`] (`ArrowPayloadType::HistogramDpExemplarAttrs = 23`).
+    HistogramDpExemplarAttrs = 23,
+    /// Attributes attached to [`Self::ExpHistogramDpExemplars`] (`ArrowPayloadType::ExpHistogramDpExemplarAttrs = 24`).
+    ExpHistogramDpExemplarAttrs = 24,
     /// Metric-level metadata attributes (`ArrowPayloadType::MetricAttrs = 26`).
     MetricAttrs = 26,
 }
@@ -113,6 +131,15 @@ impl OtapPayloadType {
             13 => Some(Self::HistogramDataPoints),
             14 => Some(Self::ExpHistogramDataPoints),
             15 => Some(Self::NumberDpAttrs),
+            16 => Some(Self::SummaryDpAttrs),
+            17 => Some(Self::HistogramDpAttrs),
+            18 => Some(Self::ExpHistogramDpAttrs),
+            19 => Some(Self::NumberDpExemplars),
+            20 => Some(Self::HistogramDpExemplars),
+            21 => Some(Self::ExpHistogramDpExemplars),
+            22 => Some(Self::NumberDpExemplarAttrs),
+            23 => Some(Self::HistogramDpExemplarAttrs),
+            24 => Some(Self::ExpHistogramDpExemplarAttrs),
             26 => Some(Self::MetricAttrs),
             _ => None,
         }
@@ -140,6 +167,24 @@ pub struct OtapMetricBatch {
     pub exp_histogram_data_points: Option<RecordBatch>,
     /// Summary data points (ignored in float-only MVP).
     pub summary_data_points: Option<RecordBatch>,
+    /// Summary data-point attributes (ignored in float-only MVP).
+    pub summary_dp_attrs: Option<RecordBatch>,
+    /// Explicit-bucket histogram data-point attributes (ignored in float-only MVP).
+    pub histogram_dp_attrs: Option<RecordBatch>,
+    /// Exponential histogram data-point attributes (ignored in float-only MVP).
+    pub exp_histogram_dp_attrs: Option<RecordBatch>,
+    /// Scalar data-point exemplars (counted as skipped exemplars in float-only MVP).
+    pub number_dp_exemplars: Option<RecordBatch>,
+    /// Explicit-bucket histogram exemplars (counted as skipped exemplars in float-only MVP).
+    pub histogram_dp_exemplars: Option<RecordBatch>,
+    /// Exponential histogram exemplars (counted as skipped exemplars in float-only MVP).
+    pub exp_histogram_dp_exemplars: Option<RecordBatch>,
+    /// Scalar exemplar attributes (ignored in float-only MVP).
+    pub number_dp_exemplar_attrs: Option<RecordBatch>,
+    /// Explicit-bucket histogram exemplar attributes (ignored in float-only MVP).
+    pub histogram_dp_exemplar_attrs: Option<RecordBatch>,
+    /// Exponential histogram exemplar attributes (ignored in float-only MVP).
+    pub exp_histogram_dp_exemplar_attrs: Option<RecordBatch>,
 }
 
 impl OtapMetricBatch {
@@ -161,11 +206,130 @@ impl OtapMetricBatch {
             OtapPayloadType::HistogramDataPoints => self.histogram_data_points = Some(batch),
             OtapPayloadType::ExpHistogramDataPoints => self.exp_histogram_data_points = Some(batch),
             OtapPayloadType::NumberDpAttrs => self.number_dp_attrs = Some(batch),
+            OtapPayloadType::SummaryDpAttrs => self.summary_dp_attrs = Some(batch),
+            OtapPayloadType::HistogramDpAttrs => self.histogram_dp_attrs = Some(batch),
+            OtapPayloadType::ExpHistogramDpAttrs => self.exp_histogram_dp_attrs = Some(batch),
+            OtapPayloadType::NumberDpExemplars => self.number_dp_exemplars = Some(batch),
+            OtapPayloadType::HistogramDpExemplars => self.histogram_dp_exemplars = Some(batch),
+            OtapPayloadType::ExpHistogramDpExemplars => {
+                self.exp_histogram_dp_exemplars = Some(batch)
+            }
+            OtapPayloadType::NumberDpExemplarAttrs => self.number_dp_exemplar_attrs = Some(batch),
+            OtapPayloadType::HistogramDpExemplarAttrs => {
+                self.histogram_dp_exemplar_attrs = Some(batch)
+            }
+            OtapPayloadType::ExpHistogramDpExemplarAttrs => {
+                self.exp_histogram_dp_exemplar_attrs = Some(batch)
+            }
             OtapPayloadType::MetricAttrs => self.metric_attrs = Some(batch),
         }
     }
 
-    /// Returns `true` when the batch carries no metric descriptors or data-point tables.
+    /// Returns the attached `RecordBatch` for `kind`, if present.
+    #[must_use]
+    pub fn table(&self, kind: OtapPayloadType) -> Option<&RecordBatch> {
+        match kind {
+            OtapPayloadType::ResourceAttrs => self.resource_attrs.as_ref(),
+            OtapPayloadType::ScopeAttrs => self.scope_attrs.as_ref(),
+            OtapPayloadType::UnivariateMetrics => self.univariate_metrics.as_ref(),
+            OtapPayloadType::NumberDataPoints => self.number_data_points.as_ref(),
+            OtapPayloadType::SummaryDataPoints => self.summary_data_points.as_ref(),
+            OtapPayloadType::HistogramDataPoints => self.histogram_data_points.as_ref(),
+            OtapPayloadType::ExpHistogramDataPoints => self.exp_histogram_data_points.as_ref(),
+            OtapPayloadType::NumberDpAttrs => self.number_dp_attrs.as_ref(),
+            OtapPayloadType::SummaryDpAttrs => self.summary_dp_attrs.as_ref(),
+            OtapPayloadType::HistogramDpAttrs => self.histogram_dp_attrs.as_ref(),
+            OtapPayloadType::ExpHistogramDpAttrs => self.exp_histogram_dp_attrs.as_ref(),
+            OtapPayloadType::NumberDpExemplars => self.number_dp_exemplars.as_ref(),
+            OtapPayloadType::HistogramDpExemplars => self.histogram_dp_exemplars.as_ref(),
+            OtapPayloadType::ExpHistogramDpExemplars => self.exp_histogram_dp_exemplars.as_ref(),
+            OtapPayloadType::NumberDpExemplarAttrs => self.number_dp_exemplar_attrs.as_ref(),
+            OtapPayloadType::HistogramDpExemplarAttrs => self.histogram_dp_exemplar_attrs.as_ref(),
+            OtapPayloadType::ExpHistogramDpExemplarAttrs => {
+                self.exp_histogram_dp_exemplar_attrs.as_ref()
+            }
+            OtapPayloadType::MetricAttrs => self.metric_attrs.as_ref(),
+        }
+    }
+
+    /// Returns `true` if a table is already attached for `kind`.
+    #[must_use]
+    pub fn has_table(&self, kind: OtapPayloadType) -> bool {
+        self.table(kind).is_some()
+    }
+
+    /// Iterates over every populated `(OtapPayloadType, &RecordBatch)` table in canonical order.
+    pub fn iter_tables(&self) -> impl Iterator<Item = (OtapPayloadType, &RecordBatch)> {
+        [
+            (OtapPayloadType::ResourceAttrs, self.resource_attrs.as_ref()),
+            (OtapPayloadType::ScopeAttrs, self.scope_attrs.as_ref()),
+            (
+                OtapPayloadType::UnivariateMetrics,
+                self.univariate_metrics.as_ref(),
+            ),
+            (
+                OtapPayloadType::NumberDataPoints,
+                self.number_data_points.as_ref(),
+            ),
+            (
+                OtapPayloadType::NumberDpAttrs,
+                self.number_dp_attrs.as_ref(),
+            ),
+            (OtapPayloadType::MetricAttrs, self.metric_attrs.as_ref()),
+            (
+                OtapPayloadType::HistogramDataPoints,
+                self.histogram_data_points.as_ref(),
+            ),
+            (
+                OtapPayloadType::HistogramDpAttrs,
+                self.histogram_dp_attrs.as_ref(),
+            ),
+            (
+                OtapPayloadType::ExpHistogramDataPoints,
+                self.exp_histogram_data_points.as_ref(),
+            ),
+            (
+                OtapPayloadType::ExpHistogramDpAttrs,
+                self.exp_histogram_dp_attrs.as_ref(),
+            ),
+            (
+                OtapPayloadType::SummaryDataPoints,
+                self.summary_data_points.as_ref(),
+            ),
+            (
+                OtapPayloadType::SummaryDpAttrs,
+                self.summary_dp_attrs.as_ref(),
+            ),
+            (
+                OtapPayloadType::NumberDpExemplars,
+                self.number_dp_exemplars.as_ref(),
+            ),
+            (
+                OtapPayloadType::NumberDpExemplarAttrs,
+                self.number_dp_exemplar_attrs.as_ref(),
+            ),
+            (
+                OtapPayloadType::HistogramDpExemplars,
+                self.histogram_dp_exemplars.as_ref(),
+            ),
+            (
+                OtapPayloadType::HistogramDpExemplarAttrs,
+                self.histogram_dp_exemplar_attrs.as_ref(),
+            ),
+            (
+                OtapPayloadType::ExpHistogramDpExemplars,
+                self.exp_histogram_dp_exemplars.as_ref(),
+            ),
+            (
+                OtapPayloadType::ExpHistogramDpExemplarAttrs,
+                self.exp_histogram_dp_exemplar_attrs.as_ref(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(kind, batch)| batch.map(|b| (kind, b)))
+    }
+
+    /// Returns `true` when the batch carries no metric descriptors, data points, or exemplars.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         [
@@ -174,6 +338,9 @@ impl OtapMetricBatch {
             self.histogram_data_points.as_ref(),
             self.exp_histogram_data_points.as_ref(),
             self.summary_data_points.as_ref(),
+            self.number_dp_exemplars.as_ref(),
+            self.histogram_dp_exemplars.as_ref(),
+            self.exp_histogram_dp_exemplars.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -1650,28 +1817,43 @@ impl OtapNormalizer {
                 .exp_histogram_data_points
                 .as_ref()
                 .map_or(0, |b| b.num_rows() as u64);
+        let skipped_exemplars = otap
+            .number_dp_exemplars
+            .as_ref()
+            .map_or(0, |b| b.num_rows() as u64)
+            + otap
+                .histogram_dp_exemplars
+                .as_ref()
+                .map_or(0, |b| b.num_rows() as u64)
+            + otap
+                .exp_histogram_dp_exemplars
+                .as_ref()
+                .map_or(0, |b| b.num_rows() as u64);
 
-        let empty_result =
-            |skipped_histograms: u64, cfg: &IngestConfig| -> Result<IngestBatch, IngestError> {
-                let built = ChunkBatchBuilder::new(cfg.schema().clone()).finish()?;
-                Ok(IngestBatch {
-                    batch: built.batch,
-                    meta: built.meta,
-                    stats: IngestStats {
-                        skipped_histograms,
-                        ..IngestStats::default()
-                    },
-                })
-            };
+        let empty_result = |skipped_histograms: u64,
+                            skipped_exemplars: u64,
+                            cfg: &IngestConfig|
+         -> Result<IngestBatch, IngestError> {
+            let built = ChunkBatchBuilder::new(cfg.schema().clone()).finish()?;
+            Ok(IngestBatch {
+                batch: built.batch,
+                meta: built.meta,
+                stats: IngestStats {
+                    skipped_histograms,
+                    skipped_exemplars,
+                    ..IngestStats::default()
+                },
+            })
+        };
 
         let Some(metrics_batch) = otap.univariate_metrics.as_ref() else {
-            return empty_result(skipped_histograms, &self.config.ingest);
+            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
         };
         let Some(dp_batch) = otap.number_data_points.as_ref() else {
-            return empty_result(skipped_histograms, &self.config.ingest);
+            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
         };
         if metrics_batch.num_rows() == 0 || dp_batch.num_rows() == 0 {
-            return empty_result(skipped_histograms, &self.config.ingest);
+            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
         }
 
         // 1. Index UnivariateMetrics by `id` (dense Vec when IDs are compact, HashMap fallback).
@@ -1777,6 +1959,7 @@ impl OtapNormalizer {
         let mut builder = ChunkBatchBuilder::new(self.config.ingest.schema().clone());
         let mut stats = IngestStats {
             skipped_histograms,
+            skipped_exemplars,
             ..IngestStats::default()
         };
 
