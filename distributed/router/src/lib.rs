@@ -74,6 +74,14 @@ pub enum RouterError {
     },
 }
 
+fn is_internal_error(err: &IngestError) -> bool {
+    matches!(err, IngestError::InvalidConfig(_))
+        || matches!(
+            err,
+            IngestError::Schema(e) if !matches!(e, prometheus_schema::Error::InvalidData(_))
+        )
+}
+
 impl RouterError {
     /// Maps this router error to an HTTP status code, prioritizing 503 unavailability over 429
     /// backpressure and generic errors so default Prometheus clients (which disable
@@ -97,6 +105,9 @@ impl RouterError {
                 {
                     return 429;
                 }
+                if failures.iter().any(|f| is_internal_error(&f.error)) {
+                    return 500;
+                }
                 failures.first().map_or(500, |f| f.error.http_status_code())
             }
         }
@@ -119,25 +130,37 @@ impl RouterError {
                     .map(|f| format!("{} ({}): {}", f.peer_id, f.endpoint, f.error))
                     .collect::<Vec<_>>()
                     .join("; ");
+                let detail = format!("{summary} (partial written={written_samples})");
                 if failures
                     .iter()
                     .any(|f| matches!(f.error, IngestError::Unavailable(_)))
                 {
-                    return IngestError::Unavailable(format!(
-                        "{summary} (partial written={written_samples})"
-                    ));
+                    return IngestError::Unavailable(detail);
                 }
                 if failures
                     .iter()
                     .any(|f| matches!(f.error, IngestError::RateLimited(_)))
                 {
-                    return IngestError::RateLimited(format!(
-                        "{summary} (partial written={written_samples})"
-                    ));
+                    return IngestError::RateLimited(detail);
                 }
-                IngestError::InvalidRequest(format!(
-                    "{summary} (partial written={written_samples})"
-                ))
+                if let Some(internal) = failures.iter().find(|f| is_internal_error(&f.error)) {
+                    return match internal.error {
+                        IngestError::Schema(_) => {
+                            IngestError::Schema(prometheus_schema::Error::InvalidSchema(detail))
+                        }
+                        _ => IngestError::InvalidConfig(detail),
+                    };
+                }
+                if let Some(limit) = failures.iter().find_map(|f| match f.error {
+                    IngestError::PayloadTooLarge { limit } => Some(limit),
+                    _ => None,
+                }) {
+                    return IngestError::PayloadTooLarge { limit };
+                }
+                if failures.is_empty() {
+                    return IngestError::InvalidConfig(detail);
+                }
+                IngestError::InvalidRequest(detail)
             }
         }
     }
@@ -318,6 +341,64 @@ mod tests {
         assert!(matches!(
             rl_only.into_ingest_error(),
             IngestError::RateLimited(_)
+        ));
+    }
+
+    #[test]
+    fn partial_failure_preserves_internal_and_payload_too_large_error_classes() {
+        let cfg_err = RouterError::PartialFailure {
+            written_samples: 0,
+            failures: vec![
+                shard_failure("ingester-0", IngestError::InvalidRequest("bad".to_owned())),
+                shard_failure(
+                    "ingester-1",
+                    IngestError::InvalidConfig("bad peer url".to_owned()),
+                ),
+            ],
+        };
+        assert_eq!(cfg_err.http_status_code(), 500);
+        let mapped = cfg_err.into_ingest_error();
+        assert_eq!(mapped.grpc_status().code(), tonic::Code::Internal);
+
+        let schema_err = RouterError::PartialFailure {
+            written_samples: 0,
+            failures: vec![shard_failure(
+                "ingester-0",
+                IngestError::Schema(prometheus_schema::Error::InvalidSchema(
+                    "mismatch".to_owned(),
+                )),
+            )],
+        };
+        assert_eq!(schema_err.http_status_code(), 500);
+        assert_eq!(
+            schema_err.into_ingest_error().grpc_status().code(),
+            tonic::Code::Internal
+        );
+
+        let invalid_data = RouterError::PartialFailure {
+            written_samples: 0,
+            failures: vec![shard_failure(
+                "ingester-0",
+                IngestError::Schema(prometheus_schema::Error::InvalidData("empty".to_owned())),
+            )],
+        };
+        assert_eq!(invalid_data.http_status_code(), 400);
+        assert_eq!(
+            invalid_data.into_ingest_error().grpc_status().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let too_large = RouterError::PartialFailure {
+            written_samples: 0,
+            failures: vec![shard_failure(
+                "ingester-0",
+                IngestError::PayloadTooLarge { limit: 1024 },
+            )],
+        };
+        assert_eq!(too_large.http_status_code(), 413);
+        assert!(matches!(
+            too_large.into_ingest_error(),
+            IngestError::PayloadTooLarge { limit: 1024 }
         ));
     }
 }
