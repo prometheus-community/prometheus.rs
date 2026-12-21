@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, future};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
@@ -506,6 +507,10 @@ struct Faults {
     /// When true, `PutMode::Create` writes to `.commit.json` persist to `inner` and then return
     /// `AlreadyExists`, simulating an `object_store` retry after a 5xx on a persisted write.
     persist_then_already_exists_commits: bool,
+    /// Optional object path omitted from `list` / `list_with_offset` results.
+    hidden_list_path: Option<String>,
+    /// Optional countdown of listing calls during which `hidden_list_path` stays hidden.
+    hidden_list_calls: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -520,6 +525,19 @@ impl FaultStore {
             inner,
             faults: Mutex::new(faults),
         }
+    }
+
+    fn take_hidden_path(&self) -> Option<String> {
+        let mut f = self.faults.lock().unwrap();
+        let path = f.hidden_list_path.clone()?;
+        if let Some(rem) = &mut f.hidden_list_calls {
+            if *rem == 0 {
+                f.hidden_list_path = None;
+                return None;
+            }
+            *rem -= 1;
+        }
+        Some(path)
     }
 }
 
@@ -584,7 +602,17 @@ impl ObjectStore for FaultStore {
         &self,
         prefix: Option<&ObjectPath>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        let hidden = self.take_hidden_path();
+        self.inner
+            .list(prefix)
+            .filter(move |item| {
+                let keep = match (item, &hidden) {
+                    (Ok(meta), Some(h)) => meta.location.as_ref() != h.as_str(),
+                    _ => true,
+                };
+                future::ready(keep)
+            })
+            .boxed()
     }
 
     fn list_with_offset(
@@ -592,7 +620,17 @@ impl ObjectStore for FaultStore {
         prefix: Option<&ObjectPath>,
         offset: &ObjectPath,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
+        let hidden = self.take_hidden_path();
+        self.inner
+            .list_with_offset(prefix, offset)
+            .filter(move |item| {
+                let keep = match (item, &hidden) {
+                    (Ok(meta), Some(h)) => meta.location.as_ref() != h.as_str(),
+                    _ => true,
+                };
+                future::ready(keep)
+            })
+            .boxed()
     }
 
     async fn list_with_delimiter(
@@ -619,6 +657,7 @@ async fn already_exists_after_own_write_persisted_succeeds() {
         Arc::clone(&inner),
         Faults {
             persist_then_already_exists_commits: true,
+            ..Faults::default()
         },
     ));
     let cat = ObjectStoreCatalog::new(store, fast_config(10)).unwrap();
@@ -649,4 +688,109 @@ async fn already_exists_after_own_write_persisted_succeeds() {
         .unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].file_id, "l1");
+}
+
+#[tokio::test]
+async fn sync_stops_at_missing_commit_and_recovers() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    writer
+        .register_l0(vec![descriptor("f1", "t1", 0, 100, 200, &["up"])])
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let reader =
+        ObjectStoreCatalog::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap();
+    assert_eq!(reader.refresh().await.unwrap(), 1);
+
+    writer
+        .register_l0(vec![descriptor("f2", "t1", 0, 200, 300, &["up"])])
+        .await
+        .unwrap();
+    writer
+        .register_l0(vec![descriptor("f3", "t1", 0, 300, 400, &["up"])])
+        .await
+        .unwrap();
+
+    // Hide commit 2 persistently so both the initial list and re-list see [3] after version 1.
+    let commit_2 = "v1/catalog/commits/00000000000000000002.commit.json".to_owned();
+    faulty.faults.lock().unwrap().hidden_list_path = Some(commit_2.clone());
+    let err = reader.refresh().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CatalogError::MissingCommit {
+                expected: 2,
+                found: 3
+            }
+        ),
+        "expected MissingCommit(2, 3), got {err:?}"
+    );
+
+    // Restore commit 2: warm reader did not advance past 1 and now sees all three files.
+    faulty.faults.lock().unwrap().hidden_list_path = None;
+    assert_eq!(reader.refresh().await.unwrap(), 3);
+    let ids: Vec<String> = reader
+        .prune_files(&PruneQuery::new("t1", 0, 1_000))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.file_id)
+        .collect();
+    assert_eq!(ids, vec!["f1", "f2", "f3"]);
+
+    // A transient one-shot omission is recovered automatically on re-list.
+    let transient = Arc::new(FaultStore::new(
+        inner,
+        Faults {
+            hidden_list_path: Some(commit_2),
+            hidden_list_calls: Some(1),
+            ..Faults::default()
+        },
+    ));
+    let transient_reader = ObjectStoreCatalog::new(transient, fast_config(10)).unwrap();
+    assert_eq!(transient_reader.refresh().await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn sync_reloads_newer_checkpoint_when_commits_pruned() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalog::new(Arc::clone(&store), fast_config(4)).unwrap();
+    let reader = ObjectStoreCatalog::new(Arc::clone(&store), fast_config(4)).unwrap();
+
+    writer
+        .register_l0(vec![descriptor("f1", "t1", 0, 100, 150, &["up"])])
+        .await
+        .unwrap();
+    assert_eq!(reader.refresh().await.unwrap(), 1);
+
+    for i in 2..=5u64 {
+        writer
+            .register_l0(vec![descriptor(
+                &format!("f{i}"),
+                "t1",
+                0,
+                (i as i64) * 100,
+                (i as i64) * 100 + 50,
+                &["up"],
+            )])
+            .await
+            .unwrap();
+    }
+    for v in 2..=4u64 {
+        let p = ObjectPath::from(format!("v1/catalog/commits/{v:020}.commit.json"));
+        store.delete(&p).await.unwrap();
+    }
+
+    assert_eq!(reader.refresh().await.unwrap(), 5);
+    assert_eq!(
+        reader
+            .prune_files(&PruneQuery::new("t1", 0, 10_000))
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
 }
