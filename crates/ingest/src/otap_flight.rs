@@ -546,8 +546,8 @@ mod tests {
     use std::sync::Mutex;
 
     use arrow_array::{
-        Float64Array, StringArray, StructArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
-        UInt32Array,
+        Array, Float64Array, Int64Array, StringArray, StructArray, TimestampNanosecondArray,
+        UInt8Array, UInt16Array, UInt32Array,
     };
     use arrow_flight::flight_service_client::FlightServiceClient;
     use arrow_schema::{DataType, Field, Fields, TimeUnit};
@@ -686,6 +686,482 @@ mod tests {
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].batch.num_rows(), 1);
         assert_eq!(received[0].stats.written_samples, 1);
+
+        server_task.abort();
+    }
+
+    /// Minimal single-producer async queue for testing incremental bidirectional Flight streaming
+    /// without enabling `tokio/sync`.
+    struct TestChannelState<T> {
+        queue: std::collections::VecDeque<T>,
+        closed: bool,
+        waker: Option<std::task::Waker>,
+    }
+
+    struct TestSender<T>(Arc<Mutex<TestChannelState<T>>>);
+    struct TestReceiver<T>(Arc<Mutex<TestChannelState<T>>>);
+
+    fn test_channel<T>() -> (TestSender<T>, TestReceiver<T>) {
+        let state = Arc::new(Mutex::new(TestChannelState {
+            queue: std::collections::VecDeque::new(),
+            closed: false,
+            waker: None,
+        }));
+        (TestSender(Arc::clone(&state)), TestReceiver(state))
+    }
+
+    impl<T> TestSender<T> {
+        fn send(&self, item: T) {
+            let mut st = self.0.lock().unwrap();
+            st.queue.push_back(item);
+            if let Some(w) = st.waker.take() {
+                w.wake();
+            }
+        }
+
+        fn close(&self) {
+            let mut st = self.0.lock().unwrap();
+            st.closed = true;
+            if let Some(w) = st.waker.take() {
+                w.wake();
+            }
+        }
+    }
+
+    impl<T: Unpin> Stream for TestReceiver<T> {
+        type Item = T;
+
+        fn poll_next(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            let mut st = self.0.lock().unwrap();
+            if let Some(item) = st.queue.pop_front() {
+                return std::task::Poll::Ready(Some(item));
+            }
+            if st.closed {
+                return std::task::Poll::Ready(None);
+            }
+            st.waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+
+    async fn spawn_flight_server<S: OtapBatchSink>(
+        config: OtapConfig,
+        sink: Arc<S>,
+    ) -> (
+        FlightServiceClient<tonic::transport::Channel>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = OtapFlightService::new(config, sink);
+        let server_task = tokio::spawn(async move {
+            let incoming = futures_util::stream::unfold(listener, |l| async move {
+                match l.accept().await {
+                    Ok((stream, _)) => Some((Ok::<_, std::io::Error>(stream), l)),
+                    Err(e) => Some((Err(e), l)),
+                }
+            });
+            let _ = Server::builder()
+                .add_service(svc.into_server())
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        (FlightServiceClient::new(channel), server_task)
+    }
+
+    fn dict_otap_batch_with_resource(svc_name: &str) -> OtapMetricBatch {
+        use arrow_array::DictionaryArray;
+        use arrow_array::types::{UInt8Type, UInt16Type};
+
+        let plain = HashMap::from([("encoding".to_owned(), "plain".to_owned())]);
+        let res_fields = Fields::from(vec![
+            Field::new("id", DataType::UInt16, false).with_metadata(plain.clone()),
+        ]);
+        let metrics = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt16, false).with_metadata(plain.clone()),
+                Field::new("resource", DataType::Struct(res_fields.clone()), false),
+                Field::new("name", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(StructArray::new(
+                    res_fields,
+                    vec![Arc::new(UInt16Array::from(vec![0u16])) as arrow_array::ArrayRef],
+                    None,
+                )),
+                Arc::new(StringArray::from(vec!["requests_total"])),
+            ],
+        )
+        .unwrap();
+
+        let dp = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, false).with_metadata(plain.clone()),
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain.clone()),
+                Field::new("time_unix_nano", DataType::Int64, false),
+                Field::new("double_value", DataType::Float64, false),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(Int64Array::from(vec![1_700_000_000_000_000_000i64])),
+                Arc::new(Float64Array::from(vec![7.0])),
+            ],
+        )
+        .unwrap();
+
+        let key_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![0u8]),
+            Arc::new(StringArray::from(vec!["method"])),
+        )
+        .unwrap();
+        let val_dict = DictionaryArray::<UInt16Type>::try_new(
+            UInt16Array::from(vec![0u16]),
+            Arc::new(StringArray::from(vec!["POST"])),
+        )
+        .unwrap();
+        let dp_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain.clone()),
+                Field::new("key", key_dict.data_type().clone(), false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", val_dict.data_type().clone(), true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(key_dict),
+                Arc::new(UInt8Array::from(vec![1u8])),
+                Arc::new(val_dict),
+            ],
+        )
+        .unwrap();
+
+        let res_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(StringArray::from(vec!["service.name"])),
+                Arc::new(UInt8Array::from(vec![1u8])),
+                Arc::new(StringArray::from(vec![Some(svc_name)])),
+            ],
+        )
+        .unwrap();
+
+        OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, metrics)
+            .with_table(OtapPayloadType::NumberDataPoints, dp)
+            .with_table(OtapPayloadType::NumberDpAttrs, dp_attrs)
+            .with_table(OtapPayloadType::ResourceAttrs, res_attrs)
+    }
+
+    #[tokio::test]
+    async fn flight_do_put_handles_dict_batches_incremental_multi_flush_and_stale_attr_isolation() {
+        let sink = Arc::new(CollectingSink {
+            batches: Mutex::new(Vec::new()),
+        });
+        let (mut client, server_task) =
+            spawn_flight_server(OtapConfig::default(), Arc::clone(&sink)).await;
+
+        let (tx, rx) = test_channel::<FlightData>();
+        let resp = client.do_put(rx).await.unwrap();
+        let mut acks = resp.into_inner();
+
+        // Batch 1: dictionary-encoded NumberDpAttrs + ResourceAttrs, flushed before stream EOF.
+        let batch1 = dict_otap_batch_with_resource("tenant-a");
+        let mut frames1 = encode_otap_flight_data(&batch1).unwrap();
+        frames1.last_mut().unwrap().app_metadata = OTAP_FLUSH_APP_METADATA.to_vec().into();
+        for f in frames1 {
+            tx.send(f);
+        }
+        // Awaiting ack before sending batch 2 proves incremental streaming does not deadlock.
+        let ack1 = acks.message().await.unwrap().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(ack1.app_metadata.as_ref().try_into().unwrap()),
+            1
+        );
+
+        // Orphan attribute-only flush: must drain pending attributes so they do not poison batch 2.
+        let orphan = OtapMetricBatch::default().with_table(
+            OtapPayloadType::ResourceAttrs,
+            batch1.resource_attrs.clone().unwrap(),
+        );
+        let mut orphan_frames = encode_otap_flight_data(&orphan).unwrap();
+        orphan_frames.last_mut().unwrap().app_metadata = OTAP_FLUSH_APP_METADATA.to_vec().into();
+        for f in orphan_frames {
+            tx.send(f);
+        }
+
+        // Batch 2: uses `otap.payload_type` schema metadata (no FlightDescriptor.cmd) and no
+        // ResourceAttrs; verifies metadata fallback AND no leaked `job="tenant-a"` from orphan.
+        let batch2 = sample_otap_batch();
+        let write_options = IpcWriteOptions::default();
+        let generator = IpcDataGenerator::default();
+        for (kind, tbl) in batch2.iter_tables() {
+            let mut meta = tbl.schema().metadata().clone();
+            meta.insert(
+                OTAP_PAYLOAD_TYPE_METADATA_KEY.to_owned(),
+                kind.as_i32().to_string(),
+            );
+            let tagged_schema = Schema::new_with_metadata(tbl.schema().fields().clone(), meta);
+            let tagged_batch =
+                RecordBatch::try_new(Arc::new(tagged_schema), tbl.columns().to_vec()).unwrap();
+            let mut tracker = DictionaryTracker::new(false);
+            let schema_ipc = generator.schema_to_bytes_with_dictionary_tracker(
+                tagged_batch.schema().as_ref(),
+                &mut tracker,
+                &write_options,
+            );
+            tx.send(FlightData::from(schema_ipc));
+            let mut ctx = IpcWriteContext::default();
+            let (dicts, encoded) = generator
+                .encode(&tagged_batch, &mut tracker, &write_options, &mut ctx)
+                .unwrap();
+            for d in dicts {
+                tx.send(FlightData::from(d));
+            }
+            tx.send(FlightData::from(encoded));
+        }
+        // Standalone flush frame with empty data_header.
+        tx.send(FlightData {
+            app_metadata: OTAP_FLUSH_APP_METADATA.to_vec().into(),
+            ..Default::default()
+        });
+        let ack2 = acks.message().await.unwrap().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(ack2.app_metadata.as_ref().try_into().unwrap()),
+            1
+        );
+
+        tx.close();
+        assert!(acks.message().await.unwrap().is_none());
+
+        let expected1 = OtapNormalizer::default().normalize(&batch1).unwrap();
+        let expected2 = OtapNormalizer::default().normalize(&batch2).unwrap();
+        let received = sink.batches.lock().unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].batch, expected1.batch);
+        assert_eq!(received[1].batch, expected2.batch);
+
+        // Verify direct `decode_otap_flight_data` round-trip too.
+        let encoded = encode_otap_flight_data(&batch1).unwrap();
+        let decoded = decode_otap_flight_data(&encoded, 1024 * 1024).unwrap();
+        let renormalized = OtapNormalizer::default().normalize(&decoded).unwrap();
+        assert_eq!(renormalized.batch, expected1.batch);
+
+        server_task.abort();
+    }
+
+    struct FailingSink {
+        err_kind: &'static str,
+    }
+
+    impl OtapBatchSink for FailingSink {
+        fn ingest(
+            &self,
+            _batch: IngestBatch,
+        ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>> {
+            let err = match self.err_kind {
+                "invalid" => IngestError::InvalidRequest("rejected by sink".into()),
+                "large" => IngestError::PayloadTooLarge { limit: 16 },
+                _ => IngestError::InvalidConfig("broken sink".into()),
+            };
+            Box::pin(async move { Err(err) })
+        }
+    }
+
+    #[tokio::test]
+    async fn flight_do_put_rejects_malformed_duplicate_oversized_and_failing_sink_streams() {
+        use tonic::Code;
+
+        let sink = Arc::new(CollectingSink {
+            batches: Mutex::new(Vec::new()),
+        });
+        let (mut client, server_task) =
+            spawn_flight_server(OtapConfig::default(), Arc::clone(&sink)).await;
+
+        let valid_frames = encode_otap_flight_data(&sample_otap_batch()).unwrap();
+
+        // 1. Data frame before schema header -> InvalidArgument.
+        let err = client
+            .do_put(futures_util::stream::iter(vec![valid_frames[1].clone()]))
+            .await
+            .unwrap()
+            .into_inner()
+            .message()
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // 2. Empty data_header with non-empty data_body -> InvalidArgument.
+        let err = client
+            .do_put(futures_util::stream::iter(vec![FlightData {
+                data_body: vec![1, 2, 3].into(),
+                ..Default::default()
+            }]))
+            .await
+            .unwrap()
+            .into_inner()
+            .message()
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // 3. Duplicate table sent twice before flush -> InvalidArgument.
+        let mut dup_frames = valid_frames.clone();
+        dup_frames.extend(valid_frames.iter().cloned());
+        let err = client
+            .do_put(futures_util::stream::iter(dup_frames))
+            .await
+            .unwrap()
+            .into_inner()
+            .message()
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // 4. Unknown payload type in FlightDescriptor.cmd -> InvalidArgument.
+        let mut bad_type = valid_frames[0].clone();
+        bad_type.flight_descriptor = Some(FlightDescriptor {
+            r#type: DescriptorType::Cmd as i32,
+            cmd: b"999".to_vec().into(),
+            path: Vec::new(),
+        });
+        let err = client
+            .do_put(futures_util::stream::iter(vec![bad_type]))
+            .await
+            .unwrap()
+            .into_inner()
+            .message()
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // 5. Exceeding max_batch_bytes -> ResourceExhausted.
+        let small_cfg = OtapConfig::default().with_max_batch_bytes(64).unwrap();
+        assert_eq!(
+            decode_otap_flight_data(&valid_frames, 64)
+                .unwrap_err()
+                .grpc_status()
+                .code(),
+            Code::ResourceExhausted
+        );
+        let (mut small_client, small_server) =
+            spawn_flight_server(small_cfg, Arc::clone(&sink)).await;
+        let err = match small_client
+            .do_put(futures_util::stream::iter(valid_frames.clone()))
+            .await
+        {
+            Ok(resp) => resp.into_inner().message().await.unwrap_err(),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err.code(), Code::ResourceExhausted | Code::OutOfRange),
+            "unexpected status: {err}"
+        );
+        small_server.abort();
+
+        // 6. Sink error mapping preserves client vs size vs internal status codes.
+        for (kind, expected) in [
+            ("invalid", Code::InvalidArgument),
+            ("large", Code::ResourceExhausted),
+            ("internal", Code::Internal),
+        ] {
+            let (mut c, srv) = spawn_flight_server(
+                OtapConfig::default(),
+                Arc::new(FailingSink { err_kind: kind }),
+            )
+            .await;
+            let err = c
+                .do_put(futures_util::stream::iter(valid_frames.clone()))
+                .await
+                .unwrap()
+                .into_inner()
+                .message()
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), expected, "sink kind={kind}");
+            srv.abort();
+        }
+
+        // 7. Unsupported Flight RPCs return Unimplemented.
+        assert_eq!(
+            client
+                .handshake(futures_util::stream::empty())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unimplemented
+        );
+        assert_eq!(
+            client
+                .list_flights(Criteria::default())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unimplemented
+        );
+        assert_eq!(
+            client
+                .get_flight_info(FlightDescriptor::default())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unimplemented
+        );
+        assert_eq!(
+            client
+                .poll_flight_info(FlightDescriptor::default())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unimplemented
+        );
+        assert_eq!(
+            client
+                .get_schema(FlightDescriptor::default())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unimplemented
+        );
+        assert_eq!(
+            client.do_get(Ticket::default()).await.unwrap_err().code(),
+            Code::Unimplemented
+        );
+        assert_eq!(
+            client
+                .do_exchange(futures_util::stream::empty())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unimplemented
+        );
+        assert_eq!(
+            client
+                .do_action(Action::default())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unimplemented
+        );
+        assert_eq!(
+            client.list_actions(Empty {}).await.unwrap_err().code(),
+            Code::Unimplemented
+        );
 
         server_task.abort();
     }

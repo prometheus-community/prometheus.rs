@@ -3137,4 +3137,1009 @@ mod tests {
         assert_eq!(out.stats.written_samples, 2);
         assert_eq!(out.meta.sample_count, 2);
     }
+
+    fn simple_metrics(names: &[&str]) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("name", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(
+                    (0..names.len() as u16).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(names.to_vec())),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn simple_dp(ids: &[u32], pids: &[u16], ts_ns: &[i64], vals: &[f64]) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("time_unix_nano", DataType::Int64, false),
+                Field::new("double_value", DataType::Float64, false),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(ids.to_vec())),
+                Arc::new(UInt16Array::from(pids.to_vec())),
+                Arc::new(Int64Array::from(ts_ns.to_vec())),
+                Arc::new(Float64Array::from(vals.to_vec())),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn validates_otap_config_and_enforces_batch_and_label_limits() {
+        let default_cfg = OtapConfig::default();
+        assert!(default_cfg.promote_resource_attributes().is_empty());
+        assert!(!default_cfg.promote_all_resource_attributes());
+        assert!(!default_cfg.promote_scope_metadata());
+        assert!(default_cfg.translate_service_to_job_instance());
+        assert_eq!(default_cfg.max_batch_bytes(), DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(
+            default_cfg.max_samples_per_batch(),
+            DEFAULT_MAX_OTAP_SAMPLES_PER_BATCH
+        );
+        assert_eq!(
+            default_cfg.max_labels_per_series(),
+            DEFAULT_MAX_OTAP_LABELS_PER_SERIES
+        );
+        assert_eq!(
+            default_cfg.max_total_labels_per_batch(),
+            DEFAULT_MAX_OTAP_TOTAL_LABELS_PER_BATCH
+        );
+
+        let norm = OtapNormalizer::new(default_cfg.clone());
+        assert_eq!(norm.config(), &default_cfg);
+
+        // Invalid config values must return InvalidConfig (HTTP 500).
+        let replica_ingest = IngestConfig::default()
+            .with_replica_labels(["replica"])
+            .unwrap();
+        let bad_configs = [
+            OtapConfig::default().with_promote_resource_attributes([""]),
+            OtapConfig::default().with_promote_resource_attributes(["__name__"]),
+            OtapConfig::default()
+                .with_ingest(replica_ingest.clone())
+                .unwrap()
+                .with_promote_resource_attributes(["replica"]),
+            OtapConfig::default()
+                .with_promote_resource_attributes(["replica"])
+                .unwrap()
+                .with_ingest(replica_ingest),
+            OtapConfig::default()
+                .with_promote_all_resource_attributes(true)
+                .unwrap()
+                .with_promote_resource_attributes(["cloud.region"]),
+            OtapConfig::default()
+                .with_promote_resource_attributes(["cloud.region"])
+                .unwrap()
+                .with_promote_all_resource_attributes(true),
+            OtapConfig::default().with_max_batch_bytes(0),
+            OtapConfig::default().with_max_samples_per_batch(0),
+            OtapConfig::default().with_max_labels_per_series(0),
+            OtapConfig::default().with_max_total_labels_per_batch(0),
+        ];
+        for err in bad_configs.into_iter().map(Result::unwrap_err) {
+            assert_eq!(err.http_status_code(), 500, "unexpected code for {err}");
+        }
+
+        // Batch sample cap -> PayloadTooLarge (413).
+        let otap = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["m"]))
+            .with_table(
+                OtapPayloadType::NumberDataPoints,
+                simple_dp(&[0, 1], &[0, 0], &[1_000_000, 2_000_000], &[1.0, 2.0]),
+            );
+        let mut norm =
+            OtapNormalizer::new(OtapConfig::default().with_max_samples_per_batch(1).unwrap());
+        assert_eq!(norm.normalize(&otap).unwrap_err().http_status_code(), 413);
+
+        // Per-series and total label caps -> PayloadTooLarge (413).
+        let dp_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32, 0, 1, 1])),
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR; 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("1"),
+                    Some("2"),
+                    Some("3"),
+                    Some("4"),
+                ])),
+            ],
+        )
+        .unwrap();
+        let otap_with_attrs = otap.with_table(OtapPayloadType::NumberDpAttrs, dp_attrs);
+        let mut series_cap =
+            OtapNormalizer::new(OtapConfig::default().with_max_labels_per_series(1).unwrap());
+        assert_eq!(
+            series_cap
+                .normalize(&otap_with_attrs)
+                .unwrap_err()
+                .http_status_code(),
+            413
+        );
+        let mut total_cap = OtapNormalizer::new(
+            OtapConfig::default()
+                .with_max_total_labels_per_batch(3)
+                .unwrap(),
+        );
+        assert_eq!(
+            total_cap
+                .normalize(&otap_with_attrs)
+                .unwrap_err()
+                .http_status_code(),
+            413
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_otap_batches_with_invalid_request() {
+        let mut norm = OtapNormalizer::default();
+        let mut assert_400 = |label: &str, batch: OtapMetricBatch| {
+            let err = norm
+                .normalize(&batch)
+                .expect_err(&format!("expected error for {label}"));
+            assert_eq!(err.http_status_code(), 400, "{label}: {err}");
+        };
+
+        // 1. NumberDataPoints without UnivariateMetrics.
+        assert_400(
+            "dp without metrics",
+            OtapMetricBatch::default().with_table(
+                OtapPayloadType::NumberDataPoints,
+                simple_dp(&[0], &[0], &[1_000_000], &[1.0]),
+            ),
+        );
+
+        // 2. HistogramDataPoints without UnivariateMetrics.
+        let hist = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+            ])),
+            vec![Arc::new(UInt16Array::from(vec![0u16]))],
+        )
+        .unwrap();
+        assert_400(
+            "histogram without metrics",
+            OtapMetricBatch::default().with_table(OtapPayloadType::HistogramDataPoints, hist),
+        );
+
+        // 3. UnivariateMetrics missing `id` or `name`, null/empty name, duplicate id, delta temporality.
+        assert_400(
+            "metrics missing id",
+            OtapMetricBatch::default()
+                .with_table(
+                    OtapPayloadType::UnivariateMetrics,
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)])),
+                        vec![Arc::new(StringArray::from(vec!["up"]))],
+                    )
+                    .unwrap(),
+                )
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[0], &[0], &[0], &[1.0]),
+                ),
+        );
+        assert_400(
+            "metrics missing name",
+            OtapMetricBatch::default()
+                .with_table(
+                    OtapPayloadType::UnivariateMetrics,
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![
+                            Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+                        ])),
+                        vec![Arc::new(UInt16Array::from(vec![0u16]))],
+                    )
+                    .unwrap(),
+                )
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[0], &[0], &[0], &[1.0]),
+                ),
+        );
+        assert_400(
+            "metrics empty name",
+            OtapMetricBatch::default()
+                .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&[""]))
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[0], &[0], &[0], &[1.0]),
+                ),
+        );
+        assert_400(
+            "metrics null name",
+            OtapMetricBatch::default()
+                .with_table(
+                    OtapPayloadType::UnivariateMetrics,
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![
+                            Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+                            Field::new("name", DataType::Utf8, true),
+                        ])),
+                        vec![
+                            Arc::new(UInt16Array::from(vec![0u16])),
+                            Arc::new(StringArray::from(vec![None::<&str>])),
+                        ],
+                    )
+                    .unwrap(),
+                )
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[0], &[0], &[0], &[1.0]),
+                ),
+        );
+        assert_400(
+            "duplicate metric id dense",
+            OtapMetricBatch::default()
+                .with_table(
+                    OtapPayloadType::UnivariateMetrics,
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![
+                            Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+                            Field::new("name", DataType::Utf8, false),
+                        ])),
+                        vec![
+                            Arc::new(UInt16Array::from(vec![0u16, 0])),
+                            Arc::new(StringArray::from(vec!["a", "b"])),
+                        ],
+                    )
+                    .unwrap(),
+                )
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[0], &[0], &[0], &[1.0]),
+                ),
+        );
+        assert_400(
+            "duplicate metric id sparse",
+            OtapMetricBatch::default()
+                .with_table(
+                    OtapPayloadType::UnivariateMetrics,
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![
+                            Field::new("id", DataType::UInt32, false).with_metadata(plain_meta()),
+                            Field::new("name", DataType::Utf8, false),
+                        ])),
+                        vec![
+                            Arc::new(UInt32Array::from(vec![100_000u32, 100_000])),
+                            Arc::new(StringArray::from(vec!["a", "b"])),
+                        ],
+                    )
+                    .unwrap(),
+                )
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[0], &[0], &[0], &[1.0]),
+                ),
+        );
+        assert_400(
+            "delta aggregation temporality",
+            OtapMetricBatch::default()
+                .with_table(
+                    OtapPayloadType::UnivariateMetrics,
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![
+                            Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+                            Field::new("name", DataType::Utf8, false),
+                            Field::new("aggregation_temporality", DataType::Int32, true),
+                        ])),
+                        vec![
+                            Arc::new(UInt16Array::from(vec![0u16])),
+                            Arc::new(StringArray::from(vec!["delta_sum"])),
+                            Arc::new(Int32Array::from(vec![Some(AGGREGATION_TEMPORALITY_DELTA)])),
+                        ],
+                    )
+                    .unwrap(),
+                )
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[0], &[0], &[0], &[1.0]),
+                ),
+        );
+
+        // 4. Unknown metric parent_id and duplicate NumberDataPoints.id.
+        assert_400(
+            "unknown metric parent_id",
+            OtapMetricBatch::default()
+                .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["up"]))
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[0], &[99], &[0], &[1.0]),
+                ),
+        );
+        assert_400(
+            "duplicate dp id",
+            OtapMetricBatch::default()
+                .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["up"]))
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[5, 5], &[0, 0], &[1_000_000, 2_000_000], &[1.0, 2.0]),
+                ),
+        );
+
+        // 5. NumberDpAttrs present when NumberDataPoints lacks `id`.
+        let dp_no_id = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("double_value", DataType::Float64, false),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(Float64Array::from(vec![1.0])),
+            ],
+        )
+        .unwrap();
+        let one_attr = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(StringArray::from(vec!["k"])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR])),
+                Arc::new(StringArray::from(vec![Some("v")])),
+            ],
+        )
+        .unwrap();
+        assert_400(
+            "dp_attrs without dp.id",
+            OtapMetricBatch::default()
+                .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["up"]))
+                .with_table(OtapPayloadType::NumberDataPoints, dp_no_id)
+                .with_table(OtapPayloadType::NumberDpAttrs, one_attr),
+        );
+
+        // 6. Missing value without NO_RECORDED_VALUE flag.
+        assert_400(
+            "missing value without stale flag",
+            OtapMetricBatch::default()
+                .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["up"]))
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![
+                            Field::new("parent_id", DataType::UInt16, false)
+                                .with_metadata(plain_meta()),
+                            Field::new("double_value", DataType::Float64, true),
+                        ])),
+                        vec![
+                            Arc::new(UInt16Array::from(vec![0u16])),
+                            Arc::new(Float64Array::from(vec![None::<f64>])),
+                        ],
+                    )
+                    .unwrap(),
+                ),
+        );
+
+        // 7. Unsupported encoding metadata and wrong column types.
+        let bad_enc = HashMap::from([("encoding".to_owned(), "rle".to_owned())]);
+        assert_400(
+            "unsupported id encoding",
+            OtapMetricBatch::default()
+                .with_table(
+                    OtapPayloadType::UnivariateMetrics,
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![
+                            Field::new("id", DataType::UInt16, false).with_metadata(bad_enc),
+                            Field::new("name", DataType::Utf8, false),
+                        ])),
+                        vec![
+                            Arc::new(UInt16Array::from(vec![0u16])),
+                            Arc::new(StringArray::from(vec!["up"])),
+                        ],
+                    )
+                    .unwrap(),
+                )
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[0], &[0], &[0], &[1.0]),
+                ),
+        );
+        assert_400(
+            "bad int attr column type",
+            OtapMetricBatch::default()
+                .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["up"]))
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[0], &[0], &[0], &[1.0]),
+                )
+                .with_table(
+                    OtapPayloadType::NumberDpAttrs,
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![
+                            Field::new("parent_id", DataType::UInt32, false)
+                                .with_metadata(plain_meta()),
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new("type", DataType::UInt8, false),
+                            Field::new("int", DataType::Int32, true),
+                        ])),
+                        vec![
+                            Arc::new(UInt32Array::from(vec![0u32])),
+                            Arc::new(StringArray::from(vec!["k"])),
+                            Arc::new(UInt8Array::from(vec![ATTR_TYPE_INT])),
+                            Arc::new(Int32Array::from(vec![Some(1)])),
+                        ],
+                    )
+                    .unwrap(),
+                ),
+        );
+        assert_400(
+            "null parent_id in dp",
+            OtapMetricBatch::default()
+                .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["up"]))
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![
+                            Field::new("parent_id", DataType::UInt16, true)
+                                .with_metadata(plain_meta()),
+                            Field::new("double_value", DataType::Float64, false),
+                        ])),
+                        vec![
+                            Arc::new(UInt16Array::from(vec![None::<u16>])),
+                            Arc::new(Float64Array::from(vec![1.0])),
+                        ],
+                    )
+                    .unwrap(),
+                ),
+        );
+        assert_400(
+            "null parent_id in dp_attrs",
+            OtapMetricBatch::default()
+                .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["up"]))
+                .with_table(
+                    OtapPayloadType::NumberDataPoints,
+                    simple_dp(&[0], &[0], &[0], &[1.0]),
+                )
+                .with_table(
+                    OtapPayloadType::NumberDpAttrs,
+                    RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![
+                            Field::new("parent_id", DataType::UInt32, true)
+                                .with_metadata(plain_meta()),
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new("type", DataType::UInt8, false),
+                            Field::new("str", DataType::Utf8, true),
+                        ])),
+                        vec![
+                            Arc::new(UInt32Array::from(vec![None::<u32>])),
+                            Arc::new(StringArray::from(vec!["k"])),
+                            Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR])),
+                            Arc::new(StringArray::from(vec![Some("v")])),
+                        ],
+                    )
+                    .unwrap(),
+                ),
+        );
+    }
+
+    #[test]
+    fn applies_go_otlp_label_precedence_and_otel_scope_metadata() {
+        let res_fields = Fields::from(vec![
+            Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+        ]);
+        let scope_fields = Fields::from(vec![
+            Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("version", DataType::Utf8, true),
+        ]);
+        let metrics = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("resource", DataType::Struct(res_fields.clone()), false),
+                Field::new("scope", DataType::Struct(scope_fields.clone()), false),
+                Field::new("schema_url", DataType::Utf8, true),
+                Field::new("name", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(StructArray::new(
+                    res_fields,
+                    vec![Arc::new(UInt16Array::from(vec![0u16])) as ArrayRef],
+                    None,
+                )),
+                Arc::new(StructArray::new(
+                    scope_fields,
+                    vec![
+                        Arc::new(UInt16Array::from(vec![0u16])) as ArrayRef,
+                        Arc::new(StringArray::from(vec![Some("io.otel.http")])) as ArrayRef,
+                        Arc::new(StringArray::from(vec![Some("1.2.3")])) as ArrayRef,
+                    ],
+                    None,
+                )),
+                Arc::new(StringArray::from(vec![Some(
+                    "https://opentelemetry.io/schemas/1.26.0",
+                )])),
+                Arc::new(StringArray::from(vec!["http_requests"])),
+            ],
+        )
+        .unwrap();
+
+        let res_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16; 4])),
+                Arc::new(StringArray::from(vec![
+                    "service.name",
+                    "service.instance.id",
+                    "shared",
+                    "env",
+                ])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR; 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("billing"),
+                    Some("inst-1"),
+                    Some("from-res"),
+                    Some("prod"),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let scope_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(StringArray::from(vec!["library"])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR])),
+                Arc::new(StringArray::from(vec![Some("axum")])),
+            ],
+        )
+        .unwrap();
+
+        let dp_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32; 4])),
+                Arc::new(StringArray::from(vec![
+                    "shared",
+                    "job",
+                    "otel_scope_library",
+                    "__name__",
+                ])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR; 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("from-dp"),
+                    Some("dp-job"),
+                    Some("dp-scope"),
+                    Some("ignored_override"),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let otap = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, metrics)
+            .with_table(
+                OtapPayloadType::NumberDataPoints,
+                simple_dp(&[0], &[0], &[1_000_000_000], &[1.0]),
+            )
+            .with_table(OtapPayloadType::ResourceAttrs, res_attrs)
+            .with_table(OtapPayloadType::ScopeAttrs, scope_attrs)
+            .with_table(OtapPayloadType::NumberDpAttrs, dp_attrs);
+
+        // Full Go OTLP precedence:
+        // - promoted resource attr (`shared=from-res`) overridden by dp attr (`shared=from-dp`)
+        // - derived `job=billing` & `instance=inst-1` overwrite dp `job=dp-job`
+        // - `otel_scope_*` metadata and `otel_scope_library=axum` overwrite dp `otel_scope_library`
+        let cfg = OtapConfig::default()
+            .with_promote_all_resource_attributes(true)
+            .unwrap()
+            .with_promote_scope_metadata(true);
+        let mut norm = OtapNormalizer::new(cfg);
+        let out = norm.normalize(&otap).unwrap();
+        let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
+        let labels = decode_labels(&out.batch, &hot_labels, 0);
+
+        assert_eq!(labels.get("shared").map(String::as_str), Some("from-dp"));
+        assert_eq!(labels.get("env").map(String::as_str), Some("prod"));
+        assert_eq!(labels.get("job").map(String::as_str), Some("billing"));
+        assert_eq!(labels.get("instance").map(String::as_str), Some("inst-1"));
+        assert_eq!(
+            labels.get("otel_scope_name").map(String::as_str),
+            Some("io.otel.http")
+        );
+        assert_eq!(
+            labels.get("otel_scope_version").map(String::as_str),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            labels.get("otel_scope_schema_url").map(String::as_str),
+            Some("https://opentelemetry.io/schemas/1.26.0")
+        );
+        assert_eq!(
+            labels.get("otel_scope_library").map(String::as_str),
+            Some("axum")
+        );
+        assert!(!labels.contains_key("__name__"));
+
+        // With `translate_service_to_job_instance(false)`, dp `job` is preserved.
+        let cfg_no_svc = OtapConfig::default().with_translate_service_to_job_instance(false);
+        let mut norm_no_svc = OtapNormalizer::new(cfg_no_svc);
+        let out2 = norm_no_svc.normalize(&otap).unwrap();
+        let labels2 = decode_labels(&out2.batch, &hot_labels, 0);
+        assert_eq!(labels2.get("job").map(String::as_str), Some("dp-job"));
+        assert!(!labels2.contains_key("instance"));
+        assert!(!labels2.contains_key("otel_scope_name"));
+    }
+
+    #[test]
+    fn covers_dict_int_parent_id_utf8view_bytes_quasidelta_and_negative_zero_coalescing() {
+        // Test Utf8View metric name, Dict(U8, U32) parent_id, Dict(U8, Int64) int attr,
+        // BinaryView bytes attr under quasi-delta, bool, empty, non-dict replica stripping,
+        // and `-0.0` vs `0.0` double attributes NOT coalescing into the same series.
+        let metrics = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("name", DataType::Utf8View, false),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(StringViewArray::from(vec!["temp"])),
+            ],
+        )
+        .unwrap();
+
+        let dp = simple_dp(
+            &[0, 1],
+            &[0, 0],
+            &[1_000_000_000, 2_000_000_000],
+            &[10.0, 20.0],
+        );
+
+        let pid_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![0u8, 1, 0, 1, 0, 1, 0, 0, 0]),
+            Arc::new(UInt32Array::from(vec![0u32, 1])),
+        )
+        .unwrap();
+        let int_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![
+                None,
+                None,
+                Some(0u8),
+                Some(0u8),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]),
+            Arc::new(Int64Array::from(vec![42i64])),
+        )
+        .unwrap();
+        let dp_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", pid_dict.data_type().clone(), false)
+                    .with_metadata(quasidelta_meta()),
+                Field::new("key", DataType::Utf8View, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8View, true),
+                Field::new("int", int_dict.data_type().clone(), true),
+                Field::new("double", DataType::Float64, true),
+                Field::new("bool", DataType::Boolean, true),
+                Field::new("bytes", DataType::BinaryView, true),
+            ])),
+            vec![
+                Arc::new(pid_dict),
+                Arc::new(StringViewArray::from(vec![
+                    "offset", "offset", "slot", "slot", "ok", "ok", "replica", "raw", "empty_k",
+                ])),
+                Arc::new(UInt8Array::from(vec![
+                    ATTR_TYPE_DOUBLE,
+                    ATTR_TYPE_DOUBLE,
+                    ATTR_TYPE_INT,
+                    ATTR_TYPE_INT,
+                    ATTR_TYPE_BOOL,
+                    ATTR_TYPE_BOOL,
+                    ATTR_TYPE_STR,
+                    ATTR_TYPE_BYTES,
+                    ATTR_TYPE_EMPTY,
+                ])),
+                Arc::new(StringViewArray::from(vec![
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("ha-0"),
+                    None,
+                    None,
+                ])),
+                Arc::new(int_dict),
+                Arc::new(Float64Array::from(vec![
+                    Some(-0.0),
+                    Some(0.0),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ])),
+                Arc::new(BooleanArray::from(vec![
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(true),
+                    Some(false),
+                    None,
+                    None,
+                    None,
+                ])),
+                Arc::new(BinaryViewArray::from(vec![
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(b"\xde\xad".as_slice()),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let cfg = OtapConfig::default()
+            .with_ingest(
+                IngestConfig::default()
+                    .with_replica_labels(["replica"])
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut norm = OtapNormalizer::new(cfg);
+        let out = norm
+            .normalize(
+                &OtapMetricBatch::default()
+                    .with_table(OtapPayloadType::UnivariateMetrics, metrics)
+                    .with_table(OtapPayloadType::NumberDataPoints, dp)
+                    .with_table(OtapPayloadType::NumberDpAttrs, dp_attrs),
+            )
+            .unwrap();
+
+        // `-0.0` ("-0") and `0.0` ("0") plus `true`/`false` must produce 2 distinct series rows.
+        assert_eq!(out.batch.num_rows(), 2);
+        let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
+        let labels: Vec<_> = (0..2)
+            .map(|r| decode_labels(&out.batch, &hot_labels, r))
+            .collect();
+        let offsets: Vec<&str> = labels
+            .iter()
+            .map(|m| m.get("offset").unwrap().as_str())
+            .collect();
+        assert!(offsets.contains(&"-0"));
+        assert!(offsets.contains(&"0"));
+        for m in &labels {
+            assert_eq!(m.get("slot").map(String::as_str), Some("42"));
+            assert!(!m.contains_key("replica"));
+            assert!(!m.contains_key("raw"));
+            assert!(!m.contains_key("empty_k"));
+        }
+    }
+
+    #[test]
+    fn covers_sparse_metrics_nullable_ids_out_of_order_dp_empty_histograms_and_exemplars() {
+        // Companion payload type round-trip checks (16..=24 + unknown).
+        for code in [
+            1, 2, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26,
+        ] {
+            let kind = OtapPayloadType::from_i32(code).expect("supported code");
+            assert_eq!(kind.as_i32(), code);
+        }
+        assert!(OtapPayloadType::from_i32(999).is_none());
+
+        // Empty batch.
+        let mut norm = OtapNormalizer::default();
+        let empty = OtapMetricBatch::default();
+        assert!(empty.is_empty());
+        let empty_out = norm.normalize(&empty).unwrap();
+        assert_eq!(empty_out.batch.num_rows(), 0);
+        assert_eq!(empty_out.stats.written_samples, 0);
+
+        // Sparse metric ID (> MAX_DENSE_METRIC_ID), nullable metric ID, nullable dp ID,
+        // out-of-order dp IDs (exercises Indexed binary search), Absent timestamp, negative ts,
+        // NO_RECORDED_VALUE overriding non-null value, and exemplar/histogram counting.
+        let metrics = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, true).with_metadata(plain_meta()),
+                Field::new("name", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![None, Some(70_000u32)])),
+                Arc::new(StringArray::from(vec!["unused_metric", "sparse_metric"])),
+            ],
+        )
+        .unwrap();
+
+        let dp = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, true).with_metadata(plain_meta()),
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("time_unix_nano", DataType::Int64, true),
+                Field::new("double_value", DataType::Float64, true),
+                Field::new("flags", DataType::UInt32, false),
+            ])),
+            vec![
+                // Out-of-order + null dp_id.
+                Arc::new(UInt32Array::from(vec![Some(20u32), None, Some(10u32)])),
+                Arc::new(UInt32Array::from(vec![70_000u32; 3])),
+                Arc::new(Int64Array::from(vec![
+                    Some(-500_000),
+                    None,
+                    Some(1_000_000),
+                ])),
+                Arc::new(Float64Array::from(vec![Some(99.0), Some(2.0), Some(3.0)])),
+                Arc::new(UInt32Array::from(vec![
+                    DATA_POINT_FLAG_NO_RECORDED_VALUE,
+                    0,
+                    0,
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let dp_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![10u32, 20])),
+                Arc::new(StringArray::from(vec!["replica", "replica"])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR; 2])),
+                Arc::new(StringArray::from(vec![Some("r1"), Some("r2")])),
+            ],
+        )
+        .unwrap();
+
+        let exemplars = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+            ])),
+            vec![Arc::new(UInt32Array::from(vec![10u32, 20]))],
+        )
+        .unwrap();
+
+        let otap = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, metrics)
+            .with_table(OtapPayloadType::NumberDataPoints, dp)
+            .with_table(OtapPayloadType::NumberDpAttrs, dp_attrs)
+            .with_table(OtapPayloadType::NumberDpExemplars, exemplars);
+        assert!(!otap.is_empty());
+
+        let out = norm.normalize(&otap).unwrap();
+        assert_eq!(out.stats.written_samples, 3);
+        assert_eq!(out.stats.skipped_exemplars, 2);
+        assert_eq!(out.batch.num_rows(), 3);
+
+        // Default config preserves `replica` labels, and `NO_RECORDED_VALUE` overrides `99.0`.
+        let samples = out.batch.column(5).as_list::<i32>();
+        let inner = samples.values().as_struct();
+        let ts = inner.column(0).as_primitive::<TimestampMillisecondType>();
+        let vals = inner.column(1).as_primitive::<Float64Type>();
+        assert!((0..3).any(|i| ts.value(i) == -1 && is_stale_nan(vals.value(i))));
+        assert!((0..3).any(|i| ts.value(i) == 0 && vals.value(i) == 2.0));
+        let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
+        assert!((0..3).any(|r| {
+            decode_labels(&out.batch, &hot_labels, r)
+                .get("replica")
+                .map(String::as_str)
+                == Some("r1")
+        }));
+    }
+
+    #[test]
+    fn clears_and_trims_scratch_buffers_after_large_or_failed_requests() {
+        let mut norm = OtapNormalizer::default();
+
+        // Spike batch exceeding MAX_RETAINED_SAMPLES (all same series -> coalesced into one run)
+        // and MAX_RETAINED_ATTR_INDEX (using unsorted/quasidelta attr table).
+        let n = MAX_RETAINED_SAMPLES + 500;
+        let dp_ids: Vec<u32> = (0..n as u32).rev().collect();
+        let dp_pids = vec![0u16; n];
+        let dp_ts: Vec<i64> = (0..n as i64).map(|i| i * 1_000_000).collect();
+        let dp_vals = vec![1.0f64; n];
+
+        let attrs_per_dp = 5usize;
+        let total_attrs = n * attrs_per_dp;
+        assert!(total_attrs > MAX_RETAINED_ATTR_INDEX);
+        let mut attr_pids = Vec::with_capacity(total_attrs);
+        for id in 0..n as u32 {
+            for _ in 0..attrs_per_dp {
+                attr_pids.push(id);
+            }
+        }
+        let dp_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("int", DataType::Int64, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(attr_pids)),
+                Arc::new(StringArray::from(vec!["k"; total_attrs])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_INT; total_attrs])),
+                Arc::new(Int64Array::from(vec![Some(12345i64); total_attrs])),
+            ],
+        )
+        .unwrap();
+
+        let spike = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["up"]))
+            .with_table(
+                OtapPayloadType::NumberDataPoints,
+                simple_dp(&dp_ids, &dp_pids, &dp_ts, &dp_vals),
+            )
+            .with_table(OtapPayloadType::NumberDpAttrs, dp_attrs);
+        let out = norm.normalize(&spike).unwrap();
+        assert_eq!(out.stats.written_samples, n as u64);
+
+        assert!(norm.dp_attr_index.is_empty());
+        assert!(norm.dp_attr_index.capacity() <= MAX_RETAINED_ATTR_INDEX);
+        assert!(norm.pending_samples.is_empty());
+        assert!(norm.pending_samples.capacity() <= MAX_RETAINED_SAMPLES);
+        assert!(norm.fmt_buf.is_empty());
+        assert!(norm.fmt_buf.capacity() <= MAX_RETAINED_FMT_BYTES);
+        assert!(norm.dp_key_replica_flags.is_empty());
+        assert!(norm.dp_key_replica_flags.capacity() <= MAX_RETAINED_KEY_FLAGS);
+
+        // Mid-batch failure must leave scratch clean and reusable for a subsequent valid batch.
+        let bad = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["up"]))
+            .with_table(
+                OtapPayloadType::NumberDataPoints,
+                simple_dp(&[0, 1], &[0, 99], &[1_000_000, 2_000_000], &[1.0, 2.0]),
+            );
+        assert!(norm.normalize(&bad).is_err());
+        assert!(norm.pending_samples.is_empty());
+        assert!(norm.dp_attr_index.is_empty());
+
+        let good = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["up"]))
+            .with_table(
+                OtapPayloadType::NumberDataPoints,
+                simple_dp(&[0], &[0], &[5_000_000], &[42.0]),
+            );
+        let reused = norm.normalize(&good).unwrap();
+        assert_eq!(reused.stats.written_samples, 1);
+    }
 }
