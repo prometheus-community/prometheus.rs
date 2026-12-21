@@ -1821,4 +1821,94 @@ mod promql_tests {
             vec![("__name__", "up"), ("job", "api"), ("namespace", "ns-a")]
         );
     }
+
+    #[test]
+    fn promql_path_backed_source_survives_runtime_drop() {
+        // Generate an incompressible file well past Vortex's 64 KiB initial tail read so reads must
+        // go through `FileSegmentSource`'s runtime-hosted I/O driver rather than the initial cache.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_val = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state as f64) * (1.0 / (1u64 << 53) as f64)
+        };
+        let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+        let mut expected_last = 0.0;
+        let mut eval_ts = 0i64;
+        for s in 0..24usize {
+            let pod = format!("pod-{s}");
+            let mut samples = Vec::with_capacity(1_500);
+            for i in 0..1_500usize {
+                let ts = 1_000_000 + (i as i64) * 100;
+                let v = next_val();
+                if s == 0 && i == 1_499 {
+                    expected_last = v;
+                    eval_ts = ts;
+                }
+                samples.push(Sample::new(ts, v));
+            }
+            builder
+                .push_series("big_metric", [("pod", pod.as_str())], samples)
+                .unwrap();
+        }
+        let built = builder.finish().unwrap();
+
+        let tmp_dir = TempTestDir::new();
+        let path = tmp_dir.child("large.vortex");
+
+        let new_rt = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+
+        let rt1 = new_rt();
+        let meta = rt1.block_on(async {
+            write_vortex_file(
+                &default_session(),
+                &path,
+                &built,
+                CompressionPreset::Compact,
+            )
+            .await
+            .unwrap()
+        });
+        assert!(
+            meta.size_bytes > 128 * 1024,
+            "expected file > 128 KiB to exceed initial tail read, got {} bytes",
+            meta.size_bytes
+        );
+
+        let entry = VortexFileEntry::from_path(&path, meta, built.batch.schema()).unwrap();
+        let source = LocalVortexSource::from_entries(default_session(), vec![entry]);
+
+        let assert_query = |rt: &tokio::runtime::Runtime| {
+            rt.block_on(async {
+                let engine = Engine::new();
+                let InstantResult::Vector(v) = engine
+                    .instant_query_async(&source, r#"big_metric{pod="pod-0"}"#, eval_ts)
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected vector");
+                };
+                let rows = series::decode(&v).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].values()[0].to_bits(), expected_last.to_bits());
+            });
+        };
+
+        // Open and cache on rt1, then drop rt1 completely.
+        assert_query(&rt1);
+        drop(rt1);
+
+        // A fresh runtime must reopen via the cached footer and succeed on both miss and hit.
+        let rt2 = new_rt();
+        assert_query(&rt2);
+        assert_query(&rt2);
+        drop(rt2);
+    }
 }
