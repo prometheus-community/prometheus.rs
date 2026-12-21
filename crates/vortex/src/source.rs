@@ -45,7 +45,6 @@ use vortex::array::arrays::Chunked;
 use vortex::array::arrays::chunked::ChunkedArrayExt;
 use vortex::array::stream::ArrayStreamExt;
 use vortex::array::{ArrayRef as VxArrayRef, VortexSessionExecute};
-use vortex::arrow::ExecuteArrowExt;
 use vortex::buffer::ByteBuffer;
 use vortex::dtype::{DType, Nullability};
 use vortex::expr::{Expression, and, eq, get_item, gt_eq, lit, lt_eq, root, select, variant_get};
@@ -56,6 +55,7 @@ use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 
 use crate::default_session;
+use crate::reader::{ChunkArrowExporter, validate_file_layout};
 
 /// Storage backing for one `.vortex` file registered in [`LocalVortexSource`].
 #[derive(Debug, Clone)]
@@ -575,15 +575,23 @@ async fn open_entry(
         return Ok(file.clone());
     }
 
+    let cached_footer = entry.cached_footer.get().cloned();
     let mut opts = session.open_options();
-    if let Some(footer) = entry.cached_footer.get() {
-        opts = opts.with_footer(footer.clone());
+    if let Some(footer) = cached_footer.clone() {
+        opts = opts.with_footer(footer);
+    } else {
+        // Load user metadata segments on first open so `validate_file_layout` verifies `prom.*`
+        // segments before the footer is cached for this immutable entry.
+        opts = opts.include_metadata();
     }
     let file = match &entry.backing {
         FileBacking::Path(p) => opts.open_path(p).await?,
         FileBacking::Buffer(b) => opts.open_buffer(b.clone())?,
     };
-    let _ = entry.cached_footer.set(file.footer().clone());
+    if cached_footer.is_none() {
+        validate_file_layout(&file, entry.schema.as_ref(), &entry.hot_labels)?;
+        let _ = entry.cached_footer.set(file.footer().clone());
+    }
 
     if let Some(cell) = cached_file {
         let cached = file.with_caching();
@@ -634,15 +642,14 @@ async fn scan_entry(
     } else {
         vec![all]
     };
-    let target_field = Field::new_struct("", sub_schema.fields().clone(), false);
+    let exporter = ChunkArrowExporter::new(sub_schema, &entry.hot_labels)?;
     let mut ctx = session.create_execution_ctx();
 
     for arr in chunks {
         if arr.is_empty() {
             continue;
         }
-        let arrow = arr.execute_arrow(Some(&target_field), &mut ctx)?;
-        let batch = RecordBatch::from(arrow.as_struct().clone());
+        let batch = exporter.export(arr, &entry.hot_labels, &mut ctx)?;
         let batch_idx = retained_batches.len();
         let prev_chunks = out_chunks.len();
         filter_batch_rows(
