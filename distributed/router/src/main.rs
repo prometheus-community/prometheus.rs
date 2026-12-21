@@ -17,10 +17,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow_flight::flight_service_server::FlightServiceServer;
+use futures_util::Stream;
 use prometheus_ingest::{DEFAULT_TENANT_ID, IngestConfig, OtapConfig, Rw2Config};
 use prometheus_router::{
-    DnsDiscovery, HttpState, Peer, PeerDiscovery, Router, ShardByLabels, StaticDiscovery,
-    http_router, otap_flight_service,
+    DnsDiscovery, HttpState, Peer, PeerDiscovery, Router, RouterOtapFlightService, ShardByLabels,
+    StaticDiscovery, http_router, otap_flight_service,
 };
 use prometheus_schema::SchemaConfig;
 use tonic::transport::Server as TonicServer;
@@ -244,7 +246,7 @@ async fn run(cli: CliConfig) -> Result<(), String> {
         .with_ingest(ingest)
         .map_err(|e| e.to_string())?;
 
-    let (discovery, _dns_poller): (Arc<dyn PeerDiscovery>, Option<tokio::task::JoinHandle<()>>) =
+    let (discovery, dns_poller): (Arc<dyn PeerDiscovery>, Option<tokio::task::JoinHandle<()>>) =
         if let Some(dns_name) = cli.dns_name {
             let dns = Arc::new(DnsDiscovery::new(dns_name));
             if let Err(err) = dns.resolve_once().await {
@@ -271,46 +273,128 @@ async fn run(cli: CliConfig) -> Result<(), String> {
     let http_listener = tokio::net::TcpListener::bind(&cli.web_listen)
         .await
         .map_err(|e| format!("binding HTTP {}: {e}", cli.web_listen))?;
-    eprintln!(
-        "prom-router listening for RW 2.0 HTTP on http://{}",
-        http_listener.local_addr().map_err(|e| e.to_string())?
-    );
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let flight_handle = if let Some(flight_addr) = cli.flight_listen {
-        let addr: std::net::SocketAddr = flight_addr
-            .parse()
-            .map_err(|e| format!("parsing --flight.listen-address {flight_addr:?}: {e}"))?;
-        let flight_svc =
+    let http_addr = http_listener.local_addr().map_err(|e| e.to_string())?;
+    let flight = if let Some(flight_addr) = cli.flight_listen {
+        let listener = tokio::net::TcpListener::bind(&flight_addr)
+            .await
+            .map_err(|e| format!("binding Flight {flight_addr}: {e}"))?;
+        let bound_addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let svc =
             otap_flight_service(Arc::clone(&router), otap_config, DEFAULT_TENANT_ID).into_server();
-        let mut rx = shutdown_rx.clone();
-        eprintln!("prom-router listening for OTAP Arrow Flight on grpc://{addr}");
-        Some(tokio::spawn(async move {
-            let _ = TonicServer::builder()
-                .add_service(flight_svc)
-                .serve_with_shutdown(addr, async move {
-                    let _ = rx.changed().await;
-                })
-                .await;
-        }))
+        Some((listener, bound_addr, svc))
     } else {
         None
     };
 
-    let http_state_shutdown = Arc::clone(&http_state);
-    axum::serve(http_listener, http_router(http_state))
-        .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            http_state_shutdown.set_stopping();
-            let _ = shutdown_tx.send(true);
-        })
-        .await
-        .map_err(|e| format!("HTTP server error: {e}"))?;
-
-    if let Some(handle) = flight_handle {
-        let _ = handle.await;
+    eprintln!("prom-router listening for RW 2.0 HTTP on http://{http_addr}");
+    if let Some((_, bound_addr, _)) = &flight {
+        eprintln!("prom-router listening for OTAP Arrow Flight on grpc://{bound_addr}");
     }
-    Ok(())
+
+    let flight_server = flight.map(|(listener, _, svc)| (listener, svc));
+    let res = serve_servers(http_listener, http_state, flight_server, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await;
+    if let Some(poller) = dns_poller {
+        poller.abort();
+    }
+    res
+}
+
+fn tcp_incoming(
+    listener: tokio::net::TcpListener,
+) -> impl Stream<Item = Result<tokio::net::TcpStream, std::io::Error>> {
+    futures_util::stream::unfold(listener, |l| async move {
+        let res = l.accept().await.map(|(s, _)| s);
+        Some((res, l))
+    })
+}
+
+async fn wait_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    let _ = rx.changed().await;
+}
+
+fn format_join_result<E: std::fmt::Display>(
+    name: &str,
+    res: Result<Result<(), E>, tokio::task::JoinError>,
+) -> Option<String> {
+    match res {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(format!("{name} error: {err}")),
+        Err(err) if err.is_cancelled() => None,
+        Err(err) => Some(format!("{name} task panicked: {err}")),
+    }
+}
+
+async fn serve_servers(
+    http_listener: tokio::net::TcpListener,
+    http_state: Arc<HttpState>,
+    flight: Option<(
+        tokio::net::TcpListener,
+        FlightServiceServer<RouterOtapFlightService>,
+    )>,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> Result<(), String> {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let http_state_for_serve = Arc::clone(&http_state);
+    let mut http_rx = shutdown_rx.clone();
+    let mut http_handle = Some(tokio::spawn(async move {
+        axum::serve(http_listener, http_router(http_state_for_serve))
+            .with_graceful_shutdown(async move { wait_shutdown(&mut http_rx).await })
+            .await
+    }));
+
+    let mut flight_handle = flight.map(|(listener, svc)| {
+        let mut rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            TonicServer::builder()
+                .add_service(svc)
+                .serve_with_incoming_shutdown(tcp_incoming(listener), async move {
+                    wait_shutdown(&mut rx).await;
+                })
+                .await
+        })
+    });
+
+    let mut first_error: Option<String> = None;
+    tokio::select! {
+        () = shutdown => {}
+        res = async { http_handle.as_mut().expect("http task active").await } => {
+            http_handle = None;
+            first_error = format_join_result("HTTP server", res);
+        }
+        res = async {
+            match flight_handle.as_mut() {
+                Some(h) => h.await,
+                None => std::future::pending().await,
+            }
+        } => {
+            flight_handle = None;
+            first_error = format_join_result("Flight server", res);
+        }
+    }
+
+    http_state.set_stopping();
+    let _ = shutdown_tx.send(true);
+    if let Some(h) = http_handle
+        && let Some(err) = format_join_result("HTTP server", h.await)
+    {
+        first_error.get_or_insert(err);
+    }
+    if let Some(h) = flight_handle
+        && let Some(err) = format_join_result("Flight server", h.await)
+    {
+        first_error.get_or_insert(err);
+    }
+
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -397,5 +481,22 @@ mod tests {
             .is_err()
         );
         assert!(parse(&["--ingester.endpoints=http://a:9095", "--shard.buckets=4",]).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_returns_error_when_flight_port_is_in_use() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let cli = CliConfig {
+            web_listen: "127.0.0.1:0".to_owned(),
+            flight_listen: Some(addr.to_string()),
+            endpoints: vec!["http://127.0.0.1:19999".to_owned()],
+            ..CliConfig::default()
+        };
+        let err = run(cli).await.unwrap_err();
+        assert!(
+            err.contains("binding Flight"),
+            "expected Flight bind error, got: {err}"
+        );
     }
 }
