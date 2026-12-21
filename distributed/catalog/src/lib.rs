@@ -178,6 +178,12 @@ impl FileDescriptor {
                 self.file_id
             )));
         }
+        if self.metric_names.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(CatalogError::InvalidInput(format!(
+                "file `{}` metric_names must be sorted and unique",
+                self.file_id
+            )));
+        }
         Ok(())
     }
 
