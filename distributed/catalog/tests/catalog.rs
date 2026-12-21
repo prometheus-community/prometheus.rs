@@ -13,14 +13,20 @@
 
 //! Deterministic tests for [`ObjectStoreCatalog`] on both `InMemory` and `LocalFileSystem` stores.
 
+use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
+use futures_util::stream::BoxStream;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use prometheus_catalog::{
     Catalog, CatalogError, CompactionCommit, FileDescriptor, ObjectStoreCatalog,
     ObjectStoreCatalogConfig, PruneQuery, Resolution,
@@ -493,4 +499,154 @@ async fn compaction_rejects_mixed_tenant_or_resolution() {
 
     // All original inputs remain active.
     assert_eq!(cat.retired_files().await.unwrap().len(), 0);
+}
+
+#[derive(Default, Debug)]
+struct Faults {
+    /// When true, `PutMode::Create` writes to `.commit.json` persist to `inner` and then return
+    /// `AlreadyExists`, simulating an `object_store` retry after a 5xx on a persisted write.
+    persist_then_already_exists_commits: bool,
+}
+
+#[derive(Debug)]
+struct FaultStore {
+    inner: Arc<dyn ObjectStore>,
+    faults: Mutex<Faults>,
+}
+
+impl FaultStore {
+    fn new(inner: Arc<dyn ObjectStore>, faults: Faults) -> Self {
+        Self {
+            inner,
+            faults: Mutex::new(faults),
+        }
+    }
+}
+
+impl fmt::Display for FaultStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FaultStore({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for FaultStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let fake_exists = matches!(opts.mode, PutMode::Create)
+            && location.as_ref().ends_with(".commit.json")
+            && self
+                .faults
+                .lock()
+                .unwrap()
+                .persist_then_already_exists_commits;
+        let res = self.inner.put_opts(location, payload, opts).await?;
+        if fake_exists {
+            return Err(object_store::Error::AlreadyExists {
+                path: location.to_string(),
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "injected already exists after persist",
+                )),
+            });
+        }
+        Ok(res)
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&ObjectPath>,
+        offset: &ObjectPath,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[tokio::test]
+async fn already_exists_after_own_write_persisted_succeeds() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let store: Arc<dyn ObjectStore> = Arc::new(FaultStore::new(
+        Arc::clone(&inner),
+        Faults {
+            persist_then_already_exists_commits: true,
+        },
+    ));
+    let cat = ObjectStoreCatalog::new(store, fast_config(10)).unwrap();
+
+    // `register_l0` sees its own `commit_id` at version 1 and does not append a duplicate commit 2.
+    let v1 = cat
+        .register_l0(vec![descriptor("a", "t1", 0, 1_000, 2_000, &["up"])])
+        .await
+        .unwrap();
+    assert_eq!(v1, 1);
+
+    // `commit_compaction` sees its own `commit_id` at version 2 instead of returning Conflict.
+    let v2 = cat
+        .commit_compaction(CompactionCommit {
+            expected_active_inputs: vec!["a".to_owned()],
+            new_outputs: vec![descriptor("l1", "t1", 1, 1_000, 2_000, &["up"])],
+            retired_at_ms: 5_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(v2, 2);
+
+    let reader = ObjectStoreCatalog::new(inner, fast_config(10)).unwrap();
+    assert_eq!(reader.refresh().await.unwrap(), 2);
+    let active = reader
+        .prune_files(&PruneQuery::new("t1", 0, 10_000))
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].file_id, "l1");
 }

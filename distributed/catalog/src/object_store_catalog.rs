@@ -16,7 +16,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
@@ -40,6 +41,21 @@ pub const DEFAULT_MAX_COMMIT_RETRIES: usize = 32;
 const COMMIT_SUFFIX: &str = ".commit.json";
 const CHECKPOINT_SUFFIX: &str = ".checkpoint.json";
 const LAST_CHECKPOINT_NAME: &str = "_last_checkpoint";
+
+static COMMIT_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Generates a 128-bit hex commit identifier using OS-seeded `RandomState`, process ID, wall time,
+/// and a process-local monotonic counter without adding a random/UUID crate dependency.
+fn next_commit_id() -> String {
+    let seq = COMMIT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let hi = RandomState::new().hash_one((nanos, pid, seq, 0u8));
+    let lo = RandomState::new().hash_one((nanos, pid, seq, 1u8));
+    format!("{hi:016x}{lo:016x}")
+}
 
 /// Configuration for [`ObjectStoreCatalog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +106,9 @@ impl ObjectStoreCatalogConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CommitLogEntry {
     version: u64,
+    /// Unique identifier for the logical commit so writers recognize their own entry on a retried
+    /// conditional PUT that returns `AlreadyExists`.
+    commit_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     add: Vec<FileDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -193,6 +212,14 @@ impl ObjectStoreCatalog {
         num.parse::<u64>().ok()
     }
 
+    async fn advance_latest_known_version(&self, version: u64) -> u64 {
+        let mut known = self.latest_known_version.write().await;
+        if version > *known {
+            *known = version;
+        }
+        *known
+    }
+
     /// Discovers the highest committed version without downloading or replaying commit contents.
     async fn discover_latest_version(&self) -> Result<u64> {
         let mut high = *self.latest_known_version.read().await;
@@ -216,11 +243,7 @@ impl ObjectStoreCatalog {
             }
         }
 
-        let mut known = self.latest_known_version.write().await;
-        if high > *known {
-            *known = high;
-        }
-        Ok(*known)
+        Ok(self.advance_latest_known_version(high).await)
     }
 
     async fn read_last_checkpoint(&self) -> Result<Option<LastCheckpoint>> {
@@ -295,30 +318,34 @@ impl ObjectStoreCatalog {
         let version = snap.version;
         drop(snap);
 
-        let mut known = self.latest_known_version.write().await;
-        if version > *known {
-            *known = version;
-        }
+        self.advance_latest_known_version(version).await;
         Ok(version)
     }
 
-    async fn try_put_commit(
-        &self,
-        entry: &CommitLogEntry,
-    ) -> std::result::Result<(), object_store::Error> {
-        let bytes = serde_json::to_vec(entry).map_err(|e| object_store::Error::Generic {
-            store: "prometheus-catalog",
-            source: Box::new(e),
-        })?;
+    /// Attempts to write `entry` with `PutMode::Create`.
+    ///
+    /// Returns `Ok(true)` if the write created the object or if `AlreadyExists` was caused by our
+    /// own earlier write persisting before a transient error and internal retry. Returns `Ok(false)`
+    /// if a different writer won `entry.version`.
+    async fn put_commit_idempotent(&self, entry: &CommitLogEntry) -> Result<bool> {
+        let bytes = serde_json::to_vec(entry)?;
         let path = self.commit_path(entry.version);
-        self.store
+        match self
+            .store
             .put_opts(
                 &path,
                 PutPayload::from(bytes),
                 PutOptions::from(PutMode::Create),
             )
-            .await?;
-        Ok(())
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::AlreadyExists { .. }) => {
+                let existing = self.read_commit(&path).await?;
+                Ok(existing.commit_id == entry.commit_id)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Writes a compacted checkpoint at the current synced version and updates `_last_checkpoint`.
@@ -402,6 +429,7 @@ impl Catalog for ObjectStoreCatalog {
 
         // Blind-append at N+1 after discovering the latest version N without replaying older
         // commit payloads.
+        let commit_id = next_commit_id();
         let mut last_err = String::new();
         for attempt in 0..self.config.max_commit_retries {
             let latest = self.discover_latest_version().await?;
@@ -410,30 +438,18 @@ impl Catalog for ObjectStoreCatalog {
             })?;
             let entry = CommitLogEntry {
                 version: next_version,
+                commit_id: commit_id.clone(),
                 add: files.clone(),
                 retire: Vec::new(),
             };
-            match self.try_put_commit(&entry).await {
-                Ok(()) => {
-                    let mut known = self.latest_known_version.write().await;
-                    if next_version > *known {
-                        *known = next_version;
-                    }
-                    drop(known);
-                    self.maybe_checkpoint(next_version).await;
-                    return Ok(next_version);
-                }
-                Err(object_store::Error::AlreadyExists { path, .. }) => {
-                    last_err = format!("commit version {next_version} already exists ({path})");
-                    let mut known = self.latest_known_version.write().await;
-                    if next_version > *known {
-                        *known = next_version;
-                    }
-                    drop(known);
-                    self.backoff(attempt).await;
-                }
-                Err(e) => return Err(e.into()),
+            if self.put_commit_idempotent(&entry).await? {
+                self.advance_latest_known_version(next_version).await;
+                self.maybe_checkpoint(next_version).await;
+                return Ok(next_version);
             }
+            last_err = format!("commit version {next_version} already exists");
+            self.advance_latest_known_version(next_version).await;
+            self.backoff(attempt).await;
         }
 
         Err(CatalogError::RetriesExhausted {
@@ -522,6 +538,7 @@ impl Catalog for ObjectStoreCatalog {
             }
         }
 
+        let commit_id = next_commit_id();
         let mut last_err = String::new();
         for attempt in 0..self.config.max_commit_retries {
             let current_version = self.sync_snapshot().await?;
@@ -599,32 +616,24 @@ impl Catalog for ObjectStoreCatalog {
             })?;
             let entry = CommitLogEntry {
                 version: next_version,
+                commit_id: commit_id.clone(),
                 add: commit.new_outputs.clone(),
                 retire: retire_entries,
             };
 
-            match self.try_put_commit(&entry).await {
-                Ok(()) => {
-                    {
-                        let mut snap = self.snapshot.write().await;
-                        if snap.version + 1 == next_version {
-                            snap.apply(entry)?;
-                        }
+            if self.put_commit_idempotent(&entry).await? {
+                {
+                    let mut snap = self.snapshot.write().await;
+                    if snap.version + 1 == next_version {
+                        snap.apply(entry)?;
                     }
-                    let mut known = self.latest_known_version.write().await;
-                    if next_version > *known {
-                        *known = next_version;
-                    }
-                    drop(known);
-                    self.maybe_checkpoint(next_version).await;
-                    return Ok(next_version);
                 }
-                Err(object_store::Error::AlreadyExists { path, .. }) => {
-                    last_err = format!("commit version {next_version} already exists ({path})");
-                    self.backoff(attempt).await;
-                }
-                Err(e) => return Err(e.into()),
+                self.advance_latest_known_version(next_version).await;
+                self.maybe_checkpoint(next_version).await;
+                return Ok(next_version);
             }
+            last_err = format!("commit version {next_version} already exists");
+            self.backoff(attempt).await;
         }
 
         Err(CatalogError::RetriesExhausted {
