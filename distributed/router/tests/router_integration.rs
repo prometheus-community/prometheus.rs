@@ -592,7 +592,7 @@ async fn metric_name_sharding_routes_rw2_and_otap_handles_scale_out_and_backpres
     for m in &metrics {
         let pair = [(COL_NAME, m.as_str())];
         let expected_owner = RendezvousRouter
-            .route("tenant-a", ShardKey::Labels(&pair), &peers_4)
+            .route("tenant-a", ShardKey::labels(&pair), &peers_4)
             .unwrap();
         assert!(
             sinks[expected_owner]
@@ -606,7 +606,7 @@ async fn metric_name_sharding_routes_rw2_and_otap_handles_scale_out_and_backpres
     // HTTP 429 while still reporting samples written to healthy shards.
     let first_pair = [(COL_NAME, metrics[0].as_str())];
     let failing_idx = RendezvousRouter
-        .route("tenant-a", ShardKey::Labels(&first_pair), &peers_4)
+        .route("tenant-a", ShardKey::labels(&first_pair), &peers_4)
         .unwrap();
     sinks[failing_idx].set_fail(Some(|| {
         IngestError::RateLimited("disk 85% full".to_owned())
@@ -654,4 +654,94 @@ async fn metric_name_sharding_routes_rw2_and_otap_handles_scale_out_and_backpres
     h1.abort();
     h2.abort();
     h3.abort();
+}
+
+#[tokio::test]
+async fn target_sharding_with_stateless_sub_shard_splits_whale_target_across_ingesters() {
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    let (p1, ing1, h1) = spawn_mock_ingester("ingester-1").await;
+    let (p2, ing2, h2) = spawn_mock_ingester("ingester-2").await;
+
+    let discovery = Arc::new(StaticDiscovery::new(vec![p0, p1, p2]));
+    let shard_cfg = ShardByLabels::new(["job", "instance"])
+        .unwrap()
+        .with_sub_shard("job", "kube-state-metrics", 8)
+        .unwrap();
+    let router = Arc::new(Router::new(discovery).with_shard_by_labels(shard_cfg));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+
+    let whale_metrics: Vec<String> = (0..60).map(|i| format!("kube_pod_metric_{i:02}")).collect();
+    for round in 0..2i64 {
+        let sample = if round == 0 {
+            &[(1_000i64, 1.0)][..]
+        } else {
+            &[(2_000i64, 2.0)][..]
+        };
+        let mut series: Vec<Rw2Series<'_>> = vec![
+            ("up", "api", "10.0.0.1:8080", sample),
+            ("cpu_seconds", "api", "10.0.0.1:8080", sample),
+            ("mem_bytes", "api", "10.0.0.1:8080", sample),
+        ];
+        for m in &whale_metrics {
+            series.push((m.as_str(), "kube-state-metrics", "ksm-0:8080", sample));
+        }
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/write")
+                    .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                    .header(header::CONTENT_ENCODING, "snappy")
+                    .header(TENANT_HEADER, "prod")
+                    .body(Body::from(encode_rw2_snappy(&series)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    // Normal target ("api", "10.0.0.1:8080") stays pinned strictly to 1 ingester.
+    let api_key = (
+        "prod".to_owned(),
+        "api".to_owned(),
+        "10.0.0.1:8080".to_owned(),
+    );
+    let api_owners = [&ing0, &ing1, &ing2]
+        .iter()
+        .filter(|ing| ing.target_keys().contains(&api_key))
+        .count();
+    assert_eq!(api_owners, 1);
+
+    // Whale target ("kube-state-metrics", "ksm-0:8080") spreads across at least 2 ingesters, and
+    // each individual series_id stays deterministically pinned to one ingester across both rounds.
+    let ksm_key = (
+        "prod".to_owned(),
+        "kube-state-metrics".to_owned(),
+        "ksm-0:8080".to_owned(),
+    );
+    let ksm_owners = [&ing0, &ing1, &ing2]
+        .iter()
+        .filter(|ing| ing.target_keys().contains(&ksm_key))
+        .count();
+    assert!(
+        ksm_owners >= 2,
+        "expected whale target to split across >= 2 ingesters, landed on {ksm_owners}"
+    );
+
+    let s0 = ing0.series_keys();
+    let s1 = ing1.series_keys();
+    let s2 = ing2.series_keys();
+    assert!(s0.is_disjoint(&s1));
+    assert!(s0.is_disjoint(&s2));
+    assert!(s1.is_disjoint(&s2));
+    assert_eq!(s0.len() + s1.len() + s2.len(), 63);
+    assert_eq!(
+        ing0.total_samples() + ing1.total_samples() + ing2.total_samples(),
+        126
+    );
+
+    h0.abort();
+    h1.abort();
+    h2.abort();
 }

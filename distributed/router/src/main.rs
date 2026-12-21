@@ -45,6 +45,8 @@ flags:
   --ingester.dns-name=<host:port>       Headless DNS name polled for prom-ingester Flight peers
   --ingester.dns-poll-interval-secs=<n> DNS refresh interval in seconds (default 10)
   --shard.by-labels=<l1,l2,...>         Label names to shard by (e.g. job,instance or __name__; default empty = series_id)
+  --shard.buckets=<n>                   Default virtual buckets per shard group via series_id % n (default 1)
+  --shard.sub-shard=<k=v:n,...>         Stateless sub-sharding rules for heavy groups (e.g. job=kube-state-metrics:8)
   --replica-labels=<l1,l2,...>          HA replica labels to strip before hashing series_id
   --hot-labels=<l1,l2,...>              Shredded hot labels (overrides SchemaConfig defaults)
   -h, --help                            Show this help
@@ -58,6 +60,8 @@ struct CliConfig {
     dns_name: Option<String>,
     dns_poll_secs: u64,
     shard_by_labels: Vec<String>,
+    shard_buckets: u32,
+    sub_shards: Vec<(String, String, u32)>,
     replica_labels: Vec<String>,
     hot_labels: Option<Vec<String>>,
 }
@@ -71,6 +75,8 @@ impl Default for CliConfig {
             dns_name: None,
             dns_poll_secs: DEFAULT_DNS_POLL_SECS,
             shard_by_labels: Vec::new(),
+            shard_buckets: 1,
+            sub_shards: Vec::new(),
             replica_labels: Vec::new(),
             hot_labels: None,
         }
@@ -115,6 +121,32 @@ fn split_csv(val: &str) -> Vec<String> {
         .collect()
 }
 
+fn parse_sub_shard_spec(spec: &str) -> Result<(String, String, u32), String> {
+    let (label, rest) = spec.split_once('=').ok_or_else(|| {
+        format!("invalid --shard.sub-shard {spec:?}: expected label=value:buckets")
+    })?;
+    let (value, buckets_str) = rest.rsplit_once(':').ok_or_else(|| {
+        format!("invalid --shard.sub-shard {spec:?}: expected label=value:buckets")
+    })?;
+    let label = label.trim();
+    let value = value.trim();
+    if label.is_empty() || value.is_empty() {
+        return Err(format!(
+            "invalid --shard.sub-shard {spec:?}: label and value must be non-empty"
+        ));
+    }
+    let buckets: u32 = buckets_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --shard.sub-shard buckets in {spec:?}"))?;
+    if buckets == 0 {
+        return Err(format!(
+            "invalid --shard.sub-shard {spec:?}: buckets must be >= 1"
+        ));
+    }
+    Ok((label.to_owned(), value.to_owned(), buckets))
+}
+
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliConfig>, String> {
     let mut cfg = CliConfig::default();
     while let Some(arg) = args.next() {
@@ -156,6 +188,20 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliConfig
                 cfg.dns_poll_secs = secs;
             }
             "--shard.by-labels" => cfg.shard_by_labels.extend(split_csv(&val)),
+            "--shard.buckets" => {
+                let buckets: u32 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --shard.buckets {val:?}"))?;
+                if buckets == 0 {
+                    return Err("--shard.buckets must be >= 1".to_owned());
+                }
+                cfg.shard_buckets = buckets;
+            }
+            "--shard.sub-shard" => {
+                for spec in split_csv(&val) {
+                    cfg.sub_shards.push(parse_sub_shard_spec(&spec)?);
+                }
+            }
             "--replica-labels" => cfg.replica_labels.extend(split_csv(&val)),
             "--hot-labels" => cfg.hot_labels = Some(split_csv(&val)),
             other => return Err(format!("unknown argument {other:?}")),
@@ -169,6 +215,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliConfig
     }
     if cfg.endpoints.is_empty() && cfg.dns_name.is_none() {
         return Err("one of --ingester.endpoints or --ingester.dns-name is required".to_owned());
+    }
+    if cfg.shard_by_labels.is_empty() && (cfg.shard_buckets > 1 || !cfg.sub_shards.is_empty()) {
+        return Err(
+            "--shard.buckets > 1 and --shard.sub-shard require non-empty --shard.by-labels"
+                .to_owned(),
+        );
     }
     Ok(Some(cfg))
 }
@@ -205,7 +257,15 @@ async fn run(cli: CliConfig) -> Result<(), String> {
             (Arc::new(StaticDiscovery::new(peers)), None)
         };
 
-    let shard_by_labels = ShardByLabels::new(cli.shard_by_labels).map_err(|e| e.to_string())?;
+    let mut shard_by_labels = ShardByLabels::new(cli.shard_by_labels).map_err(|e| e.to_string())?;
+    shard_by_labels = shard_by_labels
+        .with_default_buckets(cli.shard_buckets)
+        .map_err(|e| e.to_string())?;
+    for (label, value, buckets) in cli.sub_shards {
+        shard_by_labels = shard_by_labels
+            .with_sub_shard(label, value, buckets)
+            .map_err(|e| e.to_string())?;
+    }
     let router = Arc::new(Router::new(discovery).with_shard_by_labels(shard_by_labels));
     let http_state = Arc::new(HttpState::new(Arc::clone(&router), rw2_config));
     let http_listener = tokio::net::TcpListener::bind(&cli.web_listen)
@@ -271,6 +331,8 @@ mod tests {
             "--flight.listen-address=none",
             "--ingester.endpoints=http://10.0.0.1:9095,http://10.0.0.2:9095",
             "--shard.by-labels=job,instance",
+            "--shard.buckets=2",
+            "--shard.sub-shard=job=kube-state-metrics:8,instance=10.0.0.1:8080:4",
             "--replica-labels=replica,prometheus_replica",
         ])
         .unwrap()
@@ -282,6 +344,14 @@ mod tests {
             vec!["http://10.0.0.1:9095", "http://10.0.0.2:9095"]
         );
         assert_eq!(cfg.shard_by_labels, vec!["job", "instance"]);
+        assert_eq!(cfg.shard_buckets, 2);
+        assert_eq!(
+            cfg.sub_shards,
+            vec![
+                ("job".to_owned(), "kube-state-metrics".to_owned(), 8),
+                ("instance".to_owned(), "10.0.0.1:8080".to_owned(), 4),
+            ]
+        );
         assert_eq!(cfg.replica_labels, vec!["replica", "prometheus_replica"]);
 
         let dns_cfg = parse(&[
@@ -293,6 +363,8 @@ mod tests {
         .unwrap();
         assert_eq!(dns_cfg.dns_name.as_deref(), Some("prom-ingester:9095"));
         assert_eq!(dns_cfg.dns_poll_secs, 5);
+        assert_eq!(dns_cfg.shard_buckets, 1);
+        assert!(dns_cfg.sub_shards.is_empty());
 
         assert!(
             parse(&[
@@ -301,5 +373,29 @@ mod tests {
             ])
             .is_err()
         );
+        assert!(
+            parse(&[
+                "--ingester.endpoints=http://a:9095",
+                "--shard.by-labels=job",
+                "--shard.sub-shard=badformat",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--ingester.endpoints=http://a:9095",
+                "--shard.by-labels=job",
+                "--shard.sub-shard=job=ksm:0",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--ingester.endpoints=http://a:9095",
+                "--shard.sub-shard=job=ksm:8",
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--ingester.endpoints=http://a:9095", "--shard.buckets=4",]).is_err());
     }
 }
