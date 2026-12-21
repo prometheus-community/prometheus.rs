@@ -263,36 +263,37 @@ impl ObjectStoreCatalog {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    /// Synchronizes the cached snapshot up to the latest commit in object storage by loading the
-    /// latest checkpoint (when cold or behind a newer checkpoint) and tailing commits via
-    /// `list_with_offset`.
-    async fn sync_snapshot(&self) -> Result<u64> {
-        let mut snap = self.snapshot.write().await;
-
-        // On cold start (version 0), jump straight to the latest checkpoint if one exists so
-        // readers never replay from commit 1.
-        if snap.version == 0
-            && let Some(last_cp) = self.read_last_checkpoint().await?
-        {
-            // Derive the path from `version` rather than deserializing a stored string so
-            // percent-encoded prefixes (such as `team~a/catalog`) are not encoded twice.
-            let cp_path = self.checkpoint_path(last_cp.version);
-            match self.store.get(&cp_path).await {
-                Ok(resp) => {
-                    let bytes = resp.bytes().await?;
-                    let loaded: CatalogSnapshot = serde_json::from_slice(&bytes)?;
-                    *snap = loaded;
-                }
-                Err(object_store::Error::NotFound { .. }) => {
-                    // Fall back to replaying commits if the checkpoint file vanished.
-                }
-                Err(e) => return Err(e.into()),
-            }
+    async fn load_checkpoint_at_least(&self, min_version: u64) -> Result<Option<CatalogSnapshot>> {
+        let Some(last_cp) = self.read_last_checkpoint().await? else {
+            return Ok(None);
+        };
+        if last_cp.version < min_version {
+            return Ok(None);
         }
+        // Derive the path from `version` rather than deserializing a stored string so
+        // percent-encoded prefixes (such as `team~a/catalog`) are not encoded twice.
+        let cp_path = self.checkpoint_path(last_cp.version);
+        match self.store.get(&cp_path).await {
+            Ok(resp) => {
+                let bytes = resp.bytes().await?;
+                let loaded: CatalogSnapshot = serde_json::from_slice(&bytes)?;
+                if loaded.version != last_cp.version {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "checkpoint `{cp_path}` reports version {}, expected {}",
+                        loaded.version, last_cp.version
+                    )));
+                }
+                Ok(Some(loaded))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
 
+    async fn list_commits_after(&self, version: u64) -> Result<Vec<(u64, ObjectPath)>> {
         let commits_prefix = self.commits_prefix();
-        let mut stream = if snap.version > 0 {
-            let offset = self.commit_path(snap.version);
+        let mut stream = if version > 0 {
+            let offset = self.commit_path(version);
             self.store.list_with_offset(Some(&commits_prefix), &offset)
         } else {
             self.store.list(Some(&commits_prefix))
@@ -300,19 +301,72 @@ impl ObjectStoreCatalog {
 
         let mut pending: Vec<(u64, ObjectPath)> = Vec::new();
         while let Some(meta) = stream.try_next().await? {
-            if let Some(version) = Self::parse_commit_version(&meta.location)
-                && version > snap.version
+            if let Some(v) = Self::parse_commit_version(&meta.location)
+                && v > version
             {
-                pending.push((version, meta.location));
+                pending.push((v, meta.location));
             }
         }
         // `LocalFileSystem::list_with_offset` does not guarantee sorted order on every OS, so sort
-        // by sequence number before applying.
-        pending.sort_unstable_by_key(|(version, _)| *version);
+        // and deduplicate by sequence number before applying.
+        pending.sort_unstable_by_key(|(v, _)| *v);
+        pending.dedup_by_key(|(v, _)| *v);
+        Ok(pending)
+    }
 
-        for (_, path) in pending {
-            let entry = self.read_commit(&path).await?;
-            snap.apply(entry)?;
+    /// Synchronizes the cached snapshot up to the latest commit in object storage by loading the
+    /// latest checkpoint (when cold or when a gap is covered by a newer checkpoint) and tailing
+    /// contiguous commits via `list_with_offset`.
+    async fn sync_snapshot(&self) -> Result<u64> {
+        let mut snap = self.snapshot.write().await;
+
+        // On cold start (version 0), jump straight to the latest checkpoint if one exists so
+        // readers never replay from commit 1.
+        if snap.version == 0
+            && let Some(loaded) = self.load_checkpoint_at_least(1).await?
+        {
+            *snap = loaded;
+        }
+
+        let mut retried_gap_at: Option<u64> = None;
+        loop {
+            let pending = self.list_commits_after(snap.version).await?;
+            let mut gap: Option<(u64, u64)> = None;
+            for (version, path) in pending {
+                let expected = snap.version.checked_add(1).ok_or_else(|| {
+                    CatalogError::InvalidInput("catalog sequence version overflowed u64".to_owned())
+                })?;
+                if version != expected {
+                    gap = Some((expected, version));
+                    break;
+                }
+                let entry = self.read_commit(&path).await?;
+                if entry.version != expected {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "commit `{path}` reports version {}, expected {expected}",
+                        entry.version
+                    )));
+                }
+                snap.apply(entry)?;
+            }
+
+            let Some((expected, found)) = gap else {
+                break;
+            };
+            // Re-list once before failing in case a listing raced with a concurrent writer (for
+            // example a `LocalFileSystem` directory walk).
+            if retried_gap_at != Some(expected) {
+                retried_gap_at = Some(expected);
+                continue;
+            }
+            // If the gap persists, jump forward when a newer checkpoint covers `expected` (for
+            // example after older commits were pruned while this reader lagged behind).
+            if let Some(loaded) = self.load_checkpoint_at_least(expected).await? {
+                *snap = loaded;
+                retried_gap_at = None;
+                continue;
+            }
+            return Err(CatalogError::MissingCommit { expected, found });
         }
 
         let version = snap.version;

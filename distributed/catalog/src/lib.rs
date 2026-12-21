@@ -57,6 +57,15 @@ pub enum CatalogError {
         last_error: String,
     },
 
+    /// Commit log listing jumped past an expected contiguous sequence version.
+    #[error("missing commit log version {expected} (next observed: {found})")]
+    MissingCommit {
+        /// Next contiguous commit version expected by the reader.
+        expected: u64,
+        /// Lowest higher commit version observed in the listing.
+        found: u64,
+    },
+
     /// Underlying `object_store` I/O failure.
     #[error("object store error: {0}")]
     ObjectStore(#[from] object_store::Error),
