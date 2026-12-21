@@ -127,7 +127,6 @@ impl CatalogSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LastCheckpoint {
     version: u64,
-    checkpoint_path: String,
 }
 
 /// Embedded [`Catalog`] persisted directly on `object_store` via `PutMode::Create` numbered commits
@@ -247,7 +246,9 @@ impl ObjectStoreCatalog {
         if snap.version == 0
             && let Some(last_cp) = self.read_last_checkpoint().await?
         {
-            let cp_path = ObjectPath::from(last_cp.checkpoint_path.as_str());
+            // Derive the path from `version` rather than deserializing a stored string so
+            // percent-encoded prefixes (such as `team~a/catalog`) are not encoded twice.
+            let cp_path = self.checkpoint_path(last_cp.version);
             match self.store.get(&cp_path).await {
                 Ok(resp) => {
                     let bytes = resp.bytes().await?;
@@ -346,10 +347,7 @@ impl ObjectStoreCatalog {
             None => true,
         };
         if should_update {
-            let pointer = LastCheckpoint {
-                version,
-                checkpoint_path: cp_path.to_string(),
-            };
+            let pointer = LastCheckpoint { version };
             let ptr_bytes = serde_json::to_vec(&pointer)?;
             self.store
                 .put(&self.last_checkpoint_path(), PutPayload::from(ptr_bytes))
