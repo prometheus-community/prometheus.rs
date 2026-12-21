@@ -511,6 +511,8 @@ struct Faults {
     hidden_list_path: Option<String>,
     /// Optional countdown of listing calls during which `hidden_list_path` stays hidden.
     hidden_list_calls: Option<usize>,
+    /// Optional path prefix for which `put_opts` fails with a generic store error.
+    fail_put_prefix: Option<String>,
 }
 
 #[derive(Debug)]
@@ -555,13 +557,26 @@ impl ObjectStore for FaultStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        let fake_exists = matches!(opts.mode, PutMode::Create)
-            && location.as_ref().ends_with(".commit.json")
-            && self
-                .faults
-                .lock()
-                .unwrap()
-                .persist_then_already_exists_commits;
+        let (fail_put, fake_exists) = {
+            let f = self.faults.lock().unwrap();
+            let fail = f
+                .fail_put_prefix
+                .as_deref()
+                .is_some_and(|p| location.as_ref().starts_with(p));
+            let exists = matches!(opts.mode, PutMode::Create)
+                && location.as_ref().ends_with(".commit.json")
+                && f.persist_then_already_exists_commits;
+            (fail, exists)
+        };
+        if fail_put {
+            return Err(object_store::Error::Generic {
+                store: "FaultStore",
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected put failure",
+                )),
+            });
+        }
         let res = self.inner.put_opts(location, payload, opts).await?;
         if fake_exists {
             return Err(object_store::Error::AlreadyExists {
@@ -793,4 +808,25 @@ async fn sync_reloads_newer_checkpoint_when_commits_pruned() {
             .len(),
         5
     );
+}
+
+#[tokio::test]
+async fn automatic_checkpoint_failure_is_counted_without_failing_commit() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let store: Arc<dyn ObjectStore> = Arc::new(FaultStore::new(
+        inner,
+        Faults {
+            fail_put_prefix: Some("v1/catalog/checkpoints/".to_owned()),
+            ..Faults::default()
+        },
+    ));
+    let cat = ObjectStoreCatalog::new(store, fast_config(1)).unwrap();
+
+    assert_eq!(cat.checkpoint_failures(), 0);
+    let version = cat
+        .register_l0(vec![descriptor("f1", "t1", 0, 100, 200, &["up"])])
+        .await
+        .unwrap();
+    assert_eq!(version, 1);
+    assert_eq!(cat.checkpoint_failures(), 1);
 }

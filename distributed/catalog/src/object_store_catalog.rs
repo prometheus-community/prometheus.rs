@@ -168,6 +168,8 @@ pub struct ObjectStoreCatalog {
     snapshot: RwLock<CatalogSnapshot>,
     /// Highest commit version known to blind-append writers (`register_l0`), avoiding full replay.
     latest_known_version: RwLock<u64>,
+    /// Number of best-effort automatic checkpoints that failed after a commit succeeded.
+    checkpoint_failures: AtomicU64,
 }
 
 impl ObjectStoreCatalog {
@@ -181,7 +183,14 @@ impl ObjectStoreCatalog {
             config,
             snapshot: RwLock::new(CatalogSnapshot::default()),
             latest_known_version: RwLock::new(0),
+            checkpoint_failures: AtomicU64::new(0),
         })
+    }
+
+    /// Returns how many best-effort automatic checkpoints failed after a commit succeeded.
+    #[must_use]
+    pub fn checkpoint_failures(&self) -> u64 {
+        self.checkpoint_failures.load(Ordering::Relaxed)
     }
 
     fn commits_prefix(&self) -> ObjectPath {
@@ -449,8 +458,11 @@ impl ObjectStoreCatalog {
             && committed_version.is_multiple_of(self.config.checkpoint_interval)
         {
             // Checkpointing is a read optimization; never fail an already-committed log write if
-            // the best-effort checkpoint races or hits a transient error.
-            let _ = self.write_checkpoint().await;
+            // the best-effort checkpoint races or hits a transient error, but count the failure so
+            // callers can surface persistent write errors (for example via metrics or alerts).
+            if self.write_checkpoint().await.is_err() {
+                self.checkpoint_failures.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
