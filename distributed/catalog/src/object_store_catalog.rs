@@ -427,7 +427,9 @@ impl ObjectStoreCatalog {
             Err(e) => return Err(e.into()),
         }
 
-        // Only advance `_last_checkpoint` monotonically.
+        // Best-effort update: the read and `put` are separate, so a slow writer can overwrite
+        // `_last_checkpoint` with an older version (costing only extra commit replay today).
+        // Future commit pruning must not rely on this pointer moving monotonically.
         let should_update = match self.read_last_checkpoint().await? {
             Some(existing) => version > existing.version,
             None => true,
