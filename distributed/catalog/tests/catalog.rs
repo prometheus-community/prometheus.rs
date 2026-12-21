@@ -362,3 +362,37 @@ async fn rejects_unsorted_or_duplicate_metric_names() {
         );
     }
 }
+
+#[tokio::test]
+async fn checkpoint_reload_with_encoded_prefix() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut cfg = fast_config(4);
+    cfg.prefix = "team~a/catalog".to_owned();
+    let writer = ObjectStoreCatalog::new(Arc::clone(&store), cfg.clone()).unwrap();
+
+    for i in 1..=5u64 {
+        writer
+            .register_l0(vec![descriptor(
+                &format!("f-{i}"),
+                "team~a",
+                0,
+                (i as i64) * 100,
+                (i as i64) * 100 + 50,
+                &["up"],
+            )])
+            .await
+            .unwrap();
+    }
+    for v in 1..=4u64 {
+        let p = ObjectPath::from(format!("team~a/catalog/commits/{v:020}.commit.json"));
+        store.delete(&p).await.unwrap();
+    }
+
+    let reader = ObjectStoreCatalog::new(store, cfg).unwrap();
+    assert_eq!(reader.refresh().await.unwrap(), 5);
+    let files = reader
+        .prune_files(&PruneQuery::new("team~a", 0, 10_000))
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 5);
+}
