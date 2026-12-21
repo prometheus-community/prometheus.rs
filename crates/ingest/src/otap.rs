@@ -1492,8 +1492,12 @@ impl<'a> AttrTable<'a> {
     }
 
     /// Returns `true` when rows `a` and `b` carry identical `(type, key, non-null value)`.
+    ///
+    /// When `bit_exact_doubles` is `true` (series coalescing), `ATTR_TYPE_DOUBLE` compares raw
+    /// IEEE-754 bit patterns so `-0.0` (`"-0"`) and `0.0` (`"0"`) never coalesce; when `false`
+    /// (quasi-delta decoding), it uses IEEE-754 `==` matching `otel-arrow`.
     #[inline]
-    fn same_attr_row(&self, a: usize, b: usize) -> bool {
+    fn same_attr_row(&self, a: usize, b: usize, bit_exact_doubles: bool) -> bool {
         if self.attr_type.is_null(a) || self.attr_type.is_null(b) {
             return false;
         }
@@ -1504,9 +1508,15 @@ impl<'a> AttrTable<'a> {
         match ta {
             ATTR_TYPE_STR => self.str_col.as_ref().is_some_and(|c| c.eq_valid_rows(a, b)),
             ATTR_TYPE_INT => self.int_col.as_ref().is_some_and(|c| c.eq_valid_rows(a, b)),
-            ATTR_TYPE_DOUBLE => self
-                .double_col
-                .is_some_and(|c| c.is_valid(a) && c.is_valid(b) && c.value(a) == c.value(b)),
+            ATTR_TYPE_DOUBLE => self.double_col.is_some_and(|c| {
+                c.is_valid(a)
+                    && c.is_valid(b)
+                    && if bit_exact_doubles {
+                        c.value(a).to_bits() == c.value(b).to_bits()
+                    } else {
+                        c.value(a) == c.value(b)
+                    }
+            }),
             ATTR_TYPE_BOOL => self
                 .bool_col
                 .is_some_and(|c| c.is_valid(a) && c.is_valid(b) && c.value(a) == c.value(b)),
@@ -1628,7 +1638,7 @@ impl<'a> AttrTable<'a> {
                 AttrParentEncoding::Plain => raw,
                 AttrParentEncoding::Delta => wrap_add(prev, raw),
                 AttrParentEncoding::QuasiDelta => {
-                    if row > 0 && self.same_attr_row(row - 1, row) {
+                    if row > 0 && self.same_attr_row(row - 1, row, false) {
                         wrap_add(prev, raw)
                     } else {
                         raw
@@ -2000,7 +2010,7 @@ impl<'a> DpAttrLookup<'a> {
         for i in 0..len {
             let ra = a.attr_row(i, index);
             let rb = b.attr_row(i, index);
-            if !table.same_attr_row(ra, rb) {
+            if !table.same_attr_row(ra, rb, true) {
                 return false;
             }
         }
