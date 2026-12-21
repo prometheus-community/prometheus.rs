@@ -1,0 +1,441 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Multi-ingester integration tests for `prom-router` over loopback Arrow Flight and HTTP.
+
+use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, UInt16Array,
+};
+use arrow_flight::flight_service_client::FlightServiceClient;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use futures_util::Stream;
+use prometheus_ingest::{
+    CanonicalBatch, CanonicalBatchSink, CanonicalFlightService, HEADER_WRITTEN_SAMPLES,
+    IngestError, OtapConfig, OtapMetricBatch, RW2_CONTENT_TYPE, Rw2Config, TENANT_HEADER,
+    encode_otap_flight_data,
+};
+use prometheus_router::{
+    HttpState, Peer, RendezvousRouter, Router, ShardRouter, StaticDiscovery, http_router,
+    otap_flight_service,
+};
+use prometheus_schema::COL_NAME;
+use tonic::transport::{Endpoint, Server};
+use tower::ServiceExt;
+
+/// Mock `prom-ingester` receiving canonical `chunk_hot_variant_v1` batches over Arrow Flight.
+struct MockIngester {
+    received: Mutex<Vec<(String, Vec<String>, u64)>>,
+    fail_mode: Mutex<Option<fn() -> IngestError>>,
+}
+
+impl MockIngester {
+    fn new() -> Self {
+        Self {
+            received: Mutex::new(Vec::new()),
+            fail_mode: Mutex::new(None),
+        }
+    }
+
+    fn set_fail(&self, f: Option<fn() -> IngestError>) {
+        *self.fail_mode.lock().unwrap() = f;
+    }
+
+    fn metric_keys(&self) -> HashSet<(String, String)> {
+        let mut out = HashSet::new();
+        for (tenant, metrics, _) in self.received.lock().unwrap().iter() {
+            for m in metrics {
+                out.insert((tenant.clone(), m.clone()));
+            }
+        }
+        out
+    }
+
+    fn total_samples(&self) -> u64 {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, n)| *n)
+            .sum()
+    }
+
+    fn clear(&self) {
+        self.received.lock().unwrap().clear();
+    }
+}
+
+impl CanonicalBatchSink for MockIngester {
+    fn ingest(
+        &self,
+        batch: CanonicalBatch,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>> {
+        Box::pin(async move {
+            if let Some(f) = *self.fail_mode.lock().unwrap() {
+                return Err(f());
+            }
+            let names = batch
+                .batch
+                .column_by_name(COL_NAME)
+                .unwrap()
+                .as_string_view();
+            let metrics: Vec<String> = (0..names.len())
+                .map(|i| names.value(i).to_owned())
+                .collect();
+            let count = batch.sample_count;
+            self.received
+                .lock()
+                .unwrap()
+                .push((batch.tenant_id, metrics, count));
+            Ok(count)
+        })
+    }
+}
+
+fn tcp_incoming(
+    listener: tokio::net::TcpListener,
+) -> impl Stream<Item = Result<tokio::net::TcpStream, std::io::Error>> {
+    futures_util::stream::unfold(listener, |l| async move {
+        let res = l.accept().await.map(|(s, _)| s);
+        Some((res, l))
+    })
+}
+
+async fn spawn_mock_ingester(id: &str) -> (Peer, Arc<MockIngester>, tokio::task::JoinHandle<()>) {
+    let sink = Arc::new(MockIngester::new());
+    let svc = CanonicalFlightService::new(Arc::clone(&sink)).into_server();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(tcp_incoming(listener))
+            .await;
+    });
+    let peer = Peer::new(id, format!("http://{addr}"));
+    (peer, sink, handle)
+}
+
+type Rw2Series<'a> = (&'a str, &'a str, &'a [(i64, f64)]);
+
+fn push_varint(buf: &mut Vec<u8>, mut val: u64) {
+    while val >= 0x80 {
+        buf.push((val as u8 & 0x7f) | 0x80);
+        val >>= 7;
+    }
+    buf.push(val as u8);
+}
+
+fn push_len_field(buf: &mut Vec<u8>, tag: u32, data: &[u8]) {
+    push_varint(buf, u64::from((tag << 3) | 2));
+    push_varint(buf, data.len() as u64);
+    buf.extend_from_slice(data);
+}
+
+fn encode_rw2_snappy(series: &[Rw2Series<'_>]) -> Vec<u8> {
+    let mut symbols = vec![String::new()];
+    let mut sym_idx = BTreeMap::<String, u32>::new();
+    let mut intern = |s: &str| -> u32 {
+        if let Some(&idx) = sym_idx.get(s) {
+            return idx;
+        }
+        let idx = symbols.len() as u32;
+        symbols.push(s.to_owned());
+        sym_idx.insert(s.to_owned(), idx);
+        idx
+    };
+
+    let mut ts_entries = Vec::with_capacity(series.len());
+    for &(metric, instance, samples) in series {
+        let name_k = intern("__name__");
+        let name_v = intern(metric);
+        let inst_k = intern("instance");
+        let inst_v = intern(instance);
+        let job_k = intern("job");
+        let job_v = intern("api");
+        ts_entries.push(([name_k, name_v, inst_k, inst_v, job_k, job_v], samples));
+    }
+
+    let mut raw = Vec::new();
+    for s in &symbols {
+        push_len_field(&mut raw, 4, s.as_bytes());
+    }
+    for (labels_refs, samples) in ts_entries {
+        let mut ts_buf = Vec::new();
+        let mut packed = Vec::new();
+        for r in labels_refs {
+            push_varint(&mut packed, u64::from(r));
+        }
+        push_len_field(&mut ts_buf, 1, &packed);
+        for &(ts, val) in samples {
+            let mut sb = Vec::new();
+            if val.to_bits() != 0 {
+                sb.push(0x09);
+                sb.extend_from_slice(&val.to_le_bytes());
+            }
+            if ts != 0 {
+                sb.push(0x10);
+                push_varint(&mut sb, ts as u64);
+            }
+            push_len_field(&mut ts_buf, 2, &sb);
+        }
+        push_len_field(&mut raw, 5, &ts_buf);
+    }
+    snap::raw::Encoder::new().compress_vec(&raw).unwrap()
+}
+
+fn sample_otap_batch(metrics: &[&str]) -> OtapMetricBatch {
+    let ids: Vec<u16> = (0..metrics.len() as u16).collect();
+    let names: Vec<&str> = metrics.to_vec();
+    let univariate = RecordBatch::try_from_iter([
+        ("id", Arc::new(UInt16Array::from(ids.clone())) as ArrayRef),
+        ("name", Arc::new(StringArray::from(names)) as ArrayRef),
+    ])
+    .unwrap();
+
+    let mut dp_ids = Vec::new();
+    let mut parent_ids = Vec::new();
+    let mut times = Vec::new();
+    let mut vals = Vec::new();
+    for (idx, &mid) in ids.iter().enumerate() {
+        dp_ids.push(idx as u16);
+        parent_ids.push(mid);
+        times.push(10_000_000_000i64 + (idx as i64) * 1_000_000_000);
+        vals.push(idx as f64 + 1.0);
+    }
+    let points = RecordBatch::try_from_iter([
+        ("id", Arc::new(UInt16Array::from(dp_ids)) as ArrayRef),
+        (
+            "parent_id",
+            Arc::new(UInt16Array::from(parent_ids)) as ArrayRef,
+        ),
+        (
+            "time_unix_nano",
+            Arc::new(Int64Array::from(times)) as ArrayRef,
+        ),
+        (
+            "double_value",
+            Arc::new(Float64Array::from(vals)) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+
+    let mut batch = OtapMetricBatch::default();
+    batch.univariate_metrics = Some(univariate);
+    batch.number_data_points = Some(points);
+    batch
+}
+
+#[tokio::test]
+async fn routes_rw2_and_otap_consistently_across_three_ingesters_and_handles_topology_changes() {
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    let (p1, ing1, h1) = spawn_mock_ingester("ingester-1").await;
+    let (p2, ing2, h2) = spawn_mock_ingester("ingester-2").await;
+
+    let peers = vec![p0.clone(), p1.clone(), p2.clone()];
+    let discovery = Arc::new(StaticDiscovery::new(peers.clone()));
+    let router = Arc::new(Router::new(Arc::clone(&discovery) as _));
+    let app = http_router(Arc::new(HttpState::new(
+        Arc::clone(&router),
+        Rw2Config::default(),
+    )));
+
+    // Health and readiness check.
+    let ready_resp = app
+        .clone()
+        .oneshot(Request::get("/-/ready").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ready_resp.status(), StatusCode::OK);
+
+    // Push two RW 2.0 requests for the same 24 metrics across multiple instances and two tenants.
+    let metrics: Vec<String> = (0..24).map(|i| format!("http_metric_{i:02}")).collect();
+    for tenant in ["tenant-a", "tenant-b"] {
+        for round in 0..2i64 {
+            let mut series_data = Vec::new();
+            for m in &metrics {
+                series_data.push((m.as_str(), "pod-1", vec![(1_000 + round * 1_000, 1.0)]));
+                series_data.push((m.as_str(), "pod-2", vec![(1_000 + round * 1_000, 2.0)]));
+            }
+            let refs: Vec<Rw2Series<'_>> = series_data
+                .iter()
+                .map(|(m, i, s)| (*m, *i, s.as_slice()))
+                .collect();
+            let body = encode_rw2_snappy(&refs);
+            let req = Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .header(TENANT_HEADER, tenant)
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                resp.headers()
+                    .get(HEADER_WRITTEN_SAMPLES)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "48"
+            );
+        }
+    }
+
+    // Verify total samples (2 tenants * 2 rounds * 48 samples = 192) and zero overlap of
+    // (tenant_id, __name__) between the 3 ingesters.
+    let total = ing0.total_samples() + ing1.total_samples() + ing2.total_samples();
+    assert_eq!(total, 192);
+
+    let s0 = ing0.metric_keys();
+    let s1 = ing1.metric_keys();
+    let s2 = ing2.metric_keys();
+    assert!(s0.is_disjoint(&s1), "overlap between ingester 0 and 1");
+    assert!(s0.is_disjoint(&s2), "overlap between ingester 0 and 2");
+    assert!(s1.is_disjoint(&s2), "overlap between ingester 1 and 2");
+    assert_eq!(s0.len() + s1.len() + s2.len(), 48);
+
+    // Also route OTAP over Arrow Flight through `otap_flight_service`.
+    let flight_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flight_addr = flight_listener.local_addr().unwrap();
+    let otap_svc =
+        otap_flight_service(Arc::clone(&router), OtapConfig::default(), "tenant-a").into_server();
+    let flight_handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(otap_svc)
+            .serve_with_incoming(tcp_incoming(flight_listener))
+            .await;
+    });
+
+    let otap_metrics: Vec<&str> = metrics.iter().map(String::as_str).collect();
+    let otap_frames = encode_otap_flight_data(&sample_otap_batch(&otap_metrics)).unwrap();
+    let ch = Endpoint::from_shared(format!("http://{flight_addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut flight_client = FlightServiceClient::new(ch);
+    let mut acks = flight_client
+        .do_put(tonic::Request::new(futures_util::stream::iter(otap_frames)))
+        .await
+        .unwrap()
+        .into_inner();
+    let ack = acks.message().await.unwrap().unwrap();
+    let written = u64::from_le_bytes(ack.app_metadata.as_ref().try_into().unwrap());
+    assert_eq!(written, 24);
+
+    // Every OTAP metric must have landed on the exact same ingester as its RW 2.0 counterpart.
+    assert_eq!(ing0.metric_keys(), s0);
+    assert_eq!(ing1.metric_keys(), s1);
+    assert_eq!(ing2.metric_keys(), s2);
+    assert_eq!(
+        ing0.total_samples() + ing1.total_samples() + ing2.total_samples(),
+        216
+    );
+
+    // Scale out to a 4th ingester: subsequent writes route directly to the new HRW owner with zero
+    // historical data movement.
+    let (p3, ing3, h3) = spawn_mock_ingester("ingester-3").await;
+    let peers_4 = vec![p0, p1, p2, p3];
+    discovery.update(peers_4.clone());
+    ing0.clear();
+    ing1.clear();
+    ing2.clear();
+
+    let series_refs: Vec<Rw2Series<'_>> = metrics
+        .iter()
+        .map(|m| (m.as_str(), "pod-1", &[(5_000i64, 42.0)][..]))
+        .collect();
+    let body = encode_rw2_snappy(&series_refs);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .header(TENANT_HEADER, "tenant-a")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let sinks = [&ing0, &ing1, &ing2, &ing3];
+    for m in &metrics {
+        let expected_owner = RendezvousRouter.route("tenant-a", m, &peers_4).unwrap();
+        assert!(
+            sinks[expected_owner]
+                .metric_keys()
+                .contains(&("tenant-a".to_owned(), m.clone())),
+            "metric {m} did not land on expected HRW owner {expected_owner}"
+        );
+    }
+
+    // Backpressure propagation: fail the shard owning metrics[0] with RateLimited; router returns
+    // HTTP 429 while still reporting samples written to healthy shards.
+    let failing_idx = RendezvousRouter
+        .route("tenant-a", &metrics[0], &peers_4)
+        .unwrap();
+    sinks[failing_idx].set_fail(Some(|| {
+        IngestError::RateLimited("disk 85% full".to_owned())
+    }));
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .header(TENANT_HEADER, "tenant-a")
+                .body(Body::from(encode_rw2_snappy(&series_refs)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let partial_written: u64 = resp
+        .headers()
+        .get(HEADER_WRITTEN_SAMPLES)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(partial_written > 0 && partial_written < metrics.len() as u64);
+
+    // Unavailable shard propagates HTTP 503.
+    sinks[failing_idx].set_fail(Some(|| IngestError::Unavailable("draining".to_owned())));
+    let resp = app
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .header(TENANT_HEADER, "tenant-a")
+                .body(Body::from(encode_rw2_snappy(&series_refs)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    flight_handle.abort();
+    h0.abort();
+    h1.abort();
+    h2.abort();
+    h3.abort();
+}

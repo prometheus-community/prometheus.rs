@@ -1,0 +1,163 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Peer discovery for `prom-ingester` pods (static lists and headless DNS polling).
+
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use tokio::task::JoinHandle;
+
+use crate::Peer;
+
+/// Supplies the current sorted list of live `prom-ingester` peers.
+pub trait PeerDiscovery: Send + Sync {
+    /// Returns a snapshot of currently known healthy peers.
+    fn peers(&self) -> Vec<Peer>;
+}
+
+/// Mutable static peer list backed by a [`RwLock`], supporting live updates for reloads and tests.
+#[derive(Debug, Default)]
+pub struct StaticDiscovery {
+    peers: RwLock<Vec<Peer>>,
+}
+
+impl StaticDiscovery {
+    /// Creates a [`StaticDiscovery`] seeded with `peers` (deduplicated and sorted by `id`).
+    #[must_use]
+    pub fn new(peers: Vec<Peer>) -> Self {
+        let discovery = Self::default();
+        discovery.update(peers);
+        discovery
+    }
+
+    /// Replaces the active peer set with `peers` (deduplicated and sorted by `id`).
+    pub fn update(&self, mut peers: Vec<Peer>) {
+        peers.sort();
+        peers.dedup();
+        *self.peers.write().unwrap_or_else(PoisonError::into_inner) = peers;
+    }
+}
+
+impl PeerDiscovery for StaticDiscovery {
+    fn peers(&self) -> Vec<Peer> {
+        self.peers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Headless Kubernetes service / DNS peer discovery backed by [`tokio::net::lookup_host`].
+///
+/// Resolves `host:port` periodically in a background task and constructs `http://<ip>:<port>`
+/// Arrow Flight peer endpoints keyed by IP string, retaining the last good peer snapshot across
+/// transient DNS errors.
+#[derive(Debug)]
+pub struct DnsDiscovery {
+    target: String,
+    peers: Arc<RwLock<Vec<Peer>>>,
+}
+
+impl DnsDiscovery {
+    /// Creates a new [`DnsDiscovery`] for `host_port` (for example
+    /// `"prom-ingester-headless.monitoring.svc.cluster.local:9095"`).
+    #[must_use]
+    pub fn new(host_port: impl Into<String>) -> Self {
+        Self {
+            target: host_port.into(),
+            peers: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    /// Resolves DNS once immediately and updates the cached peer list.
+    pub async fn resolve_once(&self) -> std::io::Result<Vec<Peer>> {
+        let resolved = resolve_dns_peers(&self.target).await?;
+        *self.peers.write().unwrap_or_else(PoisonError::into_inner) = resolved.clone();
+        Ok(resolved)
+    }
+
+    /// Spawns a background polling task refreshing peers every `interval`.
+    #[must_use]
+    pub fn spawn_poller(self: &Arc<Self>, interval: Duration) -> JoinHandle<()> {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Err(err) = this.resolve_once().await {
+                    eprintln!(
+                        "prom-router dns discovery failed for {}: {err}",
+                        this.target
+                    );
+                }
+            }
+        })
+    }
+}
+
+impl PeerDiscovery for DnsDiscovery {
+    fn peers(&self) -> Vec<Peer> {
+        self.peers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+async fn resolve_dns_peers(host_port: &str) -> std::io::Result<Vec<Peer>> {
+    let addrs = tokio::net::lookup_host(host_port).await?;
+    let mut peers: Vec<Peer> = addrs
+        .map(|addr| {
+            let endpoint = match addr {
+                std::net::SocketAddr::V4(v4) => format!("http://{v4}"),
+                std::net::SocketAddr::V6(v6) => format!("http://{v6}"),
+            };
+            Peer::new(addr.ip().to_string(), endpoint)
+        })
+        .collect();
+    peers.sort();
+    peers.dedup();
+    Ok(peers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_discovery_sorts_dedups_and_updates() {
+        let disc = StaticDiscovery::new(vec![
+            Peer::from_endpoint("http://b:9095"),
+            Peer::from_endpoint("http://a:9095"),
+            Peer::from_endpoint("http://a:9095"),
+        ]);
+        assert_eq!(disc.peers().len(), 2);
+        assert_eq!(disc.peers()[0].id, "http://a:9095");
+        assert_eq!(disc.peers()[1].id, "http://b:9095");
+
+        disc.update(vec![Peer::from_endpoint("http://c:9095")]);
+        assert_eq!(disc.peers().len(), 1);
+        assert_eq!(disc.peers()[0].id, "http://c:9095");
+    }
+
+    #[tokio::test]
+    async fn dns_discovery_resolves_localhost() {
+        let disc = DnsDiscovery::new("127.0.0.1:9095");
+        let peers = disc.resolve_once().await.unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0], Peer::new("127.0.0.1", "http://127.0.0.1:9095"));
+        assert_eq!(disc.peers(), peers);
+    }
+}

@@ -1,0 +1,243 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Stateless Rendezvous (HRW) sharding router for Distributed Prometheus.rs (`prom-router`).
+//!
+//! Normalizes incoming Remote Write 2.0 and OTAP payloads into canonical `chunk_hot_variant_v1`
+//! Arrow batches, partitions contiguous `__name__` runs across `prom-ingester` peers by
+//! `(tenant_id, __name__)`, and forwards shard batches concurrently over Arrow Flight `do_put`.
+
+mod discovery;
+mod forward;
+mod server;
+mod shard;
+
+pub use discovery::{DnsDiscovery, PeerDiscovery, StaticDiscovery};
+pub use forward::{DEFAULT_FORWARD_TIMEOUT, FlightForwarder, ShardForwarder};
+pub use server::{HttpState, RouterOtapSink, http_router, otap_flight_service};
+pub use shard::{Peer, RendezvousRouter, ShardRouter, partition_batch_by_shard};
+
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use futures_util::future::join_all;
+use prometheus_ingest::IngestError;
+use thiserror::Error;
+
+/// Failure details for one target `prom-ingester` shard during fan-out.
+#[derive(Debug)]
+pub struct ShardFailure {
+    /// Target peer identity.
+    pub peer_id: String,
+    /// Target peer Arrow Flight endpoint.
+    pub endpoint: String,
+    /// Underlying forwarding or ingester error.
+    pub error: IngestError,
+}
+
+/// Errors returned while partitioning or forwarding an ingestion batch.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum RouterError {
+    /// No healthy `prom-ingester` peers are currently available.
+    #[error("no ingester peers available")]
+    NoPeers,
+
+    /// Incoming Arrow batch failed canonical `chunk_hot_variant_v1` validation or slicing.
+    #[error("invalid batch: {0}")]
+    InvalidBatch(String),
+
+    /// One or more target shards failed during concurrent fan-out.
+    #[error("failed forwarding to {} shard(s) ({written_samples} samples written to other shards)", failures.len())]
+    PartialFailure {
+        /// Total samples acknowledged by shards that succeeded before reporting the failure.
+        written_samples: u64,
+        /// Per-shard errors collected across failed targets.
+        failures: Vec<ShardFailure>,
+    },
+}
+
+impl RouterError {
+    /// Maps this router error to an HTTP status code, prioritizing 429 backpressure and 503
+    /// unavailability over generic errors.
+    #[must_use]
+    pub fn http_status_code(&self) -> u16 {
+        match self {
+            Self::NoPeers => 503,
+            Self::InvalidBatch(_) => 400,
+            Self::PartialFailure { failures, .. } => {
+                if failures
+                    .iter()
+                    .any(|f| matches!(f.error, IngestError::RateLimited(_)))
+                {
+                    return 429;
+                }
+                if failures
+                    .iter()
+                    .any(|f| matches!(f.error, IngestError::Unavailable(_)))
+                {
+                    return 503;
+                }
+                failures.first().map_or(500, |f| f.error.http_status_code())
+            }
+        }
+    }
+
+    /// Converts this router error into an [`IngestError`] for Arrow Flight `do_put` status
+    /// propagation.
+    #[must_use]
+    pub fn into_ingest_error(self) -> IngestError {
+        match self {
+            Self::NoPeers => IngestError::Unavailable("no ingester peers available".to_owned()),
+            Self::InvalidBatch(msg) => IngestError::InvalidRequest(msg),
+            Self::PartialFailure {
+                written_samples,
+                failures,
+            } => {
+                let summary = failures
+                    .iter()
+                    .map(|f| format!("{} ({}): {}", f.peer_id, f.endpoint, f.error))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if failures
+                    .iter()
+                    .any(|f| matches!(f.error, IngestError::RateLimited(_)))
+                {
+                    return IngestError::RateLimited(format!(
+                        "{summary} (partial written={written_samples})"
+                    ));
+                }
+                if failures
+                    .iter()
+                    .any(|f| matches!(f.error, IngestError::Unavailable(_)))
+                {
+                    return IngestError::Unavailable(format!(
+                        "{summary} (partial written={written_samples})"
+                    ));
+                }
+                IngestError::InvalidRequest(format!(
+                    "{summary} (partial written={written_samples})"
+                ))
+            }
+        }
+    }
+}
+
+/// Summary returned when every shard in a routed batch succeeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteOutcome {
+    /// Sum of acknowledged written samples across all target shards.
+    pub written_samples: u64,
+    /// Number of target ingester shards contacted for this request.
+    pub shards_sent: usize,
+}
+
+/// Stateless sharding router partitioning canonical batches and forwarding them to `prom-ingester`
+/// peers via Arrow Flight `do_put`.
+pub struct Router {
+    discovery: Arc<dyn PeerDiscovery>,
+    shard_router: Arc<dyn ShardRouter>,
+    forwarder: Arc<dyn ShardForwarder>,
+}
+
+impl Router {
+    /// Creates a [`Router`] using the default [`RendezvousRouter`] and pooled
+    /// [`FlightForwarder`].
+    #[must_use]
+    pub fn new(discovery: Arc<dyn PeerDiscovery>) -> Self {
+        Self::with_components(
+            discovery,
+            Arc::new(RendezvousRouter),
+            Arc::new(FlightForwarder::default()),
+        )
+    }
+
+    /// Creates a [`Router`] with custom [`ShardRouter`] and [`ShardForwarder`] implementations.
+    #[must_use]
+    pub fn with_components(
+        discovery: Arc<dyn PeerDiscovery>,
+        shard_router: Arc<dyn ShardRouter>,
+        forwarder: Arc<dyn ShardForwarder>,
+    ) -> Self {
+        Self {
+            discovery,
+            shard_router,
+            forwarder,
+        }
+    }
+
+    /// Returns `true` if peer discovery currently reports at least one `prom-ingester` peer.
+    #[must_use]
+    pub fn has_peers(&self) -> bool {
+        !self.discovery.peers().is_empty()
+    }
+
+    /// Partitions `batch` by `(tenant_id, __name__)` across the current peer snapshot and forwards
+    /// every shard concurrently over Arrow Flight `do_put`.
+    pub async fn route_batch(
+        &self,
+        tenant_id: &str,
+        batch: &RecordBatch,
+    ) -> Result<RouteOutcome, RouterError> {
+        let peers = self.discovery.peers();
+        if peers.is_empty() {
+            return Err(RouterError::NoPeers);
+        }
+
+        let partitions =
+            partition_batch_by_shard(tenant_id, batch, &peers, self.shard_router.as_ref())?;
+        if partitions.is_empty() {
+            return Ok(RouteOutcome {
+                written_samples: 0,
+                shards_sent: 0,
+            });
+        }
+
+        let shards_sent = partitions.len();
+        let futs = partitions.into_iter().map(|(peer_idx, shard_batch)| {
+            let peer = peers[peer_idx].clone();
+            let forwarder = Arc::clone(&self.forwarder);
+            let tenant = tenant_id.to_owned();
+            async move {
+                let res = forwarder.forward(&peer, &tenant, shard_batch).await;
+                (peer, res)
+            }
+        });
+
+        let results = join_all(futs).await;
+        let mut written_samples = 0u64;
+        let mut failures = Vec::new();
+        for (peer, res) in results {
+            match res {
+                Ok(n) => written_samples = written_samples.saturating_add(n),
+                Err(error) => failures.push(ShardFailure {
+                    peer_id: peer.id,
+                    endpoint: peer.endpoint,
+                    error,
+                }),
+            }
+        }
+
+        if failures.is_empty() {
+            Ok(RouteOutcome {
+                written_samples,
+                shards_sent,
+            })
+        } else {
+            Err(RouterError::PartialFailure {
+                written_samples,
+                failures,
+            })
+        }
+    }
+}

@@ -1,0 +1,227 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! HTTP (RW 2.0 + health) and OTAP Arrow Flight ingress wiring for `prom-router`.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::Router as AxumRouter;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use prometheus_ingest::{
+    DEFAULT_TENANT_ID, IngestBatch, IngestError, OtapBatchSink, OtapConfig, OtapFlightService,
+    Rw2Config, Rw2Decoder, Rw2ResponseHeaders, TENANT_HEADER,
+};
+
+use crate::{Router, RouterError};
+
+/// Shared HTTP state for `prom-router`.
+pub struct HttpState {
+    router: Arc<Router>,
+    rw2_config: Rw2Config,
+    ready: AtomicBool,
+}
+
+impl HttpState {
+    /// Creates ready [`HttpState`] using `router` and `rw2_config`.
+    #[must_use]
+    pub fn new(router: Arc<Router>, rw2_config: Rw2Config) -> Self {
+        Self {
+            router,
+            rw2_config,
+            ready: AtomicBool::new(true),
+        }
+    }
+
+    /// Marks the router as draining (`/-/ready` returns 503).
+    pub fn set_stopping(&self) {
+        self.ready.store(false, Ordering::Release);
+    }
+}
+
+/// Builds the `axum` HTTP router exposing `/api/v1/write`, `/-/healthy`, and `/-/ready`.
+pub fn http_router(state: Arc<HttpState>) -> AxumRouter {
+    AxumRouter::new()
+        .route("/api/v1/write", post(rw2_write_handler))
+        .route("/-/healthy", get(healthy_handler))
+        .route("/-/ready", get(ready_handler))
+        .with_state(state)
+}
+
+async fn healthy_handler() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn ready_handler(State(state): State<Arc<HttpState>>) -> Response {
+    if !state.ready.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(
+                HeaderName::from_static("x-prometheus-stopping"),
+                HeaderValue::from_static("true"),
+            )],
+            "router is stopping\n",
+        )
+            .into_response();
+    }
+    if !state.router.has_peers() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no ingester peers available\n",
+        )
+            .into_response();
+    }
+    (StatusCode::OK, "ready\n").into_response()
+}
+
+async fn rw2_write_handler(
+    State(state): State<Arc<HttpState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !state.ready.load(Ordering::Acquire) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "router is stopping").into_response();
+    }
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let encodings: Vec<&str> = headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    let tenant_id = headers
+        .get(TENANT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TENANT_ID);
+
+    let max_bytes = state.rw2_config.max_compressed_bytes();
+    let raw_body = match axum::body::to_bytes(body, max_bytes).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("request body exceeds maximum compressed size of {max_bytes} bytes"),
+            )
+                .into_response();
+        }
+    };
+
+    let mut decoder = Rw2Decoder::new(state.rw2_config.clone());
+    let decoded = match decoder.decode_http(content_type, encodings, &raw_body) {
+        Ok(batch) => batch,
+        Err(err) => {
+            let status = StatusCode::from_u16(err.http_status_code())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            return (status, err.to_string()).into_response();
+        }
+    };
+
+    match state.router.route_batch(tenant_id, &decoded.batch).await {
+        Ok(outcome) => {
+            let rw2_headers = Rw2ResponseHeaders {
+                written_samples: outcome.written_samples,
+                written_histograms: 0,
+                written_exemplars: 0,
+            };
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            attach_rw2_headers(resp.headers_mut(), rw2_headers);
+            resp
+        }
+        Err(err) => {
+            let status = StatusCode::from_u16(err.http_status_code())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let written = match &err {
+                RouterError::PartialFailure {
+                    written_samples, ..
+                } => *written_samples,
+                _ => 0,
+            };
+            let mut resp = (status, err.to_string()).into_response();
+            attach_rw2_headers(
+                resp.headers_mut(),
+                Rw2ResponseHeaders {
+                    written_samples: written,
+                    written_histograms: 0,
+                    written_exemplars: 0,
+                },
+            );
+            resp
+        }
+    }
+}
+
+fn attach_rw2_headers(headers: &mut HeaderMap, rw2: Rw2ResponseHeaders) {
+    for (name, val) in rw2.header_pairs() {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&val),
+        ) {
+            headers.insert(hn, hv);
+        }
+    }
+}
+
+/// [`OtapBatchSink`] adapter that forwards normalized OTAP batches through [`Router`].
+pub struct RouterOtapSink {
+    router: Arc<Router>,
+    tenant_id: String,
+}
+
+impl RouterOtapSink {
+    /// Creates an OTAP sink routing incoming batches under `tenant_id`.
+    #[must_use]
+    pub fn new(router: Arc<Router>, tenant_id: impl Into<String>) -> Self {
+        Self {
+            router,
+            tenant_id: tenant_id.into(),
+        }
+    }
+}
+
+impl OtapBatchSink for RouterOtapSink {
+    fn ingest(
+        &self,
+        batch: IngestBatch,
+    ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>> {
+        Box::pin(async move {
+            self.router
+                .route_batch(&self.tenant_id, &batch.batch)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.into_ingest_error())
+        })
+    }
+}
+
+/// Builds an [`OtapFlightService`] backed by `router` for OTAP Arrow Flight `do_put` ingress.
+#[must_use]
+pub fn otap_flight_service(
+    router: Arc<Router>,
+    otap_config: OtapConfig,
+    default_tenant: impl Into<String>,
+) -> OtapFlightService<RouterOtapSink> {
+    OtapFlightService::new(
+        otap_config,
+        Arc::new(RouterOtapSink::new(router, default_tenant)),
+    )
+}

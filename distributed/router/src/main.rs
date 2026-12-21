@@ -1,0 +1,297 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! `prom-router`: stateless Rendezvous (HRW) sharding router binary for Distributed Prometheus.rs.
+
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use prometheus_ingest::{DEFAULT_TENANT_ID, IngestConfig, OtapConfig, Rw2Config};
+use prometheus_router::{
+    DnsDiscovery, HttpState, Peer, PeerDiscovery, Router, StaticDiscovery, http_router,
+    otap_flight_service,
+};
+use prometheus_schema::SchemaConfig;
+use tonic::transport::Server as TonicServer;
+
+const DEFAULT_WEB_LISTEN: &str = "0.0.0.0:9090";
+const DEFAULT_FLIGHT_LISTEN: &str = "0.0.0.0:9095";
+const DEFAULT_DNS_POLL_SECS: u64 = 10;
+
+const USAGE: &str = "\
+usage: prom-router [flags]
+
+Stateless Rendezvous (HRW) sharding router for Distributed Prometheus.rs.
+Accepts Remote Write 2.0 (HTTP /api/v1/write) and OTAP (Arrow Flight do_put),
+partitions batches by (tenant_id, __name__), and forwards canonical
+chunk_hot_variant_v1 batches over Arrow Flight to prom-ingester pods.
+
+flags:
+  --web.listen-address=<host:port>      HTTP listen address (default 0.0.0.0:9090)
+  --flight.listen-address=<host:port>   OTAP Flight address, or \"none\" to disable (default 0.0.0.0:9095)
+  --ingester.endpoints=<url,url,...>    Comma-separated static prom-ingester Flight URLs
+  --ingester.dns-name=<host:port>       Headless DNS name polled for prom-ingester Flight peers
+  --ingester.dns-poll-interval-secs=<n> DNS refresh interval in seconds (default 10)
+  --replica-labels=<l1,l2,...>          HA replica labels to strip before hashing series_id
+  --hot-labels=<l1,l2,...>              Shredded hot labels (overrides SchemaConfig defaults)
+  -h, --help                            Show this help
+";
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliConfig {
+    web_listen: String,
+    flight_listen: Option<String>,
+    endpoints: Vec<String>,
+    dns_name: Option<String>,
+    dns_poll_secs: u64,
+    replica_labels: Vec<String>,
+    hot_labels: Option<Vec<String>>,
+}
+
+impl Default for CliConfig {
+    fn default() -> Self {
+        Self {
+            web_listen: DEFAULT_WEB_LISTEN.to_owned(),
+            flight_listen: Some(DEFAULT_FLIGHT_LISTEN.to_owned()),
+            endpoints: Vec::new(),
+            dns_name: None,
+            dns_poll_secs: DEFAULT_DNS_POLL_SECS,
+            replica_labels: Vec::new(),
+            hot_labels: None,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = match parse_args(std::env::args().skip(1)) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprint!("error: {err}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: starting Tokio runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match runtime.block_on(run(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn split_csv(val: &str) -> Vec<String> {
+    val.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliConfig>, String> {
+    let mut cfg = CliConfig::default();
+    while let Some(arg) = args.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(None);
+        }
+        let (flag, val) = match arg.split_once('=') {
+            Some((f, v)) => (f.to_owned(), v.to_owned()),
+            None => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| format!("{arg} requires a value"))?;
+                (arg, v)
+            }
+        };
+        match flag.as_str() {
+            "--web.listen-address" => cfg.web_listen = val,
+            "--flight.listen-address" => {
+                cfg.flight_listen = if val.eq_ignore_ascii_case("none") || val.is_empty() {
+                    None
+                } else {
+                    Some(val)
+                };
+            }
+            "--ingester.endpoints" => cfg.endpoints.extend(split_csv(&val)),
+            "--ingester.dns-name" => {
+                if val.is_empty() {
+                    return Err("--ingester.dns-name must not be empty".to_owned());
+                }
+                cfg.dns_name = Some(val);
+            }
+            "--ingester.dns-poll-interval-secs" => {
+                let secs: u64 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --ingester.dns-poll-interval-secs {val:?}"))?;
+                if secs == 0 {
+                    return Err("--ingester.dns-poll-interval-secs must be > 0".to_owned());
+                }
+                cfg.dns_poll_secs = secs;
+            }
+            "--replica-labels" => cfg.replica_labels.extend(split_csv(&val)),
+            "--hot-labels" => cfg.hot_labels = Some(split_csv(&val)),
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+
+    if !cfg.endpoints.is_empty() && cfg.dns_name.is_some() {
+        return Err(
+            "specify either --ingester.endpoints or --ingester.dns-name, not both".to_owned(),
+        );
+    }
+    if cfg.endpoints.is_empty() && cfg.dns_name.is_none() {
+        return Err("one of --ingester.endpoints or --ingester.dns-name is required".to_owned());
+    }
+    Ok(Some(cfg))
+}
+
+async fn run(cli: CliConfig) -> Result<(), String> {
+    let schema = match cli.hot_labels {
+        Some(labels) => SchemaConfig::new(labels).map_err(|e| e.to_string())?,
+        None => SchemaConfig::default(),
+    };
+    let mut ingest = IngestConfig::default()
+        .with_schema(schema)
+        .map_err(|e| e.to_string())?;
+    if !cli.replica_labels.is_empty() {
+        ingest = ingest
+            .with_replica_labels(cli.replica_labels)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let rw2_config = Rw2Config::default().with_ingest(ingest.clone());
+    let otap_config = OtapConfig::default()
+        .with_ingest(ingest)
+        .map_err(|e| e.to_string())?;
+
+    let (discovery, _dns_poller): (Arc<dyn PeerDiscovery>, Option<tokio::task::JoinHandle<()>>) =
+        if let Some(dns_name) = cli.dns_name {
+            let dns = Arc::new(DnsDiscovery::new(dns_name));
+            if let Err(err) = dns.resolve_once().await {
+                eprintln!("prom-router initial dns discovery warning: {err}");
+            }
+            let poller = dns.spawn_poller(Duration::from_secs(cli.dns_poll_secs));
+            (dns, Some(poller))
+        } else {
+            let peers = cli.endpoints.into_iter().map(Peer::from_endpoint).collect();
+            (Arc::new(StaticDiscovery::new(peers)), None)
+        };
+
+    let router = Arc::new(Router::new(discovery));
+    let http_state = Arc::new(HttpState::new(Arc::clone(&router), rw2_config));
+    let http_listener = tokio::net::TcpListener::bind(&cli.web_listen)
+        .await
+        .map_err(|e| format!("binding HTTP {}: {e}", cli.web_listen))?;
+    eprintln!(
+        "prom-router listening for RW 2.0 HTTP on http://{}",
+        http_listener.local_addr().map_err(|e| e.to_string())?
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let flight_handle = if let Some(flight_addr) = cli.flight_listen {
+        let addr: std::net::SocketAddr = flight_addr
+            .parse()
+            .map_err(|e| format!("parsing --flight.listen-address {flight_addr:?}: {e}"))?;
+        let flight_svc =
+            otap_flight_service(Arc::clone(&router), otap_config, DEFAULT_TENANT_ID).into_server();
+        let mut rx = shutdown_rx.clone();
+        eprintln!("prom-router listening for OTAP Arrow Flight on grpc://{addr}");
+        Some(tokio::spawn(async move {
+            let _ = TonicServer::builder()
+                .add_service(flight_svc)
+                .serve_with_shutdown(addr, async move {
+                    let _ = rx.changed().await;
+                })
+                .await;
+        }))
+    } else {
+        None
+    };
+
+    let http_state_shutdown = Arc::clone(&http_state);
+    axum::serve(http_listener, http_router(http_state))
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            http_state_shutdown.set_stopping();
+            let _ = shutdown_tx.send(true);
+        })
+        .await
+        .map_err(|e| format!("HTTP server error: {e}"))?;
+
+    if let Some(handle) = flight_handle {
+        let _ = handle.await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Option<CliConfig>, String> {
+        parse_args(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn parses_static_and_dns_flags() {
+        assert_eq!(parse(&["--help"]), Ok(None));
+        assert!(parse(&[]).is_err());
+
+        let cfg = parse(&[
+            "--web.listen-address=127.0.0.1:19090",
+            "--flight.listen-address=none",
+            "--ingester.endpoints=http://10.0.0.1:9095,http://10.0.0.2:9095",
+            "--replica-labels=replica,prometheus_replica",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.web_listen, "127.0.0.1:19090");
+        assert_eq!(cfg.flight_listen, None);
+        assert_eq!(
+            cfg.endpoints,
+            vec!["http://10.0.0.1:9095", "http://10.0.0.2:9095"]
+        );
+        assert_eq!(cfg.replica_labels, vec!["replica", "prometheus_replica"]);
+
+        let dns_cfg = parse(&[
+            "--ingester.dns-name",
+            "prom-ingester:9095",
+            "--ingester.dns-poll-interval-secs=5",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(dns_cfg.dns_name.as_deref(), Some("prom-ingester:9095"));
+        assert_eq!(dns_cfg.dns_poll_secs, 5);
+
+        assert!(
+            parse(&[
+                "--ingester.endpoints=http://a:9095",
+                "--ingester.dns-name=a:9095",
+            ])
+            .is_err()
+        );
+    }
+}
