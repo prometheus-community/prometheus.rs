@@ -298,6 +298,11 @@ struct MatchedChunk {
     series_id: u64,
     min_ts: i64,
     max_ts: i64,
+    /// Duplicate-timestamp precedence key `(untrimmed row_min_ts, scan_seq)` so the winner does
+    /// not depend on how a query's start time trims leading samples. `select` scans entries in
+    /// registration order (and rows sequentially within each entry), so `scan_seq` breaks equal
+    /// `row_min_ts` ties by entry registration order, then row order.
+    precedence: (i64, usize),
     /// Strictly sorted, deduplicated `(key, value)` pairs for this chunk.
     labels: Vec<(String, String)>,
     samples: ChunkSamples,
@@ -366,12 +371,13 @@ impl SeriesSource for LocalVortexSource {
             .map_err(|e| DataFusionError::Execution(e.to_string()))?;
         }
 
-        // Order by `(series_id, min_ts)` so every series's chunks across all files are contiguous
-        // and chronological within the single logical block, then merge any overlapping spans.
+        // Order by `(series_id, min_ts, precedence)` so every series's chunks across all files are
+        // contiguous and overlapping spans are adjacent, then merge each overlapping run.
         matched_chunks.sort_by(|a, b| {
             a.series_id
                 .cmp(&b.series_id)
                 .then_with(|| a.min_ts.cmp(&b.min_ts))
+                .then_with(|| a.precedence.cmp(&b.precedence))
         });
         merge_overlapping_chunks(&mut matched_chunks, &retained_batches);
 
@@ -411,7 +417,8 @@ impl SeriesSource for LocalVortexSource {
 }
 
 /// Merges adjacent overlapping chunks belonging to the same `series_id` in ascending timestamp
-/// order (first chunk wins on duplicate timestamps, preserving exact `STALE_NAN` bits).
+/// order (lowest `(untrimmed row_min_ts, scan_seq)` precedence wins on duplicate timestamps,
+/// preserving exact `STALE_NAN` bits).
 ///
 /// Bare PromQL matrix selectors reject duplicate timestamps across rows of the same label set, and
 /// interleaved cross-file chunks would otherwise drop samples under first-chunk-wins evaluation.
@@ -452,7 +459,7 @@ fn merge_overlapping_chunks(chunks: &mut Vec<MatchedChunk>, batches: &[RecordBat
 }
 
 /// Merges one maximal overlapping run of chunks for a single `series_id` in a single `O(N log K)`
-/// pass, allocating once and keeping the earliest chunk's value on duplicate timestamps.
+/// pass, allocating once and choosing the chunk with lowest `precedence` on duplicate timestamps.
 fn kway_merge_run(run: &mut Vec<MatchedChunk>, batches: &[RecordBatch]) -> MatchedChunk {
     let total_samples: usize = run.iter().map(|c| c.samples.len()).sum();
     let mut out_ts = Vec::with_capacity(total_samples);
@@ -460,15 +467,14 @@ fn kway_merge_run(run: &mut Vec<MatchedChunk>, batches: &[RecordBatch]) -> Match
 
     {
         let slices: Vec<(&[i64], &[f64])> = run.iter().map(|c| c.samples.slices(batches)).collect();
-        let mut heap: BinaryHeap<Reverse<(i64, usize, usize)>> =
-            BinaryHeap::with_capacity(slices.len());
+        let mut heap = BinaryHeap::with_capacity(slices.len());
         for (run_pos, (ts, _)) in slices.iter().enumerate() {
             if !ts.is_empty() {
-                heap.push(Reverse((ts[0], run_pos, 0)));
+                heap.push(Reverse((ts[0], run[run_pos].precedence, run_pos, 0)));
             }
         }
         let mut last_ts: Option<i64> = None;
-        while let Some(Reverse((ts, run_pos, sample_idx))) = heap.pop() {
+        while let Some(Reverse((ts, prec, run_pos, sample_idx))) = heap.pop() {
             let (ts_slice, val_slice) = slices[run_pos];
             if last_ts != Some(ts) {
                 out_ts.push(ts);
@@ -477,12 +483,18 @@ fn kway_merge_run(run: &mut Vec<MatchedChunk>, batches: &[RecordBatch]) -> Match
             }
             let next_idx = sample_idx + 1;
             if next_idx < ts_slice.len() {
-                heap.push(Reverse((ts_slice[next_idx], run_pos, next_idx)));
+                heap.push(Reverse((ts_slice[next_idx], prec, run_pos, next_idx)));
             }
         }
     }
 
-    let mut winner = run.swap_remove(0);
+    let winner_idx = run
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, c)| c.precedence)
+        .map(|(i, _)| i)
+        .expect("non-empty run");
+    let mut winner = run.swap_remove(winner_idx);
     run.clear();
     winner.min_ts = out_ts[0];
     winner.max_ts = *out_ts.last().expect("merged non-empty");
@@ -973,10 +985,12 @@ fn filter_batch_rows(
             }
         }
 
+        let scan_seq = out_chunks.len();
         out_chunks.push(MatchedChunk {
             series_id: sid,
             min_ts: row_ts[lo],
             max_ts: row_ts[hi - 1],
+            precedence: (row_min_ts, scan_seq),
             labels: row_labels,
             samples: ChunkSamples::Slice {
                 batch_idx,
@@ -1454,29 +1468,35 @@ mod tests {
     fn merge_overlapping_chunks_handles_staggered_chain_and_disjoint_runs() {
         use prometheus_schema::{STALE_NAN, STALE_NAN_BITS};
 
-        let make_chunk = |series_id: u64, samples: &[(i64, f64)]| MatchedChunk {
-            series_id,
-            min_ts: samples[0].0,
-            max_ts: samples.last().unwrap().0,
-            labels: vec![("__name__".to_owned(), "up".to_owned())],
-            samples: ChunkSamples::Merged {
-                timestamps: samples.iter().map(|(t, _)| *t).collect(),
-                values: samples.iter().map(|(_, v)| *v).collect(),
-            },
-        };
+        let make_chunk =
+            |series_id: u64, precedence: (i64, usize), samples: &[(i64, f64)]| MatchedChunk {
+                series_id,
+                min_ts: samples[0].0,
+                max_ts: samples.last().unwrap().0,
+                precedence,
+                labels: vec![("__name__".to_owned(), "up".to_owned())],
+                samples: ChunkSamples::Merged {
+                    timestamps: samples.iter().map(|(t, _)| *t).collect(),
+                    values: samples.iter().map(|(_, v)| *v).collect(),
+                },
+            };
 
         let mut chunks = Vec::new();
         // Disjoint prefix chunk on series 1.
-        chunks.push(make_chunk(1, &[(0, 0.0)]));
+        chunks.push(make_chunk(1, (0, 0), &[(0, 0.0)]));
         // Chain of 64 staggered chunks overlapping at every boundary: [10, 20], [20, 30], ...
         for k in 0..64i64 {
             let t0 = 10 + k * 10;
             let v0 = if k == 5 { STALE_NAN } else { (k * 100) as f64 };
-            chunks.push(make_chunk(1, &[(t0, v0), (t0 + 10, (k * 100 + 1) as f64)]));
+            chunks.push(make_chunk(
+                1,
+                (t0, k as usize + 1),
+                &[(t0, v0), (t0 + 10, (k * 100 + 1) as f64)],
+            ));
         }
         // Disjoint suffix chunk on series 1 and separate series 2.
-        chunks.push(make_chunk(1, &[(10_000, 9.0)]));
-        chunks.push(make_chunk(2, &[(10, 42.0), (20, 43.0)]));
+        chunks.push(make_chunk(1, (10_000, 100), &[(10_000, 9.0)]));
+        chunks.push(make_chunk(2, (10, 101), &[(10, 42.0), (20, 43.0)]));
 
         merge_overlapping_chunks(&mut chunks, &[]);
         assert_eq!(chunks.len(), 4);
@@ -1494,13 +1514,27 @@ mod tests {
 
         // Verify exact STALE_NAN bits survive when the winning chunk carries STALE_NAN.
         let mut stale = vec![
-            make_chunk(1, &[(10, STALE_NAN), (20, 2.0)]),
-            make_chunk(1, &[(10, 99.0), (30, 3.0)]),
+            make_chunk(1, (10, 0), &[(10, STALE_NAN), (20, 2.0)]),
+            make_chunk(1, (10, 1), &[(10, 99.0), (30, 3.0)]),
         ];
         merge_overlapping_chunks(&mut stale, &[]);
         assert_eq!(stale.len(), 1);
         let (_, svals) = stale[0].samples.slices(&[]);
         assert_eq!(svals[0].to_bits(), STALE_NAN_BITS);
         assert_eq!((svals[1], svals[2]), (2.0, 3.0));
+
+        // Even when trimming pushes an earlier-origin chunk after later-origin chunks in `min_ts`
+        // order, `(origin_min_ts, scan_seq)` still determines the duplicate-timestamp winner.
+        let mut staggered = vec![
+            make_chunk(1, (20, 1), &[(20, 20.0), (30, 30.0)]),
+            make_chunk(1, (25, 0), &[(25, 25.0), (40, 200.0)]),
+            make_chunk(1, (10, 2), &[(40, 100.0)]),
+        ];
+        merge_overlapping_chunks(&mut staggered, &[]);
+        assert_eq!(staggered.len(), 1);
+        assert_eq!(staggered[0].precedence, (10, 2));
+        let (sts, sv) = staggered[0].samples.slices(&[]);
+        assert_eq!(sts, &[20, 25, 30, 40]);
+        assert_eq!(sv, &[20.0, 25.0, 30.0, 100.0]);
     }
 }
