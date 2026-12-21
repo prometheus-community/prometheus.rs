@@ -346,3 +346,19 @@ async fn compaction_cas_conflict_local_fs() {
     let store = Arc::new(LocalFileSystem::new_with_prefix(&dir.0).unwrap());
     run_compaction_cas_race_suite(store).await;
 }
+
+#[tokio::test]
+async fn rejects_unsorted_or_duplicate_metric_names() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let cat = ObjectStoreCatalog::new(store, fast_config(10)).unwrap();
+
+    for names in [vec!["up", "cpu", "a"], vec!["cpu", "cpu"]] {
+        let mut desc = descriptor("bad", "t1", 0, 1_000, 2_000, &[]);
+        desc.metric_names = names.into_iter().map(str::to_owned).collect();
+        let err = cat.register_l0(vec![desc]).await.unwrap_err();
+        assert!(
+            matches!(err, CatalogError::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+    }
+}
