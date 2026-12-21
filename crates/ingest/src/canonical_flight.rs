@@ -568,11 +568,14 @@ impl<S: CanonicalBatchSink> CanonicalFlightService<S> {
         self
     }
 
-    /// Wraps this service into a tonic [`FlightServiceServer`] with decoding limits aligned to
-    /// `max_batch_bytes`.
+    /// Wraps this service into a tonic [`FlightServiceServer`] with decoding limits set to
+    /// `max_batch_bytes` plus protobuf framing headroom so `push_frame` enforces the documented
+    /// IPC payload limit.
     #[must_use]
     pub fn into_server(self) -> FlightServiceServer<Self> {
-        let max_msg_bytes = self.max_batch_bytes;
+        // Leave room for protobuf framing and descriptor bytes so `push_frame` returns
+        // `PayloadTooLarge` instead of tonic rejecting near-boundary frames with `OutOfRange`.
+        let max_msg_bytes = self.max_batch_bytes.saturating_add(64 * 1024);
         FlightServiceServer::new(self).max_decoding_message_size(max_msg_bytes)
     }
 }
@@ -1232,5 +1235,50 @@ mod tests {
                 "expected Internal for {code:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn flight_server_enforces_exact_max_batch_bytes_with_framing_headroom() {
+        let cfg = SchemaConfig::default();
+        let batch = sample_canonical_batch(&cfg, 2);
+        let frames = encode_canonical_flight_data("tenant-a", &batch).unwrap();
+        let exact_bytes: usize = frames
+            .iter()
+            .map(|f| f.data_header.len() + f.data_body.len())
+            .sum();
+
+        // Exact IPC payload size succeeds despite protobuf framing and descriptor overhead.
+        let ok_service = CanonicalFlightService::new(Arc::new(RecordingSink::new()))
+            .with_max_batch_bytes(exact_bytes)
+            .unwrap();
+        let (ok_addr, ok_server) = spawn_canonical_server(ok_service).await;
+        let mut ok_client = connect_canonical_client(format!("http://{ok_addr}"))
+            .await
+            .unwrap();
+        assert_eq!(
+            send_canonical_batch(&mut ok_client, "tenant-a", &batch)
+                .await
+                .unwrap(),
+            20
+        );
+        ok_server.abort();
+
+        // One byte over returns `PayloadTooLarge` (not tonic `OutOfRange`).
+        let limit = exact_bytes - 1;
+        let err_service = CanonicalFlightService::new(Arc::new(RecordingSink::new()))
+            .with_max_batch_bytes(limit)
+            .unwrap();
+        let (err_addr, err_server) = spawn_canonical_server(err_service).await;
+        let mut err_client = connect_canonical_client(format!("http://{err_addr}"))
+            .await
+            .unwrap();
+        let err = send_canonical_batch(&mut err_client, "tenant-a", &batch)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IngestError::PayloadTooLarge { limit: got } if got == limit),
+            "expected PayloadTooLarge {{ limit: {limit} }}, got {err:?}"
+        );
+        err_server.abort();
     }
 }
