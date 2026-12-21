@@ -1,0 +1,558 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Arrow Flight `do_put` server handler for streaming OTAP metric batches.
+//!
+//! Enabled via the optional `flight` feature so core builds without gRPC stay lean.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use arrow_flight::flight_descriptor::DescriptorType;
+use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
+use arrow_flight::{
+    Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
+    HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
+};
+use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
+use arrow_schema::Schema;
+use futures_core::Stream;
+use futures_util::StreamExt;
+use tonic::{Request, Response, Status, Streaming};
+
+use crate::error::IngestError;
+use crate::otap::{OtapConfig, OtapMetricBatch, OtapNormalizer, OtapPayloadType};
+use crate::schema::IngestBatch;
+
+/// Schema metadata key identifying the [`OtapPayloadType`] discriminant on a `FlightData` schema.
+pub const OTAP_PAYLOAD_TYPE_METADATA_KEY: &str = "otap.payload_type";
+
+/// `FlightData.app_metadata` marker requesting immediate normalization and flush of buffered tables.
+pub const OTAP_FLUSH_APP_METADATA: &[u8] = b"flush";
+
+/// Caller-supplied async sink receiving normalized canonical [`IngestBatch`]es from Arrow Flight.
+pub trait OtapBatchSink: Send + Sync + 'static {
+    /// Handles a normalized canonical [`IngestBatch`].
+    fn ingest(
+        &self,
+        batch: IngestBatch,
+    ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>>;
+}
+
+/// Encodes all non-empty tables of an [`OtapMetricBatch`] into Arrow Flight `FlightData` messages.
+///
+/// Each table starts with an IPC schema `FlightData` carrying a `FlightDescriptor::cmd` set to its
+/// decimal [`OtapPayloadType`] discriminant followed by its dictionary and record-batch IPC frames.
+pub fn encode_otap_flight_data(otap: &OtapMetricBatch) -> Result<Vec<FlightData>, IngestError> {
+    let tables: [(OtapPayloadType, Option<&RecordBatch>); 9] = [
+        (OtapPayloadType::ResourceAttrs, otap.resource_attrs.as_ref()),
+        (OtapPayloadType::ScopeAttrs, otap.scope_attrs.as_ref()),
+        (
+            OtapPayloadType::UnivariateMetrics,
+            otap.univariate_metrics.as_ref(),
+        ),
+        (
+            OtapPayloadType::NumberDataPoints,
+            otap.number_data_points.as_ref(),
+        ),
+        (
+            OtapPayloadType::NumberDpAttrs,
+            otap.number_dp_attrs.as_ref(),
+        ),
+        (OtapPayloadType::MetricAttrs, otap.metric_attrs.as_ref()),
+        (
+            OtapPayloadType::HistogramDataPoints,
+            otap.histogram_data_points.as_ref(),
+        ),
+        (
+            OtapPayloadType::ExpHistogramDataPoints,
+            otap.exp_histogram_data_points.as_ref(),
+        ),
+        (
+            OtapPayloadType::SummaryDataPoints,
+            otap.summary_data_points.as_ref(),
+        ),
+    ];
+
+    let write_options = IpcWriteOptions::default();
+    let generator = IpcDataGenerator::default();
+    let mut out = Vec::new();
+
+    for (kind, batch_opt) in tables {
+        let Some(batch) = batch_opt else {
+            continue;
+        };
+        if batch.num_rows() == 0 {
+            continue;
+        }
+
+        let mut dict_tracker = DictionaryTracker::new(false);
+        let schema_ipc = generator.schema_to_bytes_with_dictionary_tracker(
+            batch.schema().as_ref(),
+            &mut dict_tracker,
+            &write_options,
+        );
+        let mut schema_flight = FlightData::from(schema_ipc);
+        schema_flight.flight_descriptor = Some(FlightDescriptor {
+            r#type: DescriptorType::Cmd as i32,
+            cmd: kind.as_i32().to_string().into_bytes().into(),
+            path: Vec::new(),
+        });
+        out.push(schema_flight);
+
+        let mut write_context = IpcWriteContext::default();
+        let (encoded_dicts, encoded_batch) = generator
+            .encode(batch, &mut dict_tracker, &write_options, &mut write_context)
+            .map_err(|e| IngestError::Schema(e.into()))?;
+        for dict in encoded_dicts {
+            out.push(FlightData::from(dict));
+        }
+        out.push(FlightData::from(encoded_batch));
+    }
+
+    Ok(out)
+}
+
+/// Parses an [`OtapPayloadType`] from a `FlightDescriptor::cmd` or Arrow `Schema` metadata.
+fn resolve_payload_type(
+    descriptor: Option<&FlightDescriptor>,
+    schema: &Schema,
+) -> Result<OtapPayloadType, IngestError> {
+    if let Some(desc) = descriptor
+        && !desc.cmd.is_empty()
+    {
+        let raw = std::str::from_utf8(&desc.cmd).map_err(|e| {
+            IngestError::InvalidRequest(format!("invalid UTF-8 in FlightDescriptor.cmd: {e}"))
+        })?;
+        let code: i32 = raw.trim().parse().map_err(|e| {
+            IngestError::InvalidRequest(format!(
+                "invalid OTAP payload type in FlightDescriptor.cmd {raw:?}: {e}"
+            ))
+        })?;
+        return OtapPayloadType::from_i32(code).ok_or_else(|| {
+            IngestError::InvalidRequest(format!("unsupported OTAP payload type {code}"))
+        });
+    }
+
+    if let Some(raw) = schema.metadata().get(OTAP_PAYLOAD_TYPE_METADATA_KEY) {
+        let code: i32 = raw.trim().parse().map_err(|e| {
+            IngestError::InvalidRequest(format!(
+                "invalid OTAP payload type in schema metadata {raw:?}: {e}"
+            ))
+        })?;
+        return OtapPayloadType::from_i32(code).ok_or_else(|| {
+            IngestError::InvalidRequest(format!("unsupported OTAP payload type {code}"))
+        });
+    }
+
+    Err(IngestError::InvalidRequest(format!(
+        "OTAP Flight stream missing payload type in FlightDescriptor.cmd or schema metadata `{OTAP_PAYLOAD_TYPE_METADATA_KEY}`"
+    )))
+}
+
+/// Arrow Flight `do_put` receiver normalizing incoming OTAP tables into canonical [`IngestBatch`]es
+/// and forwarding them to `S`.
+pub struct OtapFlightService<S> {
+    config: OtapConfig,
+    sink: Arc<S>,
+}
+
+impl<S: OtapBatchSink> OtapFlightService<S> {
+    /// Creates a new Arrow Flight service backed by `sink`.
+    #[must_use]
+    pub fn new(config: OtapConfig, sink: Arc<S>) -> Self {
+        Self { config, sink }
+    }
+
+    /// Wraps this service into a tonic [`FlightServiceServer`].
+    #[must_use]
+    pub fn into_server(self) -> FlightServiceServer<Self> {
+        FlightServiceServer::new(self)
+    }
+}
+
+type BoxedStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+
+/// Decodes one `FlightData` message sequence for a single table (schema + optional dicts + batch)
+/// using `arrow_ipc::reader::StreamDecoder` semantics via `arrow_flight::utils`.
+struct ActiveTableDecoder {
+    payload_type: OtapPayloadType,
+    schema: Arc<Schema>,
+    dictionaries_by_id: std::collections::HashMap<i64, arrow_array::ArrayRef>,
+}
+
+impl ActiveTableDecoder {
+    fn from_schema_msg(msg: &FlightData) -> Result<Self, IngestError> {
+        let schema = Arc::new(
+            Schema::try_from(msg)
+                .map_err(|e| IngestError::InvalidRequest(format!("invalid Flight schema: {e}")))?,
+        );
+        let payload_type = resolve_payload_type(msg.flight_descriptor.as_ref(), &schema)?;
+        Ok(Self {
+            payload_type,
+            schema,
+            dictionaries_by_id: std::collections::HashMap::new(),
+        })
+    }
+
+    fn decode_message(&mut self, msg: &FlightData) -> Result<Option<RecordBatch>, IngestError> {
+        let message = arrow_ipc::root_as_message(&msg.data_header[..])
+            .map_err(|e| IngestError::InvalidRequest(format!("invalid IPC message header: {e}")))?;
+        let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
+        match message.header_type() {
+            arrow_ipc::MessageHeader::DictionaryBatch => {
+                let dict_batch = message.header_as_dictionary_batch().ok_or_else(|| {
+                    IngestError::InvalidRequest("missing IPC dictionary batch header".to_owned())
+                })?;
+                arrow_ipc::reader::read_dictionary(
+                    &body,
+                    dict_batch,
+                    &self.schema,
+                    &mut self.dictionaries_by_id,
+                    &message.version(),
+                )
+                .map_err(|e| {
+                    IngestError::InvalidRequest(format!("invalid IPC dictionary batch: {e}"))
+                })?;
+                Ok(None)
+            }
+            arrow_ipc::MessageHeader::RecordBatch => {
+                let record_batch = message.header_as_record_batch().ok_or_else(|| {
+                    IngestError::InvalidRequest("missing IPC record batch header".to_owned())
+                })?;
+                let batch = arrow_ipc::reader::read_record_batch(
+                    &body,
+                    record_batch,
+                    Arc::clone(&self.schema),
+                    &self.dictionaries_by_id,
+                    None,
+                    &message.version(),
+                )
+                .map_err(|e| {
+                    IngestError::InvalidRequest(format!("invalid IPC record batch: {e}"))
+                })?;
+                Ok(Some(batch))
+            }
+            other => Err(IngestError::InvalidRequest(format!(
+                "unexpected IPC message header in OTAP Flight stream: {other:?}"
+            ))),
+        }
+    }
+}
+
+fn is_schema_flight_message(msg: &FlightData) -> Result<bool, IngestError> {
+    if msg.data_header.is_empty() {
+        return Ok(false);
+    }
+    let message = arrow_ipc::root_as_message(&msg.data_header[..])
+        .map_err(|e| IngestError::InvalidRequest(format!("invalid IPC message header: {e}")))?;
+    Ok(message.header_type() == arrow_ipc::MessageHeader::Schema)
+}
+
+#[tonic::async_trait]
+impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
+    type HandshakeStream = BoxedStream<HandshakeResponse>;
+    type ListFlightsStream = BoxedStream<FlightInfo>;
+    type DoGetStream = BoxedStream<FlightData>;
+    type DoPutStream = BoxedStream<PutResult>;
+    type DoExchangeStream = BoxedStream<FlightData>;
+    type DoActionStream = BoxedStream<arrow_flight::Result>;
+    type ListActionsStream = BoxedStream<ActionType>;
+
+    async fn handshake(
+        &self,
+        _request: Request<Streaming<HandshakeRequest>>,
+    ) -> Result<Response<Self::HandshakeStream>, Status> {
+        Err(Status::unimplemented("handshake is not supported"))
+    }
+
+    async fn list_flights(
+        &self,
+        _request: Request<Criteria>,
+    ) -> Result<Response<Self::ListFlightsStream>, Status> {
+        Err(Status::unimplemented("list_flights is not supported"))
+    }
+
+    async fn get_flight_info(
+        &self,
+        _request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        Err(Status::unimplemented("get_flight_info is not supported"))
+    }
+
+    async fn poll_flight_info(
+        &self,
+        _request: Request<FlightDescriptor>,
+    ) -> Result<Response<PollInfo>, Status> {
+        Err(Status::unimplemented("poll_flight_info is not supported"))
+    }
+
+    async fn get_schema(
+        &self,
+        _request: Request<FlightDescriptor>,
+    ) -> Result<Response<SchemaResult>, Status> {
+        Err(Status::unimplemented("get_schema is not supported"))
+    }
+
+    async fn do_get(
+        &self,
+        _request: Request<Ticket>,
+    ) -> Result<Response<Self::DoGetStream>, Status> {
+        Err(Status::unimplemented("do_get is not supported"))
+    }
+
+    async fn do_put(
+        &self,
+        request: Request<Streaming<FlightData>>,
+    ) -> Result<Response<Self::DoPutStream>, Status> {
+        let mut stream = request.into_inner();
+        let mut active: Option<ActiveTableDecoder> = None;
+        let mut pending_batch = OtapMetricBatch::default();
+        let mut normalizer = OtapNormalizer::new(self.config.clone());
+        let mut results = Vec::new();
+
+        while let Some(item) = stream.next().await {
+            let msg = item?;
+            let flush_requested = msg.app_metadata.as_ref() == OTAP_FLUSH_APP_METADATA;
+
+            if !msg.data_header.is_empty() {
+                if is_schema_flight_message(&msg)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?
+                {
+                    active = Some(
+                        ActiveTableDecoder::from_schema_msg(&msg)
+                            .map_err(|e| Status::invalid_argument(e.to_string()))?,
+                    );
+                } else {
+                    let dec = active.as_mut().ok_or_else(|| {
+                        Status::invalid_argument(
+                            "received Flight data frame before schema header".to_owned(),
+                        )
+                    })?;
+                    if let Some(batch) = dec
+                        .decode_message(&msg)
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?
+                    {
+                        pending_batch.set_table(dec.payload_type, batch);
+                    }
+                }
+            }
+
+            if flush_requested && !pending_batch.is_empty() {
+                let batch_to_flush = std::mem::take(&mut pending_batch);
+                let normalized = normalizer
+                    .normalize(&batch_to_flush)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                let written = normalized.stats.written_samples;
+                self.sink
+                    .ingest(normalized)
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                results.push(Ok(PutResult {
+                    app_metadata: written.to_le_bytes().to_vec().into(),
+                }));
+            }
+        }
+
+        if !pending_batch.is_empty() {
+            let normalized = normalizer
+                .normalize(&pending_batch)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let written = normalized.stats.written_samples;
+            self.sink
+                .ingest(normalized)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+            results.push(Ok(PutResult {
+                app_metadata: written.to_le_bytes().to_vec().into(),
+            }));
+        }
+
+        let out_stream: Self::DoPutStream = Box::pin(futures_util::stream::iter(results));
+        Ok(Response::new(out_stream))
+    }
+
+    async fn do_exchange(
+        &self,
+        _request: Request<Streaming<FlightData>>,
+    ) -> Result<Response<Self::DoExchangeStream>, Status> {
+        Err(Status::unimplemented("do_exchange is not supported"))
+    }
+
+    async fn do_action(
+        &self,
+        _request: Request<Action>,
+    ) -> Result<Response<Self::DoActionStream>, Status> {
+        Err(Status::unimplemented("do_action is not supported"))
+    }
+
+    async fn list_actions(
+        &self,
+        _request: Request<Empty>,
+    ) -> Result<Response<Self::ListActionsStream>, Status> {
+        Err(Status::unimplemented("list_actions is not supported"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use arrow_array::{
+        Float64Array, StringArray, StructArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
+        UInt32Array,
+    };
+    use arrow_flight::flight_service_client::FlightServiceClient;
+    use arrow_schema::{DataType, Field, Fields, TimeUnit};
+    use tokio::net::TcpListener;
+    use tonic::transport::Server;
+
+    use super::*;
+
+    struct CollectingSink {
+        batches: Mutex<Vec<IngestBatch>>,
+    }
+
+    impl OtapBatchSink for CollectingSink {
+        fn ingest(
+            &self,
+            batch: IngestBatch,
+        ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>> {
+            self.batches.lock().unwrap().push(batch);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn sample_otap_batch() -> OtapMetricBatch {
+        let plain = HashMap::from([("encoding".to_owned(), "plain".to_owned())]);
+        let res_fields = Fields::from(vec![
+            Field::new("id", DataType::UInt16, false).with_metadata(plain.clone()),
+        ]);
+        let res_struct = StructArray::new(
+            res_fields.clone(),
+            vec![Arc::new(UInt16Array::from(vec![0u16])) as arrow_array::ArrayRef],
+            None,
+        );
+        let metrics = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt16, false).with_metadata(plain.clone()),
+                Field::new("resource", DataType::Struct(res_fields), false),
+                Field::new("metric_type", DataType::UInt8, false),
+                Field::new("name", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(res_struct),
+                Arc::new(UInt8Array::from(vec![2u8])),
+                Arc::new(StringArray::from(vec!["up"])),
+            ],
+        )
+        .unwrap();
+
+        let dp = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, false).with_metadata(plain.clone()),
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain.clone()),
+                Field::new(
+                    "time_unix_nano",
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                    false,
+                ),
+                Field::new("double_value", DataType::Float64, false),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![1_700_000_000_000_000_000i64])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(Float64Array::from(vec![1.0])),
+            ],
+        )
+        .unwrap();
+
+        let dp_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(StringArray::from(vec!["job"])),
+                Arc::new(UInt8Array::from(vec![1u8])),
+                Arc::new(StringArray::from(vec![Some("api")])),
+            ],
+        )
+        .unwrap();
+
+        OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, metrics)
+            .with_table(OtapPayloadType::NumberDataPoints, dp)
+            .with_table(OtapPayloadType::NumberDpAttrs, dp_attrs)
+    }
+
+    #[tokio::test]
+    async fn flight_do_put_streams_and_normalizes_otap_batch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let sink = Arc::new(CollectingSink {
+            batches: Mutex::new(Vec::new()),
+        });
+        let svc = OtapFlightService::new(OtapConfig::default(), Arc::clone(&sink));
+
+        let server_task = tokio::spawn(async move {
+            let incoming = futures_util::stream::unfold(listener, |l| async move {
+                match l.accept().await {
+                    Ok((stream, _)) => Some((Ok::<_, std::io::Error>(stream), l)),
+                    Err(e) => Some((Err(e), l)),
+                }
+            });
+            let _ = Server::builder()
+                .add_service(svc.into_server())
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let channel = tonic::transport::Endpoint::from_shared(endpoint)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = FlightServiceClient::new(channel);
+        let frames = encode_otap_flight_data(&sample_otap_batch()).unwrap();
+
+        let resp = client
+            .do_put(futures_util::stream::iter(frames))
+            .await
+            .unwrap();
+        let mut acks = resp.into_inner();
+        let ack = acks.message().await.unwrap().unwrap();
+        let written = u64::from_le_bytes(ack.app_metadata.as_ref().try_into().unwrap());
+        assert_eq!(written, 1);
+
+        let received = sink.batches.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].batch.num_rows(), 1);
+        assert_eq!(received[0].stats.written_samples, 1);
+
+        server_task.abort();
+    }
+}
