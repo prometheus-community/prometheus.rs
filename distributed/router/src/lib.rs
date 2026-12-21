@@ -25,7 +25,9 @@ mod shard;
 pub use discovery::{DnsDiscovery, PeerDiscovery, StaticDiscovery};
 pub use forward::{DEFAULT_FORWARD_TIMEOUT, FlightForwarder, ShardForwarder};
 pub use server::{HttpState, RouterOtapSink, http_router, otap_flight_service};
-pub use shard::{Peer, RendezvousRouter, ShardRouter, partition_batch_by_shard};
+pub use shard::{
+    Peer, RendezvousRouter, ShardByLabels, ShardKey, ShardRouter, partition_batch_by_shard,
+};
 
 use std::sync::Arc;
 
@@ -49,6 +51,10 @@ pub struct ShardFailure {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum RouterError {
+    /// Invalid router configuration (for example empty or duplicate `shard_by_labels`).
+    #[error("invalid router config: {0}")]
+    InvalidConfig(String),
+
     /// No healthy `prom-ingester` peers are currently available.
     #[error("no ingester peers available")]
     NoPeers,
@@ -73,6 +79,7 @@ impl RouterError {
     #[must_use]
     pub fn http_status_code(&self) -> u16 {
         match self {
+            Self::InvalidConfig(_) => 500,
             Self::NoPeers => 503,
             Self::InvalidBatch(_) => 400,
             Self::PartialFailure { failures, .. } => {
@@ -98,6 +105,7 @@ impl RouterError {
     #[must_use]
     pub fn into_ingest_error(self) -> IngestError {
         match self {
+            Self::InvalidConfig(msg) => IngestError::InvalidConfig(msg),
             Self::NoPeers => IngestError::Unavailable("no ingester peers available".to_owned()),
             Self::InvalidBatch(msg) => IngestError::InvalidRequest(msg),
             Self::PartialFailure {
@@ -148,32 +156,52 @@ pub struct Router {
     discovery: Arc<dyn PeerDiscovery>,
     shard_router: Arc<dyn ShardRouter>,
     forwarder: Arc<dyn ShardForwarder>,
+    shard_by_labels: ShardByLabels,
 }
 
 impl Router {
-    /// Creates a [`Router`] using the default [`RendezvousRouter`] and pooled
-    /// [`FlightForwarder`].
+    /// Creates a [`Router`] using the default [`RendezvousRouter`], pooled [`FlightForwarder`],
+    /// and default empty [`ShardByLabels`] (sharding by `(tenant_id, series_id)`, matching
+    /// Prometheus `queue_config.shard_by_labels` in `prometheus/prometheus#20687`).
     #[must_use]
     pub fn new(discovery: Arc<dyn PeerDiscovery>) -> Self {
         Self::with_components(
             discovery,
             Arc::new(RendezvousRouter),
             Arc::new(FlightForwarder::default()),
+            ShardByLabels::default(),
         )
     }
 
-    /// Creates a [`Router`] with custom [`ShardRouter`] and [`ShardForwarder`] implementations.
+    /// Configures label-based sharding (for example `["job", "instance"]` or `["__name__"]`).
+    #[must_use]
+    pub fn with_shard_by_labels(mut self, shard_by_labels: ShardByLabels) -> Self {
+        self.shard_by_labels = shard_by_labels;
+        self
+    }
+
+    /// Creates a [`Router`] with custom [`ShardRouter`], [`ShardForwarder`], and
+    /// [`ShardByLabels`] configuration.
     #[must_use]
     pub fn with_components(
         discovery: Arc<dyn PeerDiscovery>,
         shard_router: Arc<dyn ShardRouter>,
         forwarder: Arc<dyn ShardForwarder>,
+        shard_by_labels: ShardByLabels,
     ) -> Self {
         Self {
             discovery,
             shard_router,
             forwarder,
+            shard_by_labels,
         }
+    }
+
+    /// Returns the configured [`ShardByLabels`].
+    #[inline]
+    #[must_use]
+    pub fn shard_by_labels(&self) -> &ShardByLabels {
+        &self.shard_by_labels
     }
 
     /// Returns `true` if peer discovery currently reports at least one `prom-ingester` peer.
@@ -182,8 +210,8 @@ impl Router {
         !self.discovery.peers().is_empty()
     }
 
-    /// Partitions `batch` by `(tenant_id, __name__)` across the current peer snapshot and forwards
-    /// every shard concurrently over Arrow Flight `do_put`.
+    /// Partitions `batch` across the current peer snapshot according to [`Self::shard_by_labels`]
+    /// and forwards every shard concurrently over Arrow Flight `do_put`.
     pub async fn route_batch(
         &self,
         tenant_id: &str,
@@ -194,8 +222,13 @@ impl Router {
             return Err(RouterError::NoPeers);
         }
 
-        let partitions =
-            partition_batch_by_shard(tenant_id, batch, &peers, self.shard_router.as_ref())?;
+        let partitions = partition_batch_by_shard(
+            tenant_id,
+            batch,
+            &peers,
+            self.shard_router.as_ref(),
+            &self.shard_by_labels,
+        )?;
         if partitions.is_empty() {
             return Ok(RouteOutcome {
                 written_samples: 0,

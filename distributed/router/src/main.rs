@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use prometheus_ingest::{DEFAULT_TENANT_ID, IngestConfig, OtapConfig, Rw2Config};
 use prometheus_router::{
-    DnsDiscovery, HttpState, Peer, PeerDiscovery, Router, StaticDiscovery, http_router,
-    otap_flight_service,
+    DnsDiscovery, HttpState, Peer, PeerDiscovery, Router, ShardByLabels, StaticDiscovery,
+    http_router, otap_flight_service,
 };
 use prometheus_schema::SchemaConfig;
 use tonic::transport::Server as TonicServer;
@@ -34,7 +34,8 @@ usage: prom-router [flags]
 
 Stateless Rendezvous (HRW) sharding router for Distributed Prometheus.rs.
 Accepts Remote Write 2.0 (HTTP /api/v1/write) and OTAP (Arrow Flight do_put),
-partitions batches by (tenant_id, __name__), and forwards canonical
+partitions batches by configured shard labels (or canonical series_id when unset,
+matching Prometheus queue_config.shard_by_labels), and forwards canonical
 chunk_hot_variant_v1 batches over Arrow Flight to prom-ingester pods.
 
 flags:
@@ -43,6 +44,7 @@ flags:
   --ingester.endpoints=<url,url,...>    Comma-separated static prom-ingester Flight URLs
   --ingester.dns-name=<host:port>       Headless DNS name polled for prom-ingester Flight peers
   --ingester.dns-poll-interval-secs=<n> DNS refresh interval in seconds (default 10)
+  --shard.by-labels=<l1,l2,...>         Label names to shard by (e.g. job,instance or __name__; default empty = series_id)
   --replica-labels=<l1,l2,...>          HA replica labels to strip before hashing series_id
   --hot-labels=<l1,l2,...>              Shredded hot labels (overrides SchemaConfig defaults)
   -h, --help                            Show this help
@@ -55,6 +57,7 @@ struct CliConfig {
     endpoints: Vec<String>,
     dns_name: Option<String>,
     dns_poll_secs: u64,
+    shard_by_labels: Vec<String>,
     replica_labels: Vec<String>,
     hot_labels: Option<Vec<String>>,
 }
@@ -67,6 +70,7 @@ impl Default for CliConfig {
             endpoints: Vec::new(),
             dns_name: None,
             dns_poll_secs: DEFAULT_DNS_POLL_SECS,
+            shard_by_labels: Vec::new(),
             replica_labels: Vec::new(),
             hot_labels: None,
         }
@@ -151,6 +155,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliConfig
                 }
                 cfg.dns_poll_secs = secs;
             }
+            "--shard.by-labels" => cfg.shard_by_labels.extend(split_csv(&val)),
             "--replica-labels" => cfg.replica_labels.extend(split_csv(&val)),
             "--hot-labels" => cfg.hot_labels = Some(split_csv(&val)),
             other => return Err(format!("unknown argument {other:?}")),
@@ -200,7 +205,8 @@ async fn run(cli: CliConfig) -> Result<(), String> {
             (Arc::new(StaticDiscovery::new(peers)), None)
         };
 
-    let router = Arc::new(Router::new(discovery));
+    let shard_by_labels = ShardByLabels::new(cli.shard_by_labels).map_err(|e| e.to_string())?;
+    let router = Arc::new(Router::new(discovery).with_shard_by_labels(shard_by_labels));
     let http_state = Arc::new(HttpState::new(Arc::clone(&router), rw2_config));
     let http_listener = tokio::net::TcpListener::bind(&cli.web_listen)
         .await
@@ -264,6 +270,7 @@ mod tests {
             "--web.listen-address=127.0.0.1:19090",
             "--flight.listen-address=none",
             "--ingester.endpoints=http://10.0.0.1:9095,http://10.0.0.2:9095",
+            "--shard.by-labels=job,instance",
             "--replica-labels=replica,prometheus_replica",
         ])
         .unwrap()
@@ -274,6 +281,7 @@ mod tests {
             cfg.endpoints,
             vec!["http://10.0.0.1:9095", "http://10.0.0.2:9095"]
         );
+        assert_eq!(cfg.shard_by_labels, vec!["job", "instance"]);
         assert_eq!(cfg.replica_labels, vec!["replica", "prometheus_replica"]);
 
         let dns_cfg = parse(&[

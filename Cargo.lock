@@ -3195,6 +3195,7 @@ dependencies = [
  "arrow-select",
  "axum",
  "futures-util",
+ "parquet-variant",
  "prometheus-ingest",
  "prometheus-schema",
  "snap",

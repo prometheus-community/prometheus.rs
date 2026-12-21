@@ -19,6 +19,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
 use arrow_array::{
     Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, UInt16Array,
 };
@@ -32,16 +33,24 @@ use prometheus_ingest::{
     encode_otap_flight_data,
 };
 use prometheus_router::{
-    HttpState, Peer, RendezvousRouter, Router, ShardRouter, StaticDiscovery, http_router,
-    otap_flight_service,
+    HttpState, Peer, RendezvousRouter, Router, ShardByLabels, ShardKey, ShardRouter,
+    StaticDiscovery, http_router, otap_flight_service,
 };
-use prometheus_schema::COL_NAME;
+use prometheus_schema::{COL_LABELS, COL_NAME, COL_SERIES_ID};
 use tonic::transport::{Endpoint, Server};
 use tower::ServiceExt;
 
+struct ReceivedBatch {
+    tenant_id: String,
+    metrics: Vec<String>,
+    series_ids: Vec<u64>,
+    targets: Vec<(String, String)>,
+    sample_count: u64,
+}
+
 /// Mock `prom-ingester` receiving canonical `chunk_hot_variant_v1` batches over Arrow Flight.
 struct MockIngester {
-    received: Mutex<Vec<(String, Vec<String>, u64)>>,
+    received: Mutex<Vec<ReceivedBatch>>,
     fail_mode: Mutex<Option<fn() -> IngestError>>,
 }
 
@@ -59,9 +68,29 @@ impl MockIngester {
 
     fn metric_keys(&self) -> HashSet<(String, String)> {
         let mut out = HashSet::new();
-        for (tenant, metrics, _) in self.received.lock().unwrap().iter() {
-            for m in metrics {
-                out.insert((tenant.clone(), m.clone()));
+        for batch in self.received.lock().unwrap().iter() {
+            for m in &batch.metrics {
+                out.insert((batch.tenant_id.clone(), m.clone()));
+            }
+        }
+        out
+    }
+
+    fn series_keys(&self) -> HashSet<(String, u64)> {
+        let mut out = HashSet::new();
+        for batch in self.received.lock().unwrap().iter() {
+            for &sid in &batch.series_ids {
+                out.insert((batch.tenant_id.clone(), sid));
+            }
+        }
+        out
+    }
+
+    fn target_keys(&self) -> HashSet<(String, String, String)> {
+        let mut out = HashSet::new();
+        for batch in self.received.lock().unwrap().iter() {
+            for (job, inst) in &batch.targets {
+                out.insert((batch.tenant_id.clone(), job.clone(), inst.clone()));
             }
         }
         out
@@ -72,7 +101,7 @@ impl MockIngester {
             .lock()
             .unwrap()
             .iter()
-            .map(|(_, _, n)| *n)
+            .map(|b| b.sample_count)
             .sum()
     }
 
@@ -95,14 +124,54 @@ impl CanonicalBatchSink for MockIngester {
                 .column_by_name(COL_NAME)
                 .unwrap()
                 .as_string_view();
-            let metrics: Vec<String> = (0..names.len())
-                .map(|i| names.value(i).to_owned())
-                .collect();
-            let count = batch.sample_count;
-            self.received
-                .lock()
+            let sids = batch
+                .batch
+                .column_by_name(COL_SERIES_ID)
                 .unwrap()
-                .push((batch.tenant_id, metrics, count));
+                .as_primitive::<UInt64Type>();
+            let labels = batch.batch.column_by_name(COL_LABELS).unwrap().as_struct();
+            let typed = labels.column_by_name("typed_value").unwrap().as_struct();
+            let job_sv = typed
+                .column_by_name("job")
+                .unwrap()
+                .as_struct()
+                .column_by_name("typed_value")
+                .unwrap()
+                .as_string_view();
+            let inst_sv = typed
+                .column_by_name("instance")
+                .unwrap()
+                .as_struct()
+                .column_by_name("typed_value")
+                .unwrap()
+                .as_string_view();
+
+            let mut metrics = Vec::with_capacity(names.len());
+            let mut series_ids = Vec::with_capacity(names.len());
+            let mut targets = Vec::with_capacity(names.len());
+            for i in 0..names.len() {
+                metrics.push(names.value(i).to_owned());
+                series_ids.push(sids.value(i));
+                let job = if job_sv.is_null(i) {
+                    String::new()
+                } else {
+                    job_sv.value(i).to_owned()
+                };
+                let inst = if inst_sv.is_null(i) {
+                    String::new()
+                } else {
+                    inst_sv.value(i).to_owned()
+                };
+                targets.push((job, inst));
+            }
+            let count = batch.sample_count;
+            self.received.lock().unwrap().push(ReceivedBatch {
+                tenant_id: batch.tenant_id,
+                metrics,
+                series_ids,
+                targets,
+                sample_count: count,
+            });
             Ok(count)
         })
     }
@@ -132,7 +201,7 @@ async fn spawn_mock_ingester(id: &str) -> (Peer, Arc<MockIngester>, tokio::task:
     (peer, sink, handle)
 }
 
-type Rw2Series<'a> = (&'a str, &'a str, &'a [(i64, f64)]);
+type Rw2Series<'a> = (&'a str, &'a str, &'a str, &'a [(i64, f64)]);
 
 fn push_varint(buf: &mut Vec<u8>, mut val: u64) {
     while val >= 0x80 {
@@ -162,13 +231,13 @@ fn encode_rw2_snappy(series: &[Rw2Series<'_>]) -> Vec<u8> {
     };
 
     let mut ts_entries = Vec::with_capacity(series.len());
-    for &(metric, instance, samples) in series {
+    for &(metric, job, instance, samples) in series {
         let name_k = intern("__name__");
         let name_v = intern(metric);
         let inst_k = intern("instance");
         let inst_v = intern(instance);
         let job_k = intern("job");
-        let job_v = intern("api");
+        let job_v = intern(job);
         ts_entries.push(([name_k, name_v, inst_k, inst_v, job_k, job_v], samples));
     }
 
@@ -243,14 +312,147 @@ fn sample_otap_batch(metrics: &[&str]) -> OtapMetricBatch {
 }
 
 #[tokio::test]
-async fn routes_rw2_and_otap_consistently_across_three_ingesters_and_handles_topology_changes() {
+async fn default_sharding_pins_series_id_and_spreads_single_metric_across_ingesters() {
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    let (p1, ing1, h1) = spawn_mock_ingester("ingester-1").await;
+    let (p2, ing2, h2) = spawn_mock_ingester("ingester-2").await;
+
+    let discovery = Arc::new(StaticDiscovery::new(vec![p0, p1, p2]));
+    // Default router has empty `shard_by_labels` (matching Prometheus #20687 -> series_id).
+    let router = Arc::new(Router::new(discovery));
+    assert!(router.shard_by_labels().is_empty());
+
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+
+    let instances: Vec<String> = (0..30).map(|i| format!("10.0.0.{i}:8080")).collect();
+    for round in 0..2i64 {
+        let refs: Vec<Rw2Series<'_>> = instances
+            .iter()
+            .map(|inst| {
+                (
+                    "http_requests_total",
+                    "api",
+                    inst.as_str(),
+                    if round == 0 {
+                        &[(1_000i64, 1.0)][..]
+                    } else {
+                        &[(2_000i64, 2.0)][..]
+                    },
+                )
+            })
+            .collect();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/write")
+                    .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                    .header(header::CONTENT_ENCODING, "snappy")
+                    .header(TENANT_HEADER, "prod")
+                    .body(Body::from(encode_rw2_snappy(&refs)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    // All 30 series of one giant metric spread across all 3 ingesters, with zero series_id
+    // overlap between ingesters across both rounds.
+    let k0 = ing0.series_keys();
+    let k1 = ing1.series_keys();
+    let k2 = ing2.series_keys();
+    assert!(!k0.is_empty() && !k1.is_empty() && !k2.is_empty());
+    assert!(k0.is_disjoint(&k1));
+    assert!(k0.is_disjoint(&k2));
+    assert!(k1.is_disjoint(&k2));
+    assert_eq!(k0.len() + k1.len() + k2.len(), 30);
+    assert_eq!(
+        ing0.total_samples() + ing1.total_samples() + ing2.total_samples(),
+        60
+    );
+
+    h0.abort();
+    h1.abort();
+    h2.abort();
+}
+
+#[tokio::test]
+async fn target_label_sharding_co_locates_all_metrics_of_each_job_instance_target() {
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    let (p1, ing1, h1) = spawn_mock_ingester("ingester-1").await;
+    let (p2, ing2, h2) = spawn_mock_ingester("ingester-2").await;
+
+    let discovery = Arc::new(StaticDiscovery::new(vec![p0, p1, p2]));
+    let router = Arc::new(
+        Router::new(discovery)
+            .with_shard_by_labels(ShardByLabels::new(["job", "instance"]).unwrap()),
+    );
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+
+    let mut targets = Vec::new();
+    for job in ["api", "worker", "db"] {
+        for inst_id in 0..4 {
+            targets.push((job.to_owned(), format!("10.0.1.{inst_id}:9100")));
+        }
+    }
+
+    let metrics = [
+        "up",
+        "cpu_seconds_total",
+        "mem_bytes",
+        "scrape_duration_seconds",
+    ];
+    let mut series = Vec::new();
+    for (job, inst) in &targets {
+        for &m in &metrics {
+            series.push((m, job.as_str(), inst.as_str(), &[(1_000i64, 1.0)][..]));
+        }
+    }
+
+    let resp = app
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .header(TENANT_HEADER, "prod")
+                .body(Body::from(encode_rw2_snappy(&series)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // Every (tenant, job, instance) target landed on strictly one ingester, carrying all 4 of its
+    // metrics together.
+    let t0 = ing0.target_keys();
+    let t1 = ing1.target_keys();
+    let t2 = ing2.target_keys();
+    assert!(t0.is_disjoint(&t1));
+    assert!(t0.is_disjoint(&t2));
+    assert!(t1.is_disjoint(&t2));
+    assert_eq!(t0.len() + t1.len() + t2.len(), targets.len());
+    assert_eq!(
+        ing0.total_samples() + ing1.total_samples() + ing2.total_samples(),
+        (targets.len() * metrics.len()) as u64
+    );
+
+    h0.abort();
+    h1.abort();
+    h2.abort();
+}
+
+#[tokio::test]
+async fn metric_name_sharding_routes_rw2_and_otap_handles_scale_out_and_backpressure() {
     let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
     let (p1, ing1, h1) = spawn_mock_ingester("ingester-1").await;
     let (p2, ing2, h2) = spawn_mock_ingester("ingester-2").await;
 
     let peers = vec![p0.clone(), p1.clone(), p2.clone()];
     let discovery = Arc::new(StaticDiscovery::new(peers.clone()));
-    let router = Arc::new(Router::new(Arc::clone(&discovery) as _));
+    let router = Arc::new(
+        Router::new(Arc::clone(&discovery) as _)
+            .with_shard_by_labels(ShardByLabels::new(["__name__"]).unwrap()),
+    );
     let app = http_router(Arc::new(HttpState::new(
         Arc::clone(&router),
         Rw2Config::default(),
@@ -270,12 +472,22 @@ async fn routes_rw2_and_otap_consistently_across_three_ingesters_and_handles_top
         for round in 0..2i64 {
             let mut series_data = Vec::new();
             for m in &metrics {
-                series_data.push((m.as_str(), "pod-1", vec![(1_000 + round * 1_000, 1.0)]));
-                series_data.push((m.as_str(), "pod-2", vec![(1_000 + round * 1_000, 2.0)]));
+                series_data.push((
+                    m.as_str(),
+                    "api",
+                    "pod-1",
+                    vec![(1_000 + round * 1_000, 1.0)],
+                ));
+                series_data.push((
+                    m.as_str(),
+                    "api",
+                    "pod-2",
+                    vec![(1_000 + round * 1_000, 2.0)],
+                ));
             }
             let refs: Vec<Rw2Series<'_>> = series_data
                 .iter()
-                .map(|(m, i, s)| (*m, *i, s.as_slice()))
+                .map(|(m, j, i, s)| (*m, *j, *i, s.as_slice()))
                 .collect();
             let body = encode_rw2_snappy(&refs);
             let req = Request::post("/api/v1/write")
@@ -359,7 +571,7 @@ async fn routes_rw2_and_otap_consistently_across_three_ingesters_and_handles_top
 
     let series_refs: Vec<Rw2Series<'_>> = metrics
         .iter()
-        .map(|m| (m.as_str(), "pod-1", &[(5_000i64, 42.0)][..]))
+        .map(|m| (m.as_str(), "api", "pod-1", &[(5_000i64, 42.0)][..]))
         .collect();
     let body = encode_rw2_snappy(&series_refs);
     let resp = app
@@ -378,7 +590,10 @@ async fn routes_rw2_and_otap_consistently_across_three_ingesters_and_handles_top
 
     let sinks = [&ing0, &ing1, &ing2, &ing3];
     for m in &metrics {
-        let expected_owner = RendezvousRouter.route("tenant-a", m, &peers_4).unwrap();
+        let pair = [(COL_NAME, m.as_str())];
+        let expected_owner = RendezvousRouter
+            .route("tenant-a", ShardKey::Labels(&pair), &peers_4)
+            .unwrap();
         assert!(
             sinks[expected_owner]
                 .metric_keys()
@@ -389,8 +604,9 @@ async fn routes_rw2_and_otap_consistently_across_three_ingesters_and_handles_top
 
     // Backpressure propagation: fail the shard owning metrics[0] with RateLimited; router returns
     // HTTP 429 while still reporting samples written to healthy shards.
+    let first_pair = [(COL_NAME, metrics[0].as_str())];
     let failing_idx = RendezvousRouter
-        .route("tenant-a", &metrics[0], &peers_4)
+        .route("tenant-a", ShardKey::Labels(&first_pair), &peers_4)
         .unwrap();
     sinks[failing_idx].set_fail(Some(|| {
         IngestError::RateLimited("disk 85% full".to_owned())
