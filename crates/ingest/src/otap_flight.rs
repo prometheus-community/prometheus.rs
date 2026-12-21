@@ -283,64 +283,128 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
         &self,
         request: Request<Streaming<FlightData>>,
     ) -> Result<Response<Self::DoPutStream>, Status> {
-        let mut stream = request.into_inner();
-        let mut active: Option<ActiveTableDecoder> = None;
-        let mut pending_batch = OtapMetricBatch::default();
-        let mut normalizer = OtapNormalizer::new(self.config.clone());
-        let mut results = Vec::new();
+        struct DoPutState<S> {
+            stream: Streaming<FlightData>,
+            active: Option<ActiveTableDecoder>,
+            pending_batch: OtapMetricBatch,
+            normalizer: OtapNormalizer,
+            sink: Arc<S>,
+            done: bool,
+        }
 
-        while let Some(item) = stream.next().await {
-            let msg = item?;
-            let flush_requested = msg.app_metadata.as_ref() == OTAP_FLUSH_APP_METADATA;
+        let state = DoPutState {
+            stream: request.into_inner(),
+            active: None,
+            pending_batch: OtapMetricBatch::default(),
+            normalizer: OtapNormalizer::new(self.config.clone()),
+            sink: Arc::clone(&self.sink),
+            done: false,
+        };
 
-            if !msg.data_header.is_empty() {
-                if is_schema_flight_message(&msg).map_err(|e| e.grpc_status())? {
-                    active = Some(
-                        ActiveTableDecoder::from_schema_msg(&msg).map_err(|e| e.grpc_status())?,
-                    );
-                } else {
-                    let dec = active.as_mut().ok_or_else(|| {
-                        Status::invalid_argument(
-                            "received Flight data frame before schema header".to_owned(),
-                        )
-                    })?;
-                    if let Some(batch) = dec.decode_message(&msg).map_err(|e| e.grpc_status())? {
-                        pending_batch.set_table(dec.payload_type, batch);
+        // Drive incoming frames and flush acks incrementally so bidirectional Flight clients can
+        // await each `PutResult` without deadlocking or buffering unbounded acks until stream EOF.
+        let out_stream: Self::DoPutStream = Box::pin(futures_util::stream::unfold(
+            state,
+            |mut st| async move {
+                if st.done {
+                    return None;
+                }
+
+                loop {
+                    match st.stream.next().await {
+                        Some(Err(status)) => {
+                            st.done = true;
+                            return Some((Err(status), st));
+                        }
+                        Some(Ok(msg)) => {
+                            let flush_requested =
+                                msg.app_metadata.as_ref() == OTAP_FLUSH_APP_METADATA;
+
+                            if !msg.data_header.is_empty() {
+                                match is_schema_flight_message(&msg) {
+                                    Ok(true) => match ActiveTableDecoder::from_schema_msg(&msg) {
+                                        Ok(dec) => st.active = Some(dec),
+                                        Err(e) => {
+                                            st.done = true;
+                                            return Some((Err(e.grpc_status()), st));
+                                        }
+                                    },
+                                    Ok(false) => {
+                                        let Some(dec) = st.active.as_mut() else {
+                                            st.done = true;
+                                            return Some((
+                                                Err(Status::invalid_argument(
+                                                    "received Flight data frame before schema header"
+                                                        .to_owned(),
+                                                )),
+                                                st,
+                                            ));
+                                        };
+                                        match dec.decode_message(&msg) {
+                                            Ok(Some(batch)) => {
+                                                st.pending_batch.set_table(dec.payload_type, batch);
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => {
+                                                st.done = true;
+                                                return Some((Err(e.grpc_status()), st));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        st.done = true;
+                                        return Some((Err(e.grpc_status()), st));
+                                    }
+                                }
+                            }
+
+                            if flush_requested && !st.pending_batch.is_empty() {
+                                let batch_to_flush = std::mem::take(&mut st.pending_batch);
+                                let normalized = match st.normalizer.normalize(&batch_to_flush) {
+                                    Ok(n) => n,
+                                    Err(e) => {
+                                        st.done = true;
+                                        return Some((Err(e.grpc_status()), st));
+                                    }
+                                };
+                                let written = normalized.stats.written_samples;
+                                if let Err(e) = st.sink.ingest(normalized).await {
+                                    st.done = true;
+                                    return Some((Err(e.grpc_status()), st));
+                                }
+                                return Some((
+                                    Ok(PutResult {
+                                        app_metadata: written.to_le_bytes().to_vec().into(),
+                                    }),
+                                    st,
+                                ));
+                            }
+                        }
+                        None => {
+                            st.done = true;
+                            if st.pending_batch.is_empty() {
+                                return None;
+                            }
+                            let batch_to_flush = std::mem::take(&mut st.pending_batch);
+                            let normalized = match st.normalizer.normalize(&batch_to_flush) {
+                                Ok(n) => n,
+                                Err(e) => return Some((Err(e.grpc_status()), st)),
+                            };
+                            let written = normalized.stats.written_samples;
+                            if let Err(e) = st.sink.ingest(normalized).await {
+                                return Some((Err(e.grpc_status()), st));
+                            }
+                            return Some((
+                                Ok(PutResult {
+                                    app_metadata: written.to_le_bytes().to_vec().into(),
+                                }),
+                                st,
+                            ));
+                        }
                     }
                 }
-            }
-
-            if flush_requested && !pending_batch.is_empty() {
-                let batch_to_flush = std::mem::take(&mut pending_batch);
-                let normalized = normalizer
-                    .normalize(&batch_to_flush)
-                    .map_err(|e| e.grpc_status())?;
-                let written = normalized.stats.written_samples;
-                self.sink
-                    .ingest(normalized)
-                    .await
-                    .map_err(|e| e.grpc_status())?;
-                results.push(Ok(PutResult {
-                    app_metadata: written.to_le_bytes().to_vec().into(),
-                }));
-            }
-        }
-
-        if !pending_batch.is_empty() {
-            let normalized = normalizer
-                .normalize(&pending_batch)
-                .map_err(|e| e.grpc_status())?;
-            let written = normalized.stats.written_samples;
-            self.sink
-                .ingest(normalized)
-                .await
-                .map_err(|e| e.grpc_status())?;
-            results.push(Ok(PutResult {
-                app_metadata: written.to_le_bytes().to_vec().into(),
-            }));
-        }
-
-        let out_stream: Self::DoPutStream = Box::pin(futures_util::stream::iter(results));
+            },
+        ));
         Ok(Response::new(out_stream))
     }
 
