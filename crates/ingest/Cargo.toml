@@ -46,3 +46,8 @@ harness = false
 [[bench]]
 name = "otap_ingest"
 harness = false
+
+[[bench]]
+name = "canonical_flight"
+harness = false
+required-features = ["flight"]
