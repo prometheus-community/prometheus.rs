@@ -113,6 +113,10 @@ impl MockIngester {
             .sum()
     }
 
+    fn batch_count(&self) -> usize {
+        self.received.lock().unwrap().len()
+    }
+
     fn clear(&self) {
         self.received.lock().unwrap().clear();
     }
@@ -197,9 +201,15 @@ fn tcp_incoming(
     })
 }
 
-async fn spawn_mock_ingester(id: &str) -> (Peer, Arc<MockIngester>, tokio::task::JoinHandle<()>) {
+async fn spawn_mock_ingester_with_max_bytes(
+    id: &str,
+    max_batch_bytes: usize,
+) -> (Peer, Arc<MockIngester>, tokio::task::JoinHandle<()>) {
     let sink = Arc::new(MockIngester::new());
-    let svc = CanonicalFlightService::new(Arc::clone(&sink)).into_server();
+    let svc = CanonicalFlightService::new(Arc::clone(&sink))
+        .with_max_batch_bytes(max_batch_bytes)
+        .unwrap()
+        .into_server();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -210,6 +220,11 @@ async fn spawn_mock_ingester(id: &str) -> (Peer, Arc<MockIngester>, tokio::task:
     });
     let peer = Peer::new(id, format!("http://{addr}"));
     (peer, sink, handle)
+}
+
+async fn spawn_mock_ingester(id: &str) -> (Peer, Arc<MockIngester>, tokio::task::JoinHandle<()>) {
+    spawn_mock_ingester_with_max_bytes(id, prometheus_ingest::DEFAULT_MAX_CANONICAL_BATCH_BYTES)
+        .await
 }
 
 type Rw2Series<'a> = (&'a str, &'a str, &'a str, &'a [(i64, f64)]);
@@ -927,5 +942,112 @@ async fn forwarder_times_out_when_ingester_sink_hangs_after_response_headers() {
     assert!(matches!(err, RouterError::PartialFailure { .. }));
     assert_eq!(err.http_status_code(), 503);
 
+    h0.abort();
+}
+
+#[tokio::test]
+async fn forwarder_splits_expanded_shard_batches_and_returns_413_when_single_row_exceeds_limit() {
+    let limit = 64 * 1024;
+    let (p0, ing0, h0) = spawn_mock_ingester_with_max_bytes("ingester-0", limit).await;
+    let forwarder = Arc::new(
+        FlightForwarder::default()
+            .with_max_batch_bytes(limit)
+            .unwrap(),
+    );
+    let router = Arc::new(Router::with_components(
+        Arc::new(StaticDiscovery::new(vec![p0])),
+        Arc::new(RendezvousRouter),
+        forwarder,
+        ShardByLabels::default(),
+    ));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+
+    // 20 series sharing one 8 KiB label value stay tiny in RW 2.0 via the symbol table, then
+    // expand past 64 KiB once normalized to canonical Arrow batches.
+    let shared_big_job = "x".repeat(8 * 1024);
+    let instances: Vec<String> = (0..20).map(|i| format!("10.0.0.{i}:8080")).collect();
+    let series: Vec<Rw2Series<'_>> = instances
+        .iter()
+        .map(|inst| {
+            (
+                "expanded_metric",
+                shared_big_job.as_str(),
+                inst.as_str(),
+                &[(1_000i64, 1.0)][..],
+            )
+        })
+        .collect();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&series)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(ing0.total_samples(), 20);
+    assert!(
+        ing0.batch_count() >= 3,
+        "expected expanded shard to split into >= 3 chunks, got {}",
+        ing0.batch_count()
+    );
+
+    // A single series exceeding the limit cannot be split and returns non-retryable 413 without
+    // writing partial earlier rows.
+    let huge_job = "y".repeat(70 * 1024);
+    let unsplittable = encode_rw2_snappy(&[
+        ("small_before", "api", "pod-0", &[(2_000, 1.0)]),
+        ("too_big", huge_job.as_str(), "pod-1", &[(2_000, 2.0)]),
+    ]);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(unsplittable))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(ing0.total_samples(), 20);
+
+    // Downstream tonic OutOfRange (smaller server limit than forwarder) also maps to 413.
+    let (p_small, _ing_small, h_small) =
+        spawn_mock_ingester_with_max_bytes("ingester-small", 16 * 1024).await;
+    let mismatched_router = Arc::new(Router::with_components(
+        Arc::new(StaticDiscovery::new(vec![p_small])),
+        Arc::new(RendezvousRouter),
+        Arc::new(FlightForwarder::default()),
+        ShardByLabels::default(),
+    ));
+    let mismatched_app = http_router(Arc::new(HttpState::new(
+        mismatched_router,
+        Rw2Config::default(),
+    )));
+    let medium_job = "z".repeat(24 * 1024);
+    let resp = mismatched_app
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&[(
+                    "medium",
+                    medium_job.as_str(),
+                    "pod-0",
+                    &[(3_000, 1.0)],
+                )])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    h_small.abort();
     h0.abort();
 }

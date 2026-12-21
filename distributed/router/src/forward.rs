@@ -19,10 +19,15 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use arrow_flight::FlightData;
 use arrow_flight::flight_service_client::FlightServiceClient;
-use prometheus_ingest::{IngestError, send_canonical_batch};
+use prometheus_ingest::{
+    DEFAULT_MAX_CANONICAL_BATCH_BYTES, IngestError, TENANT_HEADER, compact_record_batch,
+    encode_canonical_flight_data,
+};
 use tokio::sync::RwLock;
 use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Request, Status};
 
 use crate::Peer;
 
@@ -52,6 +57,7 @@ pub trait ShardForwarder: Send + Sync {
 #[derive(Debug)]
 pub struct FlightForwarder {
     timeout: Duration,
+    max_batch_bytes: usize,
     channels: RwLock<HashMap<String, Channel>>,
 }
 
@@ -67,8 +73,22 @@ impl FlightForwarder {
     pub fn new(timeout: Duration) -> Self {
         Self {
             timeout,
+            max_batch_bytes: DEFAULT_MAX_CANONICAL_BATCH_BYTES,
             channels: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Sets the maximum encoded canonical Flight batch size sent to a peer before splitting.
+    ///
+    /// Defaults to [`DEFAULT_MAX_CANONICAL_BATCH_BYTES`] (32 MiB).
+    pub fn with_max_batch_bytes(mut self, max_bytes: usize) -> Result<Self, IngestError> {
+        if max_bytes == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_batch_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        self.max_batch_bytes = max_bytes;
+        Ok(self)
     }
 
     async fn channel(&self, endpoint: &str) -> Result<Channel, IngestError> {
@@ -106,6 +126,7 @@ impl ShardForwarder for FlightForwarder {
         batch: RecordBatch,
     ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + 'a>> {
         Box::pin(async move {
+            let frames = encode_bounded_flight_chunks(tenant_id, &batch, self.max_batch_bytes)?;
             let channel = self.channel(&peer.endpoint).await?;
             let mut client = FlightServiceClient::new(channel);
             // `Endpoint::timeout` only bounds waiting for initial response headers, whereas
@@ -113,7 +134,7 @@ impl ShardForwarder for FlightForwarder {
             // the client drains the ack stream. Wrap the whole call to bound stuck ingesters.
             let res = match tokio::time::timeout(
                 self.timeout,
-                send_canonical_batch(&mut client, tenant_id, &batch),
+                send_flight_frames(&mut client, tenant_id, frames, self.max_batch_bytes),
             )
             .await
             {
@@ -134,5 +155,114 @@ impl ShardForwarder for FlightForwarder {
                 }
             }
         })
+    }
+}
+
+fn flight_data_wire_upper_bound(msg: &FlightData) -> usize {
+    let desc_bytes = msg.flight_descriptor.as_ref().map_or(0, |d| {
+        let path_bytes: usize = d.path.iter().map(|p| p.len().saturating_add(6)).sum();
+        d.cmd.len().saturating_add(path_bytes).saturating_add(16)
+    });
+    desc_bytes
+        .saturating_add(msg.data_header.len())
+        .saturating_add(msg.app_metadata.len())
+        .saturating_add(msg.data_body.len())
+        .saturating_add(24)
+}
+
+fn frames_fit_limit(frames: &[FlightData], max_batch_bytes: usize) -> bool {
+    let ipc_total = frames.iter().fold(0usize, |acc, f| {
+        acc.saturating_add(f.data_header.len())
+            .saturating_add(f.data_body.len())
+    });
+    ipc_total <= max_batch_bytes
+        && frames
+            .iter()
+            .all(|f| flight_data_wire_upper_bound(f) <= max_batch_bytes)
+}
+
+fn encode_bounded_flight_chunks(
+    tenant_id: &str,
+    batch: &RecordBatch,
+    max_batch_bytes: usize,
+) -> Result<Vec<FlightData>, IngestError> {
+    let initial = encode_canonical_flight_data(tenant_id, batch)?;
+    if frames_fit_limit(&initial, max_batch_bytes) {
+        return Ok(initial);
+    }
+
+    let total_rows = batch.num_rows();
+    if total_rows <= 1 {
+        return Err(IngestError::PayloadTooLarge {
+            limit: max_batch_bytes,
+        });
+    }
+
+    // Split and validate every piece before transmitting so an unsplittable single row fails
+    // cleanly with 413 without partially writing earlier rows.
+    let mut out = Vec::new();
+    let mid = total_rows / 2;
+    let mut stack = vec![(mid, total_rows - mid), (0, mid)];
+    while let Some((start, len)) = stack.pop() {
+        let compacted = compact_record_batch(&batch.slice(start, len))?;
+        let frames = encode_canonical_flight_data(tenant_id, &compacted)?;
+        if frames_fit_limit(&frames, max_batch_bytes) {
+            out.extend(frames);
+        } else if len <= 1 {
+            return Err(IngestError::PayloadTooLarge {
+                limit: max_batch_bytes,
+            });
+        } else {
+            let half = len / 2;
+            stack.push((start + half, len - half));
+            stack.push((start, half));
+        }
+    }
+    Ok(out)
+}
+
+async fn send_flight_frames(
+    client: &mut FlightServiceClient<Channel>,
+    tenant_id: &str,
+    frames: Vec<FlightData>,
+    max_batch_bytes: usize,
+) -> Result<u64, IngestError> {
+    let mut request = Request::new(futures_util::stream::iter(frames));
+    if let Ok(val) = tenant_id.parse() {
+        request.metadata_mut().insert(TENANT_HEADER, val);
+    }
+
+    let response = client
+        .do_put(request)
+        .await
+        .map_err(|s| map_flight_status(s, max_batch_bytes))?;
+    let mut acks = response.into_inner();
+    let mut total_written = 0u64;
+    while let Some(ack) = acks
+        .message()
+        .await
+        .map_err(|s| map_flight_status(s, max_batch_bytes))?
+    {
+        if ack.app_metadata.len() == 8 {
+            let bytes: [u8; 8] = ack.app_metadata.as_ref().try_into().expect("checked len 8");
+            total_written = total_written.saturating_add(u64::from_le_bytes(bytes));
+        }
+    }
+    Ok(total_written)
+}
+
+fn map_flight_status(status: Status, max_batch_bytes: usize) -> IngestError {
+    match status.code() {
+        Code::ResourceExhausted => IngestError::RateLimited(status.message().to_owned()),
+        // Tonic returns `OutOfRange` when a received frame exceeds `max_decoding_message_size`.
+        // Map it to 413 instead of 503 so clients do not retry poison pills or evict channels.
+        Code::OutOfRange => IngestError::PayloadTooLarge {
+            limit: max_batch_bytes,
+        },
+        Code::Unavailable | Code::DeadlineExceeded => {
+            IngestError::Unavailable(status.message().to_owned())
+        }
+        Code::InvalidArgument => IngestError::InvalidRequest(status.message().to_owned()),
+        _ => IngestError::Unavailable(format!("{}: {}", status.code(), status.message())),
     }
 }
