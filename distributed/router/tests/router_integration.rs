@@ -745,3 +745,49 @@ async fn target_sharding_with_stateless_sub_shard_splits_whale_target_across_ing
     h1.abort();
     h2.abort();
 }
+
+#[tokio::test]
+async fn rw2_rejects_non_ascii_tenant_header_without_falling_back_to_default() {
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    let router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![p0]))));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+
+    let body = encode_rw2_snappy(&[("up", "api", "pod-1", &[(1_000, 1.0)])]);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .header(
+                    TENANT_HEADER,
+                    axum::http::HeaderValue::from_bytes("équipe-a".as_bytes()).unwrap(),
+                )
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(ing0.total_samples(), 0);
+
+    // Missing header still falls back to the default tenant.
+    let ok_resp = app
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(ing0.total_samples(), 1);
+    assert!(ing0.metric_keys().contains(&(
+        prometheus_ingest::DEFAULT_TENANT_ID.to_owned(),
+        "up".to_owned()
+    )));
+
+    h0.abort();
+}

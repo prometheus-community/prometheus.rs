@@ -108,11 +108,10 @@ async fn rw2_write_handler(
         .iter()
         .filter_map(|v| v.to_str().ok())
         .collect();
-    let tenant_id = headers
-        .get(TENANT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_TENANT_ID);
+    let tenant_id = match extract_http_tenant(&headers) {
+        Ok(id) => id,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
 
     let max_bytes = state.rw2_config.max_compressed_bytes();
     let raw_body = match axum::body::to_bytes(body, max_bytes).await {
@@ -170,6 +169,31 @@ async fn rw2_write_handler(
     }
 }
 
+fn validate_tenant_value(raw: &str) -> Result<&str, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid x-scope-orgid header: must not be empty");
+    }
+    if !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err("invalid x-scope-orgid header: must be valid visible ASCII");
+    }
+    Ok(trimmed)
+}
+
+fn extract_http_tenant(headers: &HeaderMap) -> Result<&str, &'static str> {
+    let mut values = headers.get_all(TENANT_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(DEFAULT_TENANT_ID);
+    };
+    if values.next().is_some() {
+        return Err("multiple x-scope-orgid headers are not allowed");
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| "invalid x-scope-orgid header: must be valid visible ASCII")?;
+    validate_tenant_value(raw)
+}
+
 fn attach_rw2_headers(headers: &mut HeaderMap, rw2: Rw2ResponseHeaders) {
     for (name, val) in rw2.header_pairs() {
         if let (Ok(hn), Ok(hv)) = (
@@ -224,4 +248,39 @@ pub fn otap_flight_service(
         otap_config,
         Arc::new(RouterOtapSink::new(router, default_tenant)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_http_tenant_validates_present_header_and_defaults_when_missing() {
+        let headers = HeaderMap::new();
+        assert_eq!(extract_http_tenant(&headers), Ok(DEFAULT_TENANT_ID));
+
+        let mut valid = HeaderMap::new();
+        valid.insert(TENANT_HEADER, HeaderValue::from_static("team-a"));
+        assert_eq!(extract_http_tenant(&valid), Ok("team-a"));
+
+        let mut non_ascii = HeaderMap::new();
+        non_ascii.insert(
+            TENANT_HEADER,
+            HeaderValue::from_bytes("équipe-a".as_bytes()).unwrap(),
+        );
+        assert!(extract_http_tenant(&non_ascii).is_err());
+
+        let mut empty = HeaderMap::new();
+        empty.insert(TENANT_HEADER, HeaderValue::from_static(""));
+        assert!(extract_http_tenant(&empty).is_err());
+
+        let mut blank = HeaderMap::new();
+        blank.insert(TENANT_HEADER, HeaderValue::from_static("   "));
+        assert!(extract_http_tenant(&blank).is_err());
+
+        let mut dup = HeaderMap::new();
+        dup.append(TENANT_HEADER, HeaderValue::from_static("team-a"));
+        dup.append(TENANT_HEADER, HeaderValue::from_static("team-b"));
+        assert!(extract_http_tenant(&dup).is_err());
+    }
 }
