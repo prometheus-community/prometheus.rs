@@ -156,6 +156,7 @@ impl OtapPayloadType {
 
 /// Collection of OTAP metric `RecordBatch` tables representing a single OTAP metrics payload.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct OtapMetricBatch {
     /// Metric descriptors (`ArrowPayloadType::UnivariateMetrics = 10`).
     pub univariate_metrics: Option<RecordBatch>,

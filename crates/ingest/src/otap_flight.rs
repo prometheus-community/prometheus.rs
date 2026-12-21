@@ -358,26 +358,32 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
                                 }
                             }
 
-                            if flush_requested && !st.pending_batch.is_empty() {
+                            if flush_requested {
+                                // Unconditionally drain `pending_batch` on flush so orphan
+                                // attribute-only tables can never leak into the next batch.
                                 let batch_to_flush = std::mem::take(&mut st.pending_batch);
-                                let normalized = match st.normalizer.normalize(&batch_to_flush) {
-                                    Ok(n) => n,
-                                    Err(e) => {
+                                st.active = None;
+                                if !batch_to_flush.is_empty() {
+                                    let normalized = match st.normalizer.normalize(&batch_to_flush)
+                                    {
+                                        Ok(n) => n,
+                                        Err(e) => {
+                                            st.done = true;
+                                            return Some((Err(e.grpc_status()), st));
+                                        }
+                                    };
+                                    let written = normalized.stats.written_samples;
+                                    if let Err(e) = st.sink.ingest(normalized).await {
                                         st.done = true;
                                         return Some((Err(e.grpc_status()), st));
                                     }
-                                };
-                                let written = normalized.stats.written_samples;
-                                if let Err(e) = st.sink.ingest(normalized).await {
-                                    st.done = true;
-                                    return Some((Err(e.grpc_status()), st));
+                                    return Some((
+                                        Ok(PutResult {
+                                            app_metadata: written.to_le_bytes().to_vec().into(),
+                                        }),
+                                        st,
+                                    ));
                                 }
-                                return Some((
-                                    Ok(PutResult {
-                                        app_metadata: written.to_le_bytes().to_vec().into(),
-                                    }),
-                                    st,
-                                ));
                             }
                         }
                         None => {
