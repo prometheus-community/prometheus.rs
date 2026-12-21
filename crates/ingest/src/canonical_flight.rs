@@ -240,9 +240,12 @@ pub async fn send_canonical_batch(
 ) -> Result<u64, IngestError> {
     let frames = encode_canonical_flight_data(tenant_id, batch)?;
     let mut request = Request::new(futures_util::stream::iter(frames));
-    if let Ok(val) = tenant_id.parse() {
-        request.metadata_mut().insert(TENANT_HEADER, val);
-    }
+    let tenant_header = tenant_id.parse().map_err(|_| {
+        IngestError::InvalidRequest(format!(
+            "tenant_id must be valid visible ASCII for `{TENANT_HEADER}` header"
+        ))
+    })?;
+    request.metadata_mut().insert(TENANT_HEADER, tenant_header);
 
     let response = client
         .do_put(request)
@@ -287,9 +290,7 @@ impl CanonicalStreamDecoder {
         expected_schema: Option<SchemaRef>,
         header_tenant: Option<String>,
     ) -> Self {
-        let fallback_tenant = header_tenant
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| DEFAULT_TENANT_ID.to_owned());
+        let fallback_tenant = header_tenant.unwrap_or_else(|| DEFAULT_TENANT_ID.to_owned());
         Self {
             max_batch_bytes,
             expected_schema,
@@ -495,6 +496,33 @@ impl<S: CanonicalBatchSink> CanonicalFlightService<S> {
 
 type BoxedStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
+/// Extracts and validates an optional [`TENANT_HEADER`] from incoming gRPC metadata.
+///
+/// Rejects empty, non-ASCII, and repeated headers so malformed tenant headers never fall back to
+/// [`DEFAULT_TENANT_ID`].
+fn parse_tenant_header(metadata: &tonic::metadata::MetadataMap) -> Result<Option<String>, Status> {
+    let mut values = metadata.get_all(TENANT_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(Status::invalid_argument(format!(
+            "multiple `{TENANT_HEADER}` headers are not allowed"
+        )));
+    }
+    let tenant = value.to_str().map_err(|_| {
+        Status::invalid_argument(format!(
+            "`{TENANT_HEADER}` header must be valid visible ASCII"
+        ))
+    })?;
+    if tenant.is_empty() {
+        return Err(Status::invalid_argument(format!(
+            "`{TENANT_HEADER}` header must not be empty"
+        )));
+    }
+    Ok(Some(tenant.to_owned()))
+}
+
 #[tonic::async_trait]
 impl<S: CanonicalBatchSink> FlightService for CanonicalFlightService<S> {
     type HandshakeStream = BoxedStream<HandshakeResponse>;
@@ -551,11 +579,7 @@ impl<S: CanonicalBatchSink> FlightService for CanonicalFlightService<S> {
         &self,
         request: Request<Streaming<FlightData>>,
     ) -> Result<Response<Self::DoPutStream>, Status> {
-        let header_tenant = request
-            .metadata()
-            .get(TENANT_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let header_tenant = parse_tenant_header(request.metadata())?;
 
         struct DoPutState<S> {
             stream: Streaming<FlightData>,
@@ -913,5 +937,47 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, IngestError::Unavailable(_)), "got {err:?}");
         u_server.abort();
+    }
+
+    #[test]
+    fn parse_tenant_header_rejects_empty_non_ascii_and_duplicate_values() {
+        use tonic::Code;
+        use tonic::metadata::MetadataMap;
+
+        assert_eq!(parse_tenant_header(&MetadataMap::new()).unwrap(), None);
+
+        let mut valid = MetadataMap::new();
+        valid.insert(TENANT_HEADER, "tenant-a".parse().unwrap());
+        assert_eq!(
+            parse_tenant_header(&valid).unwrap().as_deref(),
+            Some("tenant-a")
+        );
+
+        let mut empty = MetadataMap::new();
+        empty.insert(TENANT_HEADER, "".parse().unwrap());
+        assert_eq!(
+            parse_tenant_header(&empty).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        let mut dup = MetadataMap::new();
+        dup.append(TENANT_HEADER, "tenant-a".parse().unwrap());
+        dup.append(TENANT_HEADER, "tenant-b".parse().unwrap());
+        assert_eq!(
+            parse_tenant_header(&dup).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        // Simulate raw HTTP/2 obs-text bytes (for example `équipe`) arriving without silent fallback.
+        let mut raw_headers = MetadataMap::new().into_headers();
+        raw_headers.insert(
+            TENANT_HEADER,
+            tonic::codegen::http::HeaderValue::from_bytes("équipe".as_bytes()).unwrap(),
+        );
+        let non_ascii = MetadataMap::from_headers(raw_headers);
+        assert_eq!(
+            parse_tenant_header(&non_ascii).unwrap_err().code(),
+            Code::InvalidArgument
+        );
     }
 }
