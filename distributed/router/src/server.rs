@@ -18,6 +18,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
+use arrow_flight::{
+    Action, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo, HandshakeRequest, PollInfo,
+    SchemaResult, Ticket,
+};
 use axum::Router as AxumRouter;
 use axum::body::Body;
 use axum::extract::State;
@@ -28,6 +33,8 @@ use prometheus_ingest::{
     DEFAULT_TENANT_ID, IngestBatch, IngestError, OtapBatchSink, OtapConfig, OtapFlightService,
     Rw2Config, Rw2Decoder, Rw2ResponseHeaders, TENANT_HEADER,
 };
+use tonic::metadata::MetadataMap;
+use tonic::{Request as TonicRequest, Response as TonicResponse, Status, Streaming};
 
 use crate::{Router, RouterError};
 
@@ -194,6 +201,25 @@ fn extract_http_tenant(headers: &HeaderMap) -> Result<&str, &'static str> {
     validate_tenant_value(raw)
 }
 
+fn extract_grpc_tenant<'a>(
+    metadata: &'a MetadataMap,
+    default_tenant: &'a str,
+) -> Result<&'a str, Status> {
+    let mut values = metadata.get_all(TENANT_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(default_tenant);
+    };
+    if values.next().is_some() {
+        return Err(Status::invalid_argument(
+            "multiple x-scope-orgid metadata values are not allowed",
+        ));
+    }
+    let raw = first.to_str().map_err(|_| {
+        Status::invalid_argument("invalid x-scope-orgid header: must be valid visible ASCII")
+    })?;
+    validate_tenant_value(raw).map_err(Status::invalid_argument)
+}
+
 fn attach_rw2_headers(headers: &mut HeaderMap, rw2: Rw2ResponseHeaders) {
     for (name, val) in rw2.header_pairs() {
         if let (Ok(hn), Ok(hv)) = (
@@ -237,17 +263,159 @@ impl OtapBatchSink for RouterOtapSink {
     }
 }
 
-/// Builds an [`OtapFlightService`] backed by `router` for OTAP Arrow Flight `do_put` ingress.
+type InnerFlight = OtapFlightService<RouterOtapSink>;
+
+/// Arrow Flight `do_put` service routing incoming OTAP streams through [`Router`], honoring
+/// per-stream `x-scope-orgid` gRPC metadata and falling back to a configured default tenant when
+/// absent.
+///
+/// Wraps [`OtapFlightService`] in `prometheus-router` so core `prometheus-ingest` stays untouched.
+pub struct RouterOtapFlightService {
+    router: Arc<Router>,
+    otap_config: OtapConfig,
+    default_tenant: String,
+    default_inner: InnerFlight,
+}
+
+impl RouterOtapFlightService {
+    /// Creates a new [`RouterOtapFlightService`] using `default_tenant` when a stream omits
+    /// `x-scope-orgid` metadata.
+    #[must_use]
+    pub fn new(
+        router: Arc<Router>,
+        otap_config: OtapConfig,
+        default_tenant: impl Into<String>,
+    ) -> Self {
+        let default_tenant = default_tenant.into();
+        let default_inner = OtapFlightService::new(
+            otap_config.clone(),
+            Arc::new(RouterOtapSink::new(
+                Arc::clone(&router),
+                default_tenant.clone(),
+            )),
+        );
+        Self {
+            router,
+            otap_config,
+            default_tenant,
+            default_inner,
+        }
+    }
+
+    /// Wraps this service into a tonic [`FlightServiceServer`] with decoding limits aligned to
+    /// [`OtapConfig::max_batch_bytes`].
+    #[must_use]
+    pub fn into_server(self) -> FlightServiceServer<Self> {
+        let max_msg_bytes = self.otap_config.max_batch_bytes();
+        FlightServiceServer::new(self).max_decoding_message_size(max_msg_bytes)
+    }
+}
+
+#[tonic::async_trait]
+impl FlightService for RouterOtapFlightService {
+    type HandshakeStream = <InnerFlight as FlightService>::HandshakeStream;
+    type ListFlightsStream = <InnerFlight as FlightService>::ListFlightsStream;
+    type DoGetStream = <InnerFlight as FlightService>::DoGetStream;
+    type DoPutStream = <InnerFlight as FlightService>::DoPutStream;
+    type DoActionStream = <InnerFlight as FlightService>::DoActionStream;
+    type ListActionsStream = <InnerFlight as FlightService>::ListActionsStream;
+    type DoExchangeStream = <InnerFlight as FlightService>::DoExchangeStream;
+
+    async fn handshake(
+        &self,
+        request: TonicRequest<Streaming<HandshakeRequest>>,
+    ) -> Result<TonicResponse<Self::HandshakeStream>, Status> {
+        self.default_inner.handshake(request).await
+    }
+
+    async fn list_flights(
+        &self,
+        request: TonicRequest<Criteria>,
+    ) -> Result<TonicResponse<Self::ListFlightsStream>, Status> {
+        self.default_inner.list_flights(request).await
+    }
+
+    async fn get_flight_info(
+        &self,
+        request: TonicRequest<FlightDescriptor>,
+    ) -> Result<TonicResponse<FlightInfo>, Status> {
+        self.default_inner.get_flight_info(request).await
+    }
+
+    async fn poll_flight_info(
+        &self,
+        request: TonicRequest<FlightDescriptor>,
+    ) -> Result<TonicResponse<PollInfo>, Status> {
+        self.default_inner.poll_flight_info(request).await
+    }
+
+    async fn get_schema(
+        &self,
+        request: TonicRequest<FlightDescriptor>,
+    ) -> Result<TonicResponse<SchemaResult>, Status> {
+        self.default_inner.get_schema(request).await
+    }
+
+    async fn do_get(
+        &self,
+        request: TonicRequest<Ticket>,
+    ) -> Result<TonicResponse<Self::DoGetStream>, Status> {
+        self.default_inner.do_get(request).await
+    }
+
+    async fn do_put(
+        &self,
+        request: TonicRequest<Streaming<FlightData>>,
+    ) -> Result<TonicResponse<Self::DoPutStream>, Status> {
+        let override_tenant = {
+            let tenant = extract_grpc_tenant(request.metadata(), &self.default_tenant)?;
+            (tenant != self.default_tenant).then(|| tenant.to_owned())
+        };
+        match override_tenant {
+            None => self.default_inner.do_put(request).await,
+            Some(tenant) => {
+                // `OtapFlightService::do_put` already builds per-stream normalizer state, so
+                // binding the validated tenant on a stream-scoped sink avoids cross-tenant mixing
+                // without changing the core `OtapBatchSink` trait.
+                let inner = OtapFlightService::new(
+                    self.otap_config.clone(),
+                    Arc::new(RouterOtapSink::new(Arc::clone(&self.router), tenant)),
+                );
+                inner.do_put(request).await
+            }
+        }
+    }
+
+    async fn do_exchange(
+        &self,
+        request: TonicRequest<Streaming<FlightData>>,
+    ) -> Result<TonicResponse<Self::DoExchangeStream>, Status> {
+        self.default_inner.do_exchange(request).await
+    }
+
+    async fn do_action(
+        &self,
+        request: TonicRequest<Action>,
+    ) -> Result<TonicResponse<Self::DoActionStream>, Status> {
+        self.default_inner.do_action(request).await
+    }
+
+    async fn list_actions(
+        &self,
+        request: TonicRequest<Empty>,
+    ) -> Result<TonicResponse<Self::ListActionsStream>, Status> {
+        self.default_inner.list_actions(request).await
+    }
+}
+
+/// Builds a [`RouterOtapFlightService`] backed by `router` for OTAP Arrow Flight `do_put` ingress.
 #[must_use]
 pub fn otap_flight_service(
     router: Arc<Router>,
     otap_config: OtapConfig,
     default_tenant: impl Into<String>,
-) -> OtapFlightService<RouterOtapSink> {
-    OtapFlightService::new(
-        otap_config,
-        Arc::new(RouterOtapSink::new(router, default_tenant)),
-    )
+) -> RouterOtapFlightService {
+    RouterOtapFlightService::new(router, otap_config, default_tenant)
 }
 
 #[cfg(test)]

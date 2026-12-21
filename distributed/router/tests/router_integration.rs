@@ -791,3 +791,99 @@ async fn rw2_rejects_non_ascii_tenant_header_without_falling_back_to_default() {
 
     h0.abort();
 }
+
+#[tokio::test]
+async fn otap_flight_honors_x_scope_orgid_metadata_and_rejects_invalid_values() {
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    let (p1, ing1, h1) = spawn_mock_ingester("ingester-1").await;
+    let (p2, ing2, h2) = spawn_mock_ingester("ingester-2").await;
+    let peers = vec![p0, p1, p2];
+    let sinks = [&ing0, &ing1, &ing2];
+
+    let router = Arc::new(
+        Router::new(Arc::new(StaticDiscovery::new(peers.clone())))
+            .with_shard_by_labels(ShardByLabels::new(["__name__"]).unwrap()),
+    );
+    let flight_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flight_addr = flight_listener.local_addr().unwrap();
+    let otap_svc = otap_flight_service(
+        Arc::clone(&router),
+        OtapConfig::default(),
+        prometheus_ingest::DEFAULT_TENANT_ID,
+    )
+    .into_server();
+    let flight_handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(otap_svc)
+            .serve_with_incoming(tcp_incoming(flight_listener))
+            .await;
+    });
+
+    let ch = Endpoint::from_shared(format!("http://{flight_addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = FlightServiceClient::new(ch);
+
+    // Explicit tenant metadata routes and stores under "team-a", matching RW 2.0 HRW ownership.
+    let metrics = ["otap_m0", "otap_m1", "otap_m2", "otap_m3", "otap_m4"];
+    let frames = encode_otap_flight_data(&sample_otap_batch(&metrics)).unwrap();
+    let mut req = tonic::Request::new(futures_util::stream::iter(frames.clone()));
+    req.metadata_mut()
+        .insert(TENANT_HEADER, "team-a".parse().unwrap());
+    let mut acks = client.do_put(req).await.unwrap().into_inner();
+    let ack = acks.message().await.unwrap().unwrap();
+    assert_eq!(
+        u64::from_le_bytes(ack.app_metadata.as_ref().try_into().unwrap()),
+        metrics.len() as u64
+    );
+
+    for m in metrics {
+        let pair = [(COL_NAME, m)];
+        let owner = RendezvousRouter
+            .route("team-a", ShardKey::labels(&pair), &peers)
+            .unwrap();
+        assert!(
+            sinks[owner]
+                .metric_keys()
+                .contains(&("team-a".to_owned(), m.to_owned()))
+        );
+        for (idx, sink) in sinks.iter().enumerate() {
+            assert!(
+                !sink.metric_keys().contains(&(
+                    prometheus_ingest::DEFAULT_TENANT_ID.to_owned(),
+                    m.to_owned()
+                )),
+                "ingester-{idx} unexpectedly stored team-a metric under default tenant"
+            );
+        }
+    }
+
+    // Empty tenant metadata is rejected with InvalidArgument.
+    let mut bad_req = tonic::Request::new(futures_util::stream::iter(frames.clone()));
+    bad_req
+        .metadata_mut()
+        .insert(TENANT_HEADER, "".parse().unwrap());
+    let status = client.do_put(bad_req).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+    // Missing metadata falls back to the default tenant.
+    let mut default_acks = client
+        .do_put(tonic::Request::new(futures_util::stream::iter(frames)))
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = default_acks.message().await.unwrap().unwrap();
+    let default_total: usize = sinks
+        .iter()
+        .flat_map(|s| s.metric_keys().into_iter())
+        .filter(|(t, _)| t == prometheus_ingest::DEFAULT_TENANT_ID)
+        .count();
+    assert_eq!(default_total, metrics.len());
+
+    flight_handle.abort();
+    h0.abort();
+    h1.abort();
+    h2.abort();
+}
