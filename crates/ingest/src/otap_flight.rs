@@ -294,12 +294,9 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
             let flush_requested = msg.app_metadata.as_ref() == OTAP_FLUSH_APP_METADATA;
 
             if !msg.data_header.is_empty() {
-                if is_schema_flight_message(&msg)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?
-                {
+                if is_schema_flight_message(&msg).map_err(|e| e.grpc_status())? {
                     active = Some(
-                        ActiveTableDecoder::from_schema_msg(&msg)
-                            .map_err(|e| Status::invalid_argument(e.to_string()))?,
+                        ActiveTableDecoder::from_schema_msg(&msg).map_err(|e| e.grpc_status())?,
                     );
                 } else {
                     let dec = active.as_mut().ok_or_else(|| {
@@ -307,10 +304,7 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
                             "received Flight data frame before schema header".to_owned(),
                         )
                     })?;
-                    if let Some(batch) = dec
-                        .decode_message(&msg)
-                        .map_err(|e| Status::invalid_argument(e.to_string()))?
-                    {
+                    if let Some(batch) = dec.decode_message(&msg).map_err(|e| e.grpc_status())? {
                         pending_batch.set_table(dec.payload_type, batch);
                     }
                 }
@@ -320,12 +314,12 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
                 let batch_to_flush = std::mem::take(&mut pending_batch);
                 let normalized = normalizer
                     .normalize(&batch_to_flush)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                    .map_err(|e| e.grpc_status())?;
                 let written = normalized.stats.written_samples;
                 self.sink
                     .ingest(normalized)
                     .await
-                    .map_err(|e| Status::internal(e.to_string()))?;
+                    .map_err(|e| e.grpc_status())?;
                 results.push(Ok(PutResult {
                     app_metadata: written.to_le_bytes().to_vec().into(),
                 }));
@@ -335,12 +329,12 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
         if !pending_batch.is_empty() {
             let normalized = normalizer
                 .normalize(&pending_batch)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                .map_err(|e| e.grpc_status())?;
             let written = normalized.stats.written_samples;
             self.sink
                 .ingest(normalized)
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?;
+                .map_err(|e| e.grpc_status())?;
             results.push(Ok(PutResult {
                 app_metadata: written.to_le_bytes().to_vec().into(),
             }));
