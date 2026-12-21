@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::{
-    Catalog, CatalogError, CompactionCommit, FileDescriptor, PruneQuery, Result, RetiredFile,
+    Catalog, CatalogError, CompactionCommit, FileDescriptor, PruneQuery, Resolution, Result,
+    RetiredFile,
 };
 
 /// Default object-store key prefix for catalog commit logs and checkpoints.
@@ -524,40 +525,73 @@ impl Catalog for ObjectStoreCatalog {
         let mut last_err = String::new();
         for attempt in 0..self.config.max_commit_retries {
             let current_version = self.sync_snapshot().await?;
-            let (retire_entries, missing_or_retired, duplicate_active) = {
+            let (retire_entries, missing_or_retired, invalid_reason) = {
                 let snap = self.snapshot.read().await;
                 let mut missing = Vec::new();
                 let mut retire = Vec::with_capacity(commit.expected_active_inputs.len());
+                let mut scope: Option<(&str, Resolution)> = None;
+                let mut invalid: Option<String> = None;
                 for id in &commit.expected_active_inputs {
                     match snap.active.get(id) {
-                        Some(active) => retire.push(RetiredFile {
-                            file_id: active.file_id.clone(),
-                            path: active.path.clone(),
-                            tenant_id: active.tenant_id.clone(),
-                            retired_at_ms: commit.retired_at_ms,
-                        }),
+                        Some(active) => {
+                            match scope {
+                                None => {
+                                    scope = Some((active.tenant_id.as_str(), active.resolution))
+                                }
+                                Some((tenant, res))
+                                    if invalid.is_none()
+                                        && (active.tenant_id != tenant
+                                            || active.resolution != res) =>
+                                {
+                                    invalid = Some(format!(
+                                        "compaction inputs mix tenant/resolution: `{id}` has (`{}`, {:?}), expected (`{tenant}`, {res:?})",
+                                        active.tenant_id, active.resolution
+                                    ));
+                                }
+                                _ => {}
+                            }
+                            retire.push(RetiredFile {
+                                file_id: active.file_id.clone(),
+                                path: active.path.clone(),
+                                tenant_id: active.tenant_id.clone(),
+                                retired_at_ms: commit.retired_at_ms,
+                            });
+                        }
                         None => missing.push(id.clone()),
                     }
                 }
-                let dup_output = commit.new_outputs.iter().find_map(|o| {
-                    if snap.active.contains_key(&o.file_id) {
-                        Some((o.file_id.clone(), "active"))
-                    } else if snap.retired.contains_key(&o.file_id) {
-                        Some((o.file_id.clone(), "retired"))
-                    } else {
-                        None
-                    }
-                });
-                (retire, missing, dup_output)
+                if invalid.is_none() {
+                    invalid = commit.new_outputs.iter().find_map(|o| {
+                        if snap.active.contains_key(&o.file_id) {
+                            Some(format!(
+                                "output file_id `{}` is already active in catalog",
+                                o.file_id
+                            ))
+                        } else if snap.retired.contains_key(&o.file_id) {
+                            Some(format!(
+                                "output file_id `{}` is already retired in catalog",
+                                o.file_id
+                            ))
+                        } else if let Some((tenant, res)) = scope
+                            && (o.tenant_id != tenant || o.resolution != res)
+                        {
+                            Some(format!(
+                                "output `{}` has (`{}`, {:?}), expected (`{tenant}`, {res:?})",
+                                o.file_id, o.tenant_id, o.resolution
+                            ))
+                        } else {
+                            None
+                        }
+                    });
+                }
+                (retire, missing, invalid)
             };
 
             if !missing_or_retired.is_empty() {
                 return Err(CatalogError::Conflict { missing_or_retired });
             }
-            if let Some((dup, state)) = duplicate_active {
-                return Err(CatalogError::InvalidInput(format!(
-                    "output file_id `{dup}` is already {state} in catalog"
-                )));
+            if let Some(reason) = invalid_reason {
+                return Err(CatalogError::InvalidInput(reason));
             }
 
             let next_version = current_version.checked_add(1).ok_or_else(|| {

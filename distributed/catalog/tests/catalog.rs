@@ -441,3 +441,56 @@ async fn retired_files_cannot_be_resurrected_or_reused_as_outputs() {
         "expected InvalidInput, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn compaction_rejects_mixed_tenant_or_resolution() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let cat = ObjectStoreCatalog::new(store, fast_config(10)).unwrap();
+
+    let mut t1_5m = descriptor("t1-5m", "t1", 0, 1_000, 2_000, &["up"]);
+    t1_5m.resolution = Resolution::FiveMin;
+    cat.register_l0(vec![
+        descriptor("t1-a", "t1", 0, 1_000, 2_000, &["up"]),
+        descriptor("t2-a", "t2", 0, 1_000, 2_000, &["up"]),
+        t1_5m,
+    ])
+    .await
+    .unwrap();
+
+    let mut out_5m = descriptor("out-5m", "t1", 1, 1_000, 2_000, &["up"]);
+    out_5m.resolution = Resolution::FiveMin;
+
+    let cases = [
+        (
+            vec!["t1-a", "t2-a"],
+            descriptor("out-1", "t1", 1, 1_000, 2_000, &["up"]),
+        ),
+        (
+            vec!["t1-a"],
+            descriptor("out-2", "t2", 1, 1_000, 2_000, &["up"]),
+        ),
+        (
+            vec!["t1-a", "t1-5m"],
+            descriptor("out-3", "t1", 1, 1_000, 2_000, &["up"]),
+        ),
+        (vec!["t1-a"], out_5m),
+    ];
+
+    for (inputs, output) in cases {
+        let err = cat
+            .commit_compaction(CompactionCommit {
+                expected_active_inputs: inputs.into_iter().map(str::to_owned).collect(),
+                new_outputs: vec![output],
+                retired_at_ms: 5_000,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+    }
+
+    // All original inputs remain active.
+    assert_eq!(cat.retired_files().await.unwrap().len(), 0);
+}
