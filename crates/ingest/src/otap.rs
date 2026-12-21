@@ -27,12 +27,12 @@ use std::fmt::Write as _;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Float64Type, Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type,
+    Float64Type, Int32Type, Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type,
 };
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray, Float64Array,
-    Int64Array, RecordBatch, StringArray, StringViewArray, TimestampNanosecondArray, UInt8Array,
-    UInt16Array, UInt32Array,
+    Int32Array, Int64Array, RecordBatch, StringArray, StringViewArray, TimestampNanosecondArray,
+    UInt8Array, UInt16Array, UInt32Array,
 };
 use arrow_schema::{DataType, Field, TimeUnit};
 use prometheus_schema::{COL_NAME, ChunkBatchBuilder, STALE_NAN, Sample};
@@ -1741,12 +1741,63 @@ fn build_promoted_resources<'a>(
     out
 }
 
+/// OTLP `AggregationTemporality::Delta` wire value (`1`).
+const AGGREGATION_TEMPORALITY_DELTA: i32 = 1;
+
+/// Zero-allocation `Int32` lookup over Arrow `Int32` or `Dictionary<U8|U16, Int32>`.
+enum Int32ColAccessor<'a> {
+    Plain(&'a Int32Array),
+    DictU8(&'a DictionaryArray<UInt8Type>, &'a Int32Array),
+    DictU16(&'a DictionaryArray<UInt16Type>, &'a Int32Array),
+}
+
+impl<'a> Int32ColAccessor<'a> {
+    fn try_new(col_name: &str, array: &'a ArrayRef) -> Result<Self, IngestError> {
+        match array.data_type() {
+            DataType::Int32 => Ok(Self::Plain(array.as_primitive::<Int32Type>())),
+            DataType::Dictionary(k, v) if matches!(v.as_ref(), DataType::Int32) => match k.as_ref()
+            {
+                DataType::UInt8 => {
+                    let d = array.as_dictionary::<UInt8Type>();
+                    Ok(Self::DictU8(d, d.values().as_primitive::<Int32Type>()))
+                }
+                DataType::UInt16 => {
+                    let d = array.as_dictionary::<UInt16Type>();
+                    Ok(Self::DictU16(d, d.values().as_primitive::<Int32Type>()))
+                }
+                other => Err(IngestError::InvalidRequest(format!(
+                    "unsupported Int32 dictionary key type for column {col_name:?}: {other:?}"
+                ))),
+            },
+            other => Err(IngestError::InvalidRequest(format!(
+                "expected Int32 or Int32 dictionary column for {col_name:?}, got {other:?}"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn get(&self, row: usize) -> Option<i32> {
+        match self {
+            Self::Plain(arr) => arr.is_valid(row).then(|| arr.value(row)),
+            Self::DictU8(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+            Self::DictU16(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+        }
+    }
+}
+
 /// Metric metadata resolved from one row of `UnivariateMetrics`.
 #[derive(Clone, Copy)]
 struct MetricEntry<'a> {
     name: &'a str,
     resource_id: Option<u32>,
     scope_id: Option<u32>,
+    is_delta_temporality: bool,
 }
 
 /// Fast dense-or-sparse lookup for `UnivariateMetrics` rows keyed by `id`.
@@ -1769,6 +1820,12 @@ impl<'a> MetricTable<'a> {
             )
         })?;
         let metric_names = StringColAccessor::try_new("name", metrics_batch.column(m_name_idx))?;
+        let temporality = m_schema
+            .column_with_name("aggregation_temporality")
+            .map(|(i, _)| {
+                Int32ColAccessor::try_new("aggregation_temporality", metrics_batch.column(i))
+            })
+            .transpose()?;
         let mut resource_ids = StructIdReader::try_new(metrics_batch, "resource")?;
         let mut scope_ids = StructIdReader::try_new(metrics_batch, "scope")?;
 
@@ -1777,8 +1834,9 @@ impl<'a> MetricTable<'a> {
         let mut max_id = 0u32;
 
         for row in 0..num_rows {
-            let id = id_reader.next_required(row, "id")?;
-            max_id = max_id.max(id);
+            // Always advance nested struct ID readers per row so delta accumulators stay aligned.
+            let resource_id = resource_ids.as_mut().and_then(|r| r.next(row));
+            let scope_id = scope_ids.as_mut().and_then(|r| r.next(row));
             let name = metric_names.get(row).ok_or_else(|| {
                 IngestError::InvalidRequest(format!("UnivariateMetrics row {row} has null name"))
             })?;
@@ -1787,12 +1845,22 @@ impl<'a> MetricTable<'a> {
                     "UnivariateMetrics row {row} has empty name"
                 )));
             }
+            // OTAP allows null `UnivariateMetrics.id` on metrics without child data points.
+            let Some(id) = id_reader.next_optional(row) else {
+                continue;
+            };
+            max_id = max_id.max(id);
+            let is_delta_temporality = temporality
+                .as_ref()
+                .and_then(|t| t.get(row))
+                .is_some_and(|v| v == AGGREGATION_TEMPORALITY_DELTA);
             entries.push((
                 id,
                 MetricEntry {
                     name,
-                    resource_id: resource_ids.as_mut().and_then(|r| r.next(row)),
-                    scope_id: scope_ids.as_mut().and_then(|r| r.next(row)),
+                    resource_id,
+                    scope_id,
+                    is_delta_temporality,
                 },
             ));
         }
@@ -1802,13 +1870,21 @@ impl<'a> MetricTable<'a> {
         {
             let mut dense = vec![None; max_id_usize + 1];
             for (id, entry) in entries {
-                dense[id as usize] = Some(entry);
+                if dense[id as usize].replace(entry).is_some() {
+                    return Err(IngestError::InvalidRequest(format!(
+                        "duplicate UnivariateMetrics id {id}"
+                    )));
+                }
             }
             Ok(Self::Dense(dense))
         } else {
             let mut sparse = HashMap::with_capacity(num_rows);
             for (id, entry) in entries {
-                sparse.insert(id, entry);
+                if sparse.insert(id, entry).is_some() {
+                    return Err(IngestError::InvalidRequest(format!(
+                        "duplicate UnivariateMetrics id {id}"
+                    )));
+                }
             }
             Ok(Self::Sparse(sparse))
         }
@@ -2270,10 +2346,8 @@ impl OtapNormalizer {
 
         for row in 0..num_dp_rows {
             let metric_id = dp_parent_ids.next_required(row, "parent_id")?;
-            let dp_id = dp_ids
-                .as_mut()
-                .map(|r| r.next_required(row, "id"))
-                .transpose()?;
+            // OTAP allows nullable `NumberDataPoints.id` on data points without child attributes.
+            let dp_id = dp_ids.as_mut().and_then(|r| r.next_optional(row));
             if let Some(id) = dp_id
                 && let Some(seen) = seen_dp_ids.as_mut()
                 && !seen.insert(id)
@@ -2328,6 +2402,12 @@ impl OtapNormalizer {
                     "NumberDataPoints row {row} references unknown metric parent_id {metric_id}"
                 ))
             })?;
+            if metric.is_delta_temporality {
+                return Err(IngestError::InvalidRequest(format!(
+                    "metric {:?} uses unsupported DELTA aggregation temporality",
+                    metric.name
+                )));
+            }
 
             self.fmt_buf.clear();
             pending_labels.clear();
