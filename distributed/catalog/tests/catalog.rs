@@ -396,3 +396,48 @@ async fn checkpoint_reload_with_encoded_prefix() {
         .unwrap();
     assert_eq!(files.len(), 5);
 }
+
+#[tokio::test]
+async fn retired_files_cannot_be_resurrected_or_reused_as_outputs() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let cat = ObjectStoreCatalog::new(store, fast_config(10)).unwrap();
+
+    cat.register_l0(vec![descriptor("a", "t1", 0, 1_000, 2_000, &["up"])])
+        .await
+        .unwrap();
+    cat.commit_compaction(CompactionCommit {
+        expected_active_inputs: vec!["a".to_owned()],
+        new_outputs: vec![descriptor("l1", "t1", 1, 1_000, 2_000, &["up"])],
+        retired_at_ms: 5_000,
+    })
+    .await
+    .unwrap();
+
+    // A late blind-append retry of `a` must not bring `a` back or remove its tombstone.
+    cat.register_l0(vec![descriptor("a", "t1", 0, 1_000, 2_000, &["up"])])
+        .await
+        .unwrap();
+    let active = cat
+        .prune_files(&PruneQuery::new("t1", 0, 10_000))
+        .await
+        .unwrap();
+    let active_ids: Vec<&str> = active.iter().map(|f| f.file_id.as_str()).collect();
+    assert_eq!(active_ids, vec!["l1"]);
+    let retired = cat.retired_files().await.unwrap();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].file_id, "a");
+
+    // Reusing a retired file ID as a compaction output is also rejected.
+    let err = cat
+        .commit_compaction(CompactionCommit {
+            expected_active_inputs: vec!["l1".to_owned()],
+            new_outputs: vec![descriptor("a", "t1", 2, 1_000, 2_000, &["up"])],
+            retired_at_ms: 6_000,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CatalogError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+}
