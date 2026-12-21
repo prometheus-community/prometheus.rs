@@ -365,8 +365,10 @@ pub struct OtapConfig {
     promote_resource_attributes: Vec<String>,
     /// When `true`, promotes every resource attribute (except stripped replica labels).
     promote_all_resource_attributes: bool,
-    /// When `true`, promotes instrumentation scope attributes to metric labels.
-    promote_scope_attributes: bool,
+    /// When `true`, promotes instrumentation scope metadata (`otel_scope_name`,
+    /// `otel_scope_version`, `otel_scope_schema_url`, and `otel_scope_<attr>`) to metric labels,
+    /// matching Go Prometheus `OTLPConfig.PromoteScopeMetadata`.
+    promote_scope_metadata: bool,
     /// When `true` (default), derives `job` from `service.namespace` + `service.name`
     /// and `instance` from `service.instance.id`.
     translate_service_to_job_instance: bool,
@@ -386,7 +388,7 @@ impl Default for OtapConfig {
             ingest: IngestConfig::default(),
             promote_resource_attributes: Vec::new(),
             promote_all_resource_attributes: false,
-            promote_scope_attributes: false,
+            promote_scope_metadata: false,
             translate_service_to_job_instance: true,
             max_batch_bytes: DEFAULT_MAX_BODY_BYTES,
             max_samples_per_batch: DEFAULT_MAX_OTAP_SAMPLES_PER_BATCH,
@@ -479,17 +481,18 @@ impl OtapConfig {
         self.promote_all_resource_attributes
     }
 
-    /// Enables or disables promoting instrumentation scope attributes.
+    /// Enables or disables promoting instrumentation scope metadata (`otel_scope_*` labels),
+    /// matching Go Prometheus `OTLPConfig.PromoteScopeMetadata`.
     #[must_use]
-    pub const fn with_promote_scope_attributes(mut self, enable: bool) -> Self {
-        self.promote_scope_attributes = enable;
+    pub const fn with_promote_scope_metadata(mut self, enable: bool) -> Self {
+        self.promote_scope_metadata = enable;
         self
     }
 
-    /// Returns whether instrumentation scope attributes are promoted.
+    /// Returns whether instrumentation scope metadata (`otel_scope_*`) is promoted.
     #[must_use]
-    pub const fn promote_scope_attributes(&self) -> bool {
-        self.promote_scope_attributes
+    pub const fn promote_scope_metadata(&self) -> bool {
+        self.promote_scope_metadata
     }
 
     /// Enables or disables translating `service.namespace`/`service.name` -> `job`
@@ -1686,9 +1689,15 @@ fn index_small_attributes_table<'a>(
     Ok(index)
 }
 
-/// Pre-computed promoted resource labels (plus optional synthetic `job`/`instance`) for a resource ID.
+/// Pre-computed promoted resource labels and derived `job`/`instance` for a resource ID.
+///
+/// Kept separate because Go Prometheus `storage/remote/otlptranslator/prometheusremotewrite/helper.go`
+/// applies promoted resource attributes with set-if-absent precedence (data-point attributes win)
+/// and derived `job`/`instance` with overwrite precedence (derived values win).
 struct PromotedResource<'a> {
-    labels: Vec<(&'a str, Cow<'a, str>)>,
+    promoted: Vec<(&'a str, Cow<'a, str>)>,
+    job: Option<String>,
+    instance: Option<String>,
 }
 
 fn build_promoted_resources<'a>(
@@ -1710,33 +1719,60 @@ fn build_promoted_resources<'a>(
             }
         }
 
-        let mut labels: Vec<(&'a str, Cow<'a, str>)> = Vec::new();
-        // Place derived `instance`/`job` before promoted resource attributes so explicit labels
-        // override them deterministically.
+        let mut job = None;
+        let mut instance = None;
         if config.translate_service_to_job_instance {
             if let Some(inst) = service_instance_id
                 && !config.ingest.is_replica_label("instance")
             {
-                labels.push(("instance", Cow::Owned(inst.to_owned())));
+                instance = Some(inst.to_owned());
             }
             if let Some(svc_name) = service_name
                 && !config.ingest.is_replica_label("job")
             {
-                let job = match service_namespace {
+                job = Some(match service_namespace {
                     Some(ns) if !ns.is_empty() => format!("{ns}/{svc_name}"),
                     _ => svc_name.to_owned(),
-                };
-                labels.push(("job", Cow::Owned(job)));
+                });
             }
         }
 
+        let mut promoted: Vec<(&'a str, Cow<'a, str>)> = Vec::new();
         for (k, v) in attrs {
             if config.should_promote_resource_attr(k) && !config.ingest.is_replica_label(k) {
-                labels.push((*k, v.clone()));
+                promoted.push((*k, v.clone()));
             }
         }
 
-        out.insert(res_id, PromotedResource { labels });
+        out.insert(
+            res_id,
+            PromotedResource {
+                promoted,
+                job,
+                instance,
+            },
+        );
+    }
+    out
+}
+
+/// Pre-prefixed `otel_scope_<key>` attributes grouped by `scope.id`.
+type ScopeAttrIndex<'a> = HashMap<u32, Vec<(String, Cow<'a, str>)>>;
+
+fn build_scope_attrs<'a>(
+    raw_scope_attrs: &CowAttrIndex<'a>,
+    ingest: &IngestConfig,
+) -> ScopeAttrIndex<'a> {
+    let mut out = HashMap::with_capacity(raw_scope_attrs.len());
+    for (&scope_id, attrs) in raw_scope_attrs {
+        let mut prefixed = Vec::with_capacity(attrs.len());
+        for (k, v) in attrs {
+            let label = format!("otel_scope_{k}");
+            if !ingest.is_replica_label(&label) {
+                prefixed.push((label, v.clone()));
+            }
+        }
+        out.insert(scope_id, prefixed);
     }
     out
 }
@@ -1797,6 +1833,9 @@ struct MetricEntry<'a> {
     name: &'a str,
     resource_id: Option<u32>,
     scope_id: Option<u32>,
+    scope_name: Option<&'a str>,
+    scope_version: Option<&'a str>,
+    scope_schema_url: Option<&'a str>,
     is_delta_temporality: bool,
 }
 
@@ -1829,6 +1868,27 @@ impl<'a> MetricTable<'a> {
         let mut resource_ids = StructIdReader::try_new(metrics_batch, "resource")?;
         let mut scope_ids = StructIdReader::try_new(metrics_batch, "scope")?;
 
+        let scope_struct = m_schema
+            .column_with_name("scope")
+            .map(|(i, _)| {
+                metrics_batch.column(i).as_struct_opt().ok_or_else(|| {
+                    IngestError::InvalidRequest("column \"scope\" must be a Struct".to_owned())
+                })
+            })
+            .transpose()?;
+        let scope_names = scope_struct
+            .and_then(|s| s.column_by_name("name"))
+            .map(|c| StringColAccessor::try_new("scope.name", c))
+            .transpose()?;
+        let scope_versions = scope_struct
+            .and_then(|s| s.column_by_name("version"))
+            .map(|c| StringColAccessor::try_new("scope.version", c))
+            .transpose()?;
+        let scope_schema_urls = m_schema
+            .column_with_name("schema_url")
+            .map(|(i, _)| StringColAccessor::try_new("schema_url", metrics_batch.column(i)))
+            .transpose()?;
+
         let num_rows = metrics_batch.num_rows();
         let mut entries = Vec::with_capacity(num_rows);
         let mut max_id = 0u32;
@@ -1850,6 +1910,27 @@ impl<'a> MetricTable<'a> {
                 continue;
             };
             max_id = max_id.max(id);
+            let scope_valid = scope_struct.is_some_and(|s| s.is_valid(row));
+            let scope_name = if scope_valid {
+                scope_names
+                    .as_ref()
+                    .and_then(|c| c.get(row))
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let scope_version = if scope_valid {
+                scope_versions
+                    .as_ref()
+                    .and_then(|c| c.get(row))
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let scope_schema_url = scope_schema_urls
+                .as_ref()
+                .and_then(|c| c.get(row))
+                .filter(|s| !s.is_empty());
             let is_delta_temporality = temporality
                 .as_ref()
                 .and_then(|t| t.get(row))
@@ -1860,6 +1941,9 @@ impl<'a> MetricTable<'a> {
                     name,
                     resource_id,
                     scope_id,
+                    scope_name,
+                    scope_version,
+                    scope_schema_url,
                     is_delta_temporality,
                 },
             ));
@@ -2237,9 +2321,12 @@ impl OtapNormalizer {
             }
             _ => HashMap::new(),
         };
-        let scope_attrs = if self.config.promote_scope_attributes {
+        let scope_attrs = if self.config.promote_scope_metadata {
             match otap.scope_attrs.as_ref() {
-                Some(b) if b.num_rows() > 0 => index_small_attributes_table(b)?,
+                Some(b) if b.num_rows() > 0 => {
+                    let raw = index_small_attributes_table(b)?;
+                    build_scope_attrs(&raw, &self.config.ingest)
+                }
                 _ => HashMap::new(),
             }
         } else {
@@ -2457,11 +2544,17 @@ impl OtapNormalizer {
                 labels.push((k, v));
             }
 
-            // Merge labels in ascending precedence: resource -> scope -> data point.
-            if let Some(res_id) = metric.resource_id
-                && let Some(res) = promoted_resources.get(&res_id)
-            {
-                for (k, v) in &res.labels {
+            // Merge labels in ascending precedence matching Go Prometheus
+            // `storage/remote/otlptranslator/prometheusremotewrite/helper.go`:
+            // 1. promoted resource attributes (lowest; overridden by data-point attributes),
+            // 2. data-point attributes,
+            // 3. derived `job`/`instance` from `service.*` (overwrite),
+            // 4. `otel_scope_*` metadata and attributes (highest; overwrite).
+            let res_entry = metric
+                .resource_id
+                .and_then(|res_id| promoted_resources.get(&res_id));
+            if let Some(res) = res_entry {
+                for (k, v) in &res.promoted {
                     push_label(
                         &mut pending_labels,
                         &mut prev_key,
@@ -2469,21 +2562,6 @@ impl OtapNormalizer {
                         k,
                         LabelVal::Borrowed(v.as_ref()),
                     );
-                }
-            }
-            if let Some(sc_id) = metric.scope_id
-                && let Some(attrs) = scope_attrs.get(&sc_id)
-            {
-                for (k, v) in attrs {
-                    if !has_replica_labels || !self.config.ingest.is_replica_label(k) {
-                        push_label(
-                            &mut pending_labels,
-                            &mut prev_key,
-                            &mut is_sorted_unique,
-                            k,
-                            LabelVal::Borrowed(v.as_ref()),
-                        );
-                    }
                 }
             }
             if let Some(table) = dp_attr_lookup.table() {
@@ -2513,6 +2591,81 @@ impl OtapNormalizer {
                             &mut is_sorted_unique,
                             k,
                             v,
+                        );
+                    }
+                }
+            }
+            if let Some(res) = res_entry {
+                if let Some(job) = res.job.as_deref() {
+                    push_label(
+                        &mut pending_labels,
+                        &mut prev_key,
+                        &mut is_sorted_unique,
+                        "job",
+                        LabelVal::Borrowed(job),
+                    );
+                }
+                if let Some(inst) = res.instance.as_deref() {
+                    push_label(
+                        &mut pending_labels,
+                        &mut prev_key,
+                        &mut is_sorted_unique,
+                        "instance",
+                        LabelVal::Borrowed(inst),
+                    );
+                }
+            }
+            if self.config.promote_scope_metadata {
+                let sc_attrs = metric
+                    .scope_id
+                    .and_then(|sc_id| scope_attrs.get(&sc_id))
+                    .map(Vec::as_slice);
+                let has_scope_attrs = sc_attrs.is_some_and(|a| !a.is_empty());
+                // Match Go `setScopeContext`: emit `otel_scope_*` metadata when scope.name is set
+                // (or when explicit `ScopeAttrs` were attached in minimal OTAP tables).
+                if metric.scope_name.is_some() || has_scope_attrs {
+                    if let Some(attrs) = sc_attrs {
+                        for (k, v) in attrs {
+                            push_label(
+                                &mut pending_labels,
+                                &mut prev_key,
+                                &mut is_sorted_unique,
+                                k.as_str(),
+                                LabelVal::Borrowed(v.as_ref()),
+                            );
+                        }
+                    }
+                    if let Some(name) = metric.scope_name
+                        && !self.config.ingest.is_replica_label("otel_scope_name")
+                    {
+                        push_label(
+                            &mut pending_labels,
+                            &mut prev_key,
+                            &mut is_sorted_unique,
+                            "otel_scope_name",
+                            LabelVal::Borrowed(name),
+                        );
+                    }
+                    if let Some(ver) = metric.scope_version
+                        && !self.config.ingest.is_replica_label("otel_scope_version")
+                    {
+                        push_label(
+                            &mut pending_labels,
+                            &mut prev_key,
+                            &mut is_sorted_unique,
+                            "otel_scope_version",
+                            LabelVal::Borrowed(ver),
+                        );
+                    }
+                    if let Some(url) = metric.scope_schema_url
+                        && !self.config.ingest.is_replica_label("otel_scope_schema_url")
+                    {
+                        push_label(
+                            &mut pending_labels,
+                            &mut prev_key,
+                            &mut is_sorted_unique,
+                            "otel_scope_schema_url",
+                            LabelVal::Borrowed(url),
                         );
                     }
                 }
