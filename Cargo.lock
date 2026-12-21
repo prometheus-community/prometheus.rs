@@ -3157,7 +3157,6 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "benchfmt",
- "futures-core",
  "futures-util",
  "parquet-variant",
  "parquet-variant-compute",
