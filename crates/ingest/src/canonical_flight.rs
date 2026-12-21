@@ -252,14 +252,34 @@ pub async fn send_canonical_batch(
         .await
         .map_err(ingest_error_from_status)?;
     let mut acks = response.into_inner();
-    let mut total_written = 0u64;
-    while let Some(ack) = acks.message().await.map_err(ingest_error_from_status)? {
-        if ack.app_metadata.len() == 8 {
-            let bytes: [u8; 8] = ack.app_metadata.as_ref().try_into().expect("checked len 8");
-            total_written = total_written.saturating_add(u64::from_le_bytes(bytes));
-        }
+    let first = acks
+        .message()
+        .await
+        .map_err(ingest_error_from_status)?
+        .ok_or_else(|| {
+            IngestError::Unavailable(
+                "canonical Flight stream closed without an acknowledgment".to_owned(),
+            )
+        })?;
+    let bytes: [u8; 8] = first.app_metadata.as_ref().try_into().map_err(|_| {
+        IngestError::Internal(format!(
+            "canonical Flight acknowledgment had {} bytes, expected 8",
+            first.app_metadata.len()
+        ))
+    })?;
+    let written = u64::from_le_bytes(bytes);
+    // Wait for EOF so a trailing gRPC error or an unexpected second ack is surfaced.
+    if acks
+        .message()
+        .await
+        .map_err(ingest_error_from_status)?
+        .is_some()
+    {
+        return Err(IngestError::Internal(
+            "canonical Flight stream returned more than one acknowledgment".to_owned(),
+        ));
     }
-    Ok(total_written)
+    Ok(written)
 }
 
 fn ingest_error_from_status(status: Status) -> IngestError {
@@ -1280,5 +1300,140 @@ mod tests {
             "expected PayloadTooLarge {{ limit: {limit} }}, got {err:?}"
         );
         err_server.abort();
+    }
+
+    struct StaticAckFlightService {
+        acks: Vec<Vec<u8>>,
+    }
+
+    #[tonic::async_trait]
+    impl FlightService for StaticAckFlightService {
+        type HandshakeStream = BoxedStream<HandshakeResponse>;
+        type ListFlightsStream = BoxedStream<FlightInfo>;
+        type DoGetStream = BoxedStream<FlightData>;
+        type DoPutStream = BoxedStream<PutResult>;
+        type DoActionStream = BoxedStream<arrow_flight::Result>;
+        type ListActionsStream = BoxedStream<ActionType>;
+        type DoExchangeStream = BoxedStream<FlightData>;
+
+        async fn handshake(
+            &self,
+            _: Request<Streaming<HandshakeRequest>>,
+        ) -> Result<Response<Self::HandshakeStream>, Status> {
+            unimplemented!()
+        }
+        async fn list_flights(
+            &self,
+            _: Request<Criteria>,
+        ) -> Result<Response<Self::ListFlightsStream>, Status> {
+            unimplemented!()
+        }
+        async fn get_flight_info(
+            &self,
+            _: Request<FlightDescriptor>,
+        ) -> Result<Response<FlightInfo>, Status> {
+            unimplemented!()
+        }
+        async fn poll_flight_info(
+            &self,
+            _: Request<FlightDescriptor>,
+        ) -> Result<Response<PollInfo>, Status> {
+            unimplemented!()
+        }
+        async fn get_schema(
+            &self,
+            _: Request<FlightDescriptor>,
+        ) -> Result<Response<SchemaResult>, Status> {
+            unimplemented!()
+        }
+        async fn do_get(&self, _: Request<Ticket>) -> Result<Response<Self::DoGetStream>, Status> {
+            unimplemented!()
+        }
+        async fn do_put(
+            &self,
+            request: Request<Streaming<FlightData>>,
+        ) -> Result<Response<Self::DoPutStream>, Status> {
+            let incoming = request.into_inner();
+            let acks = std::collections::VecDeque::from(self.acks.clone());
+            let out: Self::DoPutStream = Box::pin(futures_util::stream::unfold(
+                (incoming, acks, false),
+                |(mut incoming, mut pending, mut drained)| async move {
+                    if !drained {
+                        while matches!(incoming.next().await, Some(Ok(_))) {}
+                        drained = true;
+                    }
+                    let next = pending.pop_front()?;
+                    Some((
+                        Ok(PutResult {
+                            app_metadata: next.into(),
+                        }),
+                        (incoming, pending, drained),
+                    ))
+                },
+            ));
+            Ok(Response::new(out))
+        }
+        async fn do_exchange(
+            &self,
+            _: Request<Streaming<FlightData>>,
+        ) -> Result<Response<Self::DoExchangeStream>, Status> {
+            unimplemented!()
+        }
+        async fn do_action(
+            &self,
+            _: Request<Action>,
+        ) -> Result<Response<Self::DoActionStream>, Status> {
+            unimplemented!()
+        }
+        async fn list_actions(
+            &self,
+            _: Request<Empty>,
+        ) -> Result<Response<Self::ListActionsStream>, Status> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn send_canonical_batch_requires_exactly_one_eight_byte_ack() {
+        let cfg = SchemaConfig::default();
+        let batch = sample_canonical_batch(&cfg, 1);
+        let one = 10u64.to_le_bytes().to_vec();
+
+        let cases: Vec<(&str, Vec<Vec<u8>>, bool)> = vec![
+            ("missing_ack", vec![], true),
+            ("short_ack", vec![vec![1, 2, 3, 4]], false),
+            ("long_ack", vec![vec![0; 9]], false),
+            ("duplicate_ack", vec![one.clone(), one], false),
+        ];
+
+        for (name, acks, expect_unavailable) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let incoming = tokio_stream_from_listener(listener);
+            let server = tokio::spawn(async move {
+                let _ = Server::builder()
+                    .add_service(FlightServiceServer::new(StaticAckFlightService { acks }))
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            let mut client = connect_canonical_client(format!("http://{addr}"))
+                .await
+                .unwrap();
+            let err = send_canonical_batch(&mut client, "tenant-a", &batch)
+                .await
+                .unwrap_err();
+            if expect_unavailable {
+                assert!(
+                    matches!(err, IngestError::Unavailable(_)),
+                    "case={name}: expected Unavailable, got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, IngestError::Internal(_)),
+                    "case={name}: expected Internal, got {err:?}"
+                );
+            }
+            server.abort();
+        }
     }
 }
