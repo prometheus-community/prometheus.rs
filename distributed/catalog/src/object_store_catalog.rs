@@ -1,0 +1,605 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Embedded Delta-Lake-style append-only commit log over `object_store` (`PutMode::Create`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::TryStreamExt;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+use crate::{
+    Catalog, CatalogError, CompactionCommit, FileDescriptor, PruneQuery, Result, RetiredFile,
+};
+
+/// Default object-store key prefix for catalog commit logs and checkpoints.
+pub const DEFAULT_CATALOG_PREFIX: &str = "v1/catalog";
+/// Default number of commits between compacted JSON checkpoints.
+pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 50;
+/// Default maximum `PutMode::Create` retry attempts under concurrent commit contention.
+pub const DEFAULT_MAX_COMMIT_RETRIES: usize = 32;
+
+const COMMIT_SUFFIX: &str = ".commit.json";
+const CHECKPOINT_SUFFIX: &str = ".checkpoint.json";
+const LAST_CHECKPOINT_NAME: &str = "_last_checkpoint";
+
+/// Configuration for [`ObjectStoreCatalog`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectStoreCatalogConfig {
+    /// Prefix under which commits (`commits/`) and checkpoints (`checkpoints/`) are stored.
+    pub prefix: String,
+    /// Write a compacted JSON checkpoint whenever `version % checkpoint_interval == 0`.
+    /// Set to `0` to disable automatic checkpoints.
+    pub checkpoint_interval: u64,
+    /// Maximum optimistic `PutMode::Create` attempts on `AlreadyExists` contention.
+    pub max_commit_retries: usize,
+    /// Base delay for jittered exponential backoff between retries.
+    pub base_retry_backoff: Duration,
+    /// Upper bound on backoff delay between retries.
+    pub max_retry_backoff: Duration,
+}
+
+impl Default for ObjectStoreCatalogConfig {
+    fn default() -> Self {
+        Self {
+            prefix: DEFAULT_CATALOG_PREFIX.to_owned(),
+            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
+            max_commit_retries: DEFAULT_MAX_COMMIT_RETRIES,
+            base_retry_backoff: Duration::from_millis(5),
+            max_retry_backoff: Duration::from_millis(250),
+        }
+    }
+}
+
+impl ObjectStoreCatalogConfig {
+    /// Validates configuration parameters.
+    pub fn validate(&self) -> Result<()> {
+        if self.prefix.trim_matches('/').is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "catalog prefix must not be empty".to_owned(),
+            ));
+        }
+        if self.max_commit_retries == 0 {
+            return Err(CatalogError::InvalidInput(
+                "max_commit_retries must be greater than 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// On-disk JSON representation of one numbered commit log entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CommitLogEntry {
+    version: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    add: Vec<FileDescriptor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retire: Vec<RetiredFile>,
+}
+
+/// On-disk JSON representation of a compacted catalog checkpoint at `version`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CatalogSnapshot {
+    version: u64,
+    /// Active files keyed by `file_id` for O(log N) lookup and deterministic serialization.
+    active: BTreeMap<String, FileDescriptor>,
+    /// Retired tombstones keyed by `file_id` for asynchronous garbage collection.
+    retired: BTreeMap<String, RetiredFile>,
+}
+
+impl CatalogSnapshot {
+    fn apply(&mut self, entry: CommitLogEntry) -> Result<()> {
+        if entry.version <= self.version {
+            return Ok(());
+        }
+        for retired in entry.retire {
+            self.active.remove(&retired.file_id);
+            self.retired.insert(retired.file_id.clone(), retired);
+        }
+        for file in entry.add {
+            self.retired.remove(&file.file_id);
+            self.active.insert(file.file_id.clone(), file);
+        }
+        self.version = entry.version;
+        Ok(())
+    }
+}
+
+/// Pointer stored at `<prefix>/_last_checkpoint`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LastCheckpoint {
+    version: u64,
+    checkpoint_path: String,
+}
+
+/// Embedded [`Catalog`] persisted directly on `object_store` via `PutMode::Create` numbered commits
+/// (`00000000000000000001.commit.json`, ...), periodic JSON checkpoints, and `list_with_offset`
+/// incremental tailing.
+///
+/// Avoiding `PutMode::Update` (`If-Match`) lets the exact same implementation run on S3, GCS,
+/// Azure, `LocalFileSystem`, and `InMemory` stores.
+#[derive(Debug)]
+pub struct ObjectStoreCatalog {
+    store: Arc<dyn ObjectStore>,
+    prefix: String,
+    config: ObjectStoreCatalogConfig,
+    /// Cached in-memory snapshot synced on reads and compaction commits.
+    snapshot: RwLock<CatalogSnapshot>,
+    /// Highest commit version known to blind-append writers (`register_l0`), avoiding full replay.
+    latest_known_version: RwLock<u64>,
+}
+
+impl ObjectStoreCatalog {
+    /// Creates an [`ObjectStoreCatalog`] backed by `store`.
+    pub fn new(store: Arc<dyn ObjectStore>, config: ObjectStoreCatalogConfig) -> Result<Self> {
+        config.validate()?;
+        let prefix = config.prefix.trim_matches('/').to_owned();
+        Ok(Self {
+            store,
+            prefix,
+            config,
+            snapshot: RwLock::new(CatalogSnapshot::default()),
+            latest_known_version: RwLock::new(0),
+        })
+    }
+
+    fn commits_prefix(&self) -> ObjectPath {
+        ObjectPath::from(format!("{}/commits", self.prefix))
+    }
+
+    fn commit_path(&self, version: u64) -> ObjectPath {
+        ObjectPath::from(format!(
+            "{}/commits/{version:020}{COMMIT_SUFFIX}",
+            self.prefix
+        ))
+    }
+
+    fn checkpoint_path(&self, version: u64) -> ObjectPath {
+        ObjectPath::from(format!(
+            "{}/checkpoints/{version:020}{CHECKPOINT_SUFFIX}",
+            self.prefix
+        ))
+    }
+
+    fn last_checkpoint_path(&self) -> ObjectPath {
+        ObjectPath::from(format!("{}/{LAST_CHECKPOINT_NAME}", self.prefix))
+    }
+
+    fn parse_commit_version(path: &ObjectPath) -> Option<u64> {
+        let filename = path.filename()?;
+        let num = filename.strip_suffix(COMMIT_SUFFIX)?;
+        num.parse::<u64>().ok()
+    }
+
+    /// Discovers the highest committed version without downloading or replaying commit contents.
+    async fn discover_latest_version(&self) -> Result<u64> {
+        let mut high = *self.latest_known_version.read().await;
+        if high == 0
+            && let Some(cp) = self.read_last_checkpoint().await?
+        {
+            high = high.max(cp.version);
+        }
+
+        let commits_prefix = self.commits_prefix();
+        let mut stream = if high > 0 {
+            let offset = self.commit_path(high);
+            self.store.list_with_offset(Some(&commits_prefix), &offset)
+        } else {
+            self.store.list(Some(&commits_prefix))
+        };
+
+        while let Some(meta) = stream.try_next().await? {
+            if let Some(v) = Self::parse_commit_version(&meta.location) {
+                high = high.max(v);
+            }
+        }
+
+        let mut known = self.latest_known_version.write().await;
+        if high > *known {
+            *known = high;
+        }
+        Ok(*known)
+    }
+
+    async fn read_last_checkpoint(&self) -> Result<Option<LastCheckpoint>> {
+        match self.store.get(&self.last_checkpoint_path()).await {
+            Ok(resp) => {
+                let bytes = resp.bytes().await?;
+                let cp: LastCheckpoint = serde_json::from_slice(&bytes)?;
+                Ok(Some(cp))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn read_commit(&self, path: &ObjectPath) -> Result<CommitLogEntry> {
+        let bytes = self.store.get(path).await?.bytes().await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Synchronizes the cached snapshot up to the latest commit in object storage by loading the
+    /// latest checkpoint (when cold or behind a newer checkpoint) and tailing commits via
+    /// `list_with_offset`.
+    async fn sync_snapshot(&self) -> Result<u64> {
+        let mut snap = self.snapshot.write().await;
+
+        // On cold start (version 0), jump straight to the latest checkpoint if one exists so
+        // readers never replay from commit 1.
+        if snap.version == 0
+            && let Some(last_cp) = self.read_last_checkpoint().await?
+        {
+            let cp_path = ObjectPath::from(last_cp.checkpoint_path.as_str());
+            match self.store.get(&cp_path).await {
+                Ok(resp) => {
+                    let bytes = resp.bytes().await?;
+                    let loaded: CatalogSnapshot = serde_json::from_slice(&bytes)?;
+                    *snap = loaded;
+                }
+                Err(object_store::Error::NotFound { .. }) => {
+                    // Fall back to replaying commits if the checkpoint file vanished.
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        let commits_prefix = self.commits_prefix();
+        let mut stream = if snap.version > 0 {
+            let offset = self.commit_path(snap.version);
+            self.store.list_with_offset(Some(&commits_prefix), &offset)
+        } else {
+            self.store.list(Some(&commits_prefix))
+        };
+
+        let mut pending: Vec<(u64, ObjectPath)> = Vec::new();
+        while let Some(meta) = stream.try_next().await? {
+            if let Some(version) = Self::parse_commit_version(&meta.location)
+                && version > snap.version
+            {
+                pending.push((version, meta.location));
+            }
+        }
+        // `LocalFileSystem::list_with_offset` does not guarantee sorted order on every OS, so sort
+        // by sequence number before applying.
+        pending.sort_unstable_by_key(|(version, _)| *version);
+
+        for (_, path) in pending {
+            let entry = self.read_commit(&path).await?;
+            snap.apply(entry)?;
+        }
+
+        let version = snap.version;
+        drop(snap);
+
+        let mut known = self.latest_known_version.write().await;
+        if version > *known {
+            *known = version;
+        }
+        Ok(version)
+    }
+
+    async fn try_put_commit(
+        &self,
+        entry: &CommitLogEntry,
+    ) -> std::result::Result<(), object_store::Error> {
+        let bytes = serde_json::to_vec(entry).map_err(|e| object_store::Error::Generic {
+            store: "prometheus-catalog",
+            source: Box::new(e),
+        })?;
+        let path = self.commit_path(entry.version);
+        self.store
+            .put_opts(
+                &path,
+                PutPayload::from(bytes),
+                PutOptions::from(PutMode::Create),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Writes a compacted checkpoint at the current synced version and updates `_last_checkpoint`.
+    pub async fn write_checkpoint(&self) -> Result<u64> {
+        let version = self.sync_snapshot().await?;
+        if version == 0 {
+            return Ok(0);
+        }
+        let payload = {
+            let snap = self.snapshot.read().await;
+            serde_json::to_vec(&*snap)?
+        };
+        let cp_path = self.checkpoint_path(version);
+        // Ignore AlreadyExists if another writer wrote the exact same immutable version checkpoint.
+        match self
+            .store
+            .put_opts(
+                &cp_path,
+                PutPayload::from(payload),
+                PutOptions::from(PutMode::Create),
+            )
+            .await
+        {
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        // Only advance `_last_checkpoint` monotonically.
+        let should_update = match self.read_last_checkpoint().await? {
+            Some(existing) => version > existing.version,
+            None => true,
+        };
+        if should_update {
+            let pointer = LastCheckpoint {
+                version,
+                checkpoint_path: cp_path.to_string(),
+            };
+            let ptr_bytes = serde_json::to_vec(&pointer)?;
+            self.store
+                .put(&self.last_checkpoint_path(), PutPayload::from(ptr_bytes))
+                .await?;
+        }
+        Ok(version)
+    }
+
+    async fn maybe_checkpoint(&self, committed_version: u64) {
+        if self.config.checkpoint_interval > 0
+            && committed_version.is_multiple_of(self.config.checkpoint_interval)
+        {
+            // Checkpointing is a read optimization; never fail an already-committed log write if
+            // the best-effort checkpoint races or hits a transient error.
+            let _ = self.write_checkpoint().await;
+        }
+    }
+
+    async fn backoff(&self, attempt: usize) {
+        let shift = (attempt as u32).min(10);
+        let base_ms = self.config.base_retry_backoff.as_millis() as u64;
+        let max_ms = self.config.max_retry_backoff.as_millis() as u64;
+        let cap_ms = base_ms.saturating_mul(1u64 << shift).min(max_ms).max(1);
+        let jitter = RandomState::new().hash_one(attempt as u64) % cap_ms;
+        tokio::time::sleep(Duration::from_millis(jitter.max(1))).await;
+    }
+}
+
+#[async_trait]
+impl Catalog for ObjectStoreCatalog {
+    async fn register_l0(&self, files: Vec<FileDescriptor>) -> Result<u64> {
+        if files.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "register_l0 requires at least one file descriptor".to_owned(),
+            ));
+        }
+        let mut seen_ids = HashSet::with_capacity(files.len());
+        for f in &files {
+            f.validate()?;
+            if !seen_ids.insert(f.file_id.as_str()) {
+                return Err(CatalogError::InvalidInput(format!(
+                    "duplicate file_id `{}` in register_l0 request",
+                    f.file_id
+                )));
+            }
+        }
+
+        // Blind-append at N+1 after discovering the latest version N without replaying older
+        // commit payloads.
+        let mut last_err = String::new();
+        for attempt in 0..self.config.max_commit_retries {
+            let latest = self.discover_latest_version().await?;
+            let next_version = latest.checked_add(1).ok_or_else(|| {
+                CatalogError::InvalidInput("catalog sequence version overflowed u64".to_owned())
+            })?;
+            let entry = CommitLogEntry {
+                version: next_version,
+                add: files.clone(),
+                retire: Vec::new(),
+            };
+            match self.try_put_commit(&entry).await {
+                Ok(()) => {
+                    let mut known = self.latest_known_version.write().await;
+                    if next_version > *known {
+                        *known = next_version;
+                    }
+                    drop(known);
+                    self.maybe_checkpoint(next_version).await;
+                    return Ok(next_version);
+                }
+                Err(object_store::Error::AlreadyExists { path, .. }) => {
+                    last_err = format!("commit version {next_version} already exists ({path})");
+                    let mut known = self.latest_known_version.write().await;
+                    if next_version > *known {
+                        *known = next_version;
+                    }
+                    drop(known);
+                    self.backoff(attempt).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        Err(CatalogError::RetriesExhausted {
+            attempts: self.config.max_commit_retries,
+            last_error: last_err,
+        })
+    }
+
+    async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<FileDescriptor>> {
+        if query.tenant_id.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "prune_files tenant_id must not be empty".to_owned(),
+            ));
+        }
+        if query.min_ts > query.max_ts {
+            return Ok(Vec::new());
+        }
+
+        self.sync_snapshot().await?;
+        let snap = self.snapshot.read().await;
+        let mut matched: Vec<FileDescriptor> = snap
+            .active
+            .values()
+            .filter(|f| {
+                if f.tenant_id != query.tenant_id || f.resolution != query.resolution {
+                    return false;
+                }
+                if !f.overlaps_time(query.min_ts, query.max_ts) {
+                    return false;
+                }
+                if let Some(sv) = &query.schema_version
+                    && f.schema_version != *sv
+                {
+                    return false;
+                }
+                if let Some(names) = &query.metric_names
+                    && !names.iter().any(|n| f.may_match_name(n))
+                {
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        matched.sort_by(|a, b| {
+            a.min_ts
+                .cmp(&b.min_ts)
+                .then_with(|| a.file_id.cmp(&b.file_id))
+        });
+        Ok(matched)
+    }
+
+    async fn commit_compaction(&self, commit: CompactionCommit) -> Result<u64> {
+        if commit.expected_active_inputs.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "commit_compaction requires at least one expected_active_input".to_owned(),
+            ));
+        }
+        let mut unique_inputs = HashSet::with_capacity(commit.expected_active_inputs.len());
+        for id in &commit.expected_active_inputs {
+            if id.is_empty() {
+                return Err(CatalogError::InvalidInput(
+                    "expected_active_inputs must not contain empty file IDs".to_owned(),
+                ));
+            }
+            if !unique_inputs.insert(id.as_str()) {
+                return Err(CatalogError::InvalidInput(format!(
+                    "duplicate file_id `{id}` in expected_active_inputs"
+                )));
+            }
+        }
+        let mut unique_outputs = HashSet::with_capacity(commit.new_outputs.len());
+        for out in &commit.new_outputs {
+            out.validate()?;
+            if !unique_outputs.insert(out.file_id.as_str()) {
+                return Err(CatalogError::InvalidInput(format!(
+                    "duplicate file_id `{}` in new_outputs",
+                    out.file_id
+                )));
+            }
+            if unique_inputs.contains(out.file_id.as_str()) {
+                return Err(CatalogError::InvalidInput(format!(
+                    "file_id `{}` appears in both expected_active_inputs and new_outputs",
+                    out.file_id
+                )));
+            }
+        }
+
+        let mut last_err = String::new();
+        for attempt in 0..self.config.max_commit_retries {
+            let current_version = self.sync_snapshot().await?;
+            let (retire_entries, missing_or_retired, duplicate_active) = {
+                let snap = self.snapshot.read().await;
+                let mut missing = Vec::new();
+                let mut retire = Vec::with_capacity(commit.expected_active_inputs.len());
+                for id in &commit.expected_active_inputs {
+                    match snap.active.get(id) {
+                        Some(active) => retire.push(RetiredFile {
+                            file_id: active.file_id.clone(),
+                            path: active.path.clone(),
+                            tenant_id: active.tenant_id.clone(),
+                            retired_at_ms: commit.retired_at_ms,
+                        }),
+                        None => missing.push(id.clone()),
+                    }
+                }
+                let dup_active = commit
+                    .new_outputs
+                    .iter()
+                    .find(|o| snap.active.contains_key(&o.file_id))
+                    .map(|o| o.file_id.clone());
+                (retire, missing, dup_active)
+            };
+
+            if !missing_or_retired.is_empty() {
+                return Err(CatalogError::Conflict { missing_or_retired });
+            }
+            if let Some(dup) = duplicate_active {
+                return Err(CatalogError::InvalidInput(format!(
+                    "output file_id `{dup}` is already active in catalog"
+                )));
+            }
+
+            let next_version = current_version.checked_add(1).ok_or_else(|| {
+                CatalogError::InvalidInput("catalog sequence version overflowed u64".to_owned())
+            })?;
+            let entry = CommitLogEntry {
+                version: next_version,
+                add: commit.new_outputs.clone(),
+                retire: retire_entries,
+            };
+
+            match self.try_put_commit(&entry).await {
+                Ok(()) => {
+                    {
+                        let mut snap = self.snapshot.write().await;
+                        if snap.version + 1 == next_version {
+                            snap.apply(entry)?;
+                        }
+                    }
+                    let mut known = self.latest_known_version.write().await;
+                    if next_version > *known {
+                        *known = next_version;
+                    }
+                    drop(known);
+                    self.maybe_checkpoint(next_version).await;
+                    return Ok(next_version);
+                }
+                Err(object_store::Error::AlreadyExists { path, .. }) => {
+                    last_err = format!("commit version {next_version} already exists ({path})");
+                    self.backoff(attempt).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        Err(CatalogError::RetriesExhausted {
+            attempts: self.config.max_commit_retries,
+            last_error: last_err,
+        })
+    }
+
+    async fn retired_files(&self) -> Result<Vec<RetiredFile>> {
+        self.sync_snapshot().await?;
+        let snap = self.snapshot.read().await;
+        Ok(snap.retired.values().cloned().collect())
+    }
+
+    async fn refresh(&self) -> Result<u64> {
+        self.sync_snapshot().await
+    }
+}

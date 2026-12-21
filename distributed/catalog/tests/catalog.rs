@@ -1,0 +1,348 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Deterministic tests for [`ObjectStoreCatalog`] on both `InMemory` and `LocalFileSystem` stores.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use object_store::local::LocalFileSystem;
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt};
+use prometheus_catalog::{
+    Catalog, CatalogError, CompactionCommit, FileDescriptor, ObjectStoreCatalog,
+    ObjectStoreCatalogConfig, PruneQuery, Resolution,
+};
+use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("prom_catalog_{tag}_{}_{id}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn descriptor(
+    id: &str,
+    tenant: &str,
+    level: u8,
+    min_ts: i64,
+    max_ts: i64,
+    metrics: &[&str],
+) -> FileDescriptor {
+    let mut metric_names: Vec<String> = metrics.iter().map(|s| (*s).to_owned()).collect();
+    metric_names.sort();
+    FileDescriptor {
+        file_id: id.to_owned(),
+        path: format!(
+            "v1/data/tenant={tenant}/res=raw/date=2026-12-21/hour=14/{id}_L{level}.vortex"
+        ),
+        tenant_id: tenant.to_owned(),
+        level,
+        resolution: Resolution::Raw,
+        min_ts,
+        max_ts,
+        size_bytes: 1024,
+        row_count: 10,
+        sample_count: 100,
+        metric_names,
+        schema_version: "1".to_owned(),
+        layout: "chunk_hot_variant_v1".to_owned(),
+        hot_labels: vec!["job".to_owned()],
+    }
+}
+
+fn fast_config(checkpoint_interval: u64) -> ObjectStoreCatalogConfig {
+    ObjectStoreCatalogConfig {
+        checkpoint_interval,
+        max_commit_retries: 64,
+        base_retry_backoff: std::time::Duration::from_millis(1),
+        max_retry_backoff: std::time::Duration::from_millis(10),
+        ..ObjectStoreCatalogConfig::default()
+    }
+}
+
+async fn run_concurrent_register_l0_suite(store: Arc<dyn ObjectStore>) {
+    let writers = 12usize;
+    let mut handles = Vec::with_capacity(writers);
+    for i in 0..writers {
+        let store = Arc::clone(&store);
+        handles.push(tokio::spawn(async move {
+            let cat = ObjectStoreCatalog::new(store, fast_config(5)).unwrap();
+            let desc = descriptor(
+                &format!("l0-{i:02}"),
+                "team-a",
+                0,
+                (i as i64) * 1_000,
+                (i as i64) * 1_000 + 999,
+                &["up", &format!("metric_{i:02}")],
+            );
+            cat.register_l0(vec![desc]).await.unwrap()
+        }));
+    }
+
+    let mut versions = Vec::with_capacity(writers);
+    for h in handles {
+        versions.push(h.await.unwrap());
+    }
+    versions.sort_unstable();
+    assert_eq!(versions, (1..=writers as u64).collect::<Vec<_>>());
+
+    // Fresh reader reloads from checkpoint (version 10) and tails commits 11..12.
+    let reader = ObjectStoreCatalog::new(store, fast_config(5)).unwrap();
+    assert_eq!(reader.refresh().await.unwrap(), writers as u64);
+    let all = reader
+        .prune_files(&PruneQuery::new("team-a", 0, 100_000))
+        .await
+        .unwrap();
+    assert_eq!(all.len(), writers);
+}
+
+#[tokio::test]
+async fn concurrent_register_l0_in_memory() {
+    run_concurrent_register_l0_suite(Arc::new(InMemory::new())).await;
+}
+
+#[tokio::test]
+async fn concurrent_register_l0_local_fs() {
+    let dir = TempDir::new("concurrent_l0");
+    let store = Arc::new(LocalFileSystem::new_with_prefix(&dir.0).unwrap());
+    run_concurrent_register_l0_suite(store).await;
+}
+
+async fn run_checkpoint_and_incremental_tail_suite(store: Arc<dyn ObjectStore>) {
+    let writer = ObjectStoreCatalog::new(Arc::clone(&store), fast_config(4)).unwrap();
+
+    for i in 1..=6u64 {
+        writer
+            .register_l0(vec![descriptor(
+                &format!("f-{i}"),
+                "prod",
+                0,
+                (i as i64) * 100,
+                (i as i64) * 100 + 50,
+                &["http_requests_total"],
+            )])
+            .await
+            .unwrap();
+    }
+
+    // Delete commits 1..=4 so a cold reader MUST load checkpoint 4 and only tail commits 5..=6.
+    for v in 1..=4u64 {
+        let p = ObjectPath::from(format!("v1/catalog/commits/{v:020}.commit.json"));
+        store.delete(&p).await.unwrap();
+    }
+
+    let reader = ObjectStoreCatalog::new(Arc::clone(&store), fast_config(4)).unwrap();
+    assert_eq!(reader.refresh().await.unwrap(), 6);
+    let files = reader
+        .prune_files(&PruneQuery::new("prod", 0, 10_000))
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 6);
+
+    // Append commit 7 and verify incremental `list_with_offset` picks up only commit 7.
+    writer
+        .register_l0(vec![descriptor(
+            "f-7",
+            "prod",
+            0,
+            700,
+            750,
+            &["http_requests_total"],
+        )])
+        .await
+        .unwrap();
+    let files = reader
+        .prune_files(&PruneQuery::new("prod", 0, 10_000))
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 7);
+}
+
+#[tokio::test]
+async fn checkpoint_reload_and_incremental_tail_in_memory() {
+    run_checkpoint_and_incremental_tail_suite(Arc::new(InMemory::new())).await;
+}
+
+#[tokio::test]
+async fn checkpoint_reload_and_incremental_tail_local_fs() {
+    let dir = TempDir::new("checkpoint_tail");
+    let store = Arc::new(LocalFileSystem::new_with_prefix(&dir.0).unwrap());
+    run_checkpoint_and_incremental_tail_suite(store).await;
+}
+
+#[tokio::test]
+async fn pruning_filters_by_tenant_time_metric_resolution_and_schema_version() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let cat = ObjectStoreCatalog::new(store, fast_config(10)).unwrap();
+
+    // Also exercise FileDescriptor::from_file_meta against prometheus_schema::ChunkBatchBuilder.
+    let mut b = ChunkBatchBuilder::new(SchemaConfig::default());
+    b.push_series(
+        "up",
+        [("job", "api")],
+        [Sample::new(1_000, 1.0), Sample::new(2_000, 1.0)],
+    )
+    .unwrap();
+    let built = b.finish().unwrap();
+    let mut from_meta = FileDescriptor::from_file_meta(
+        "meta-1",
+        "v1/data/tenant=t1/res=raw/meta-1.vortex",
+        "t1",
+        0,
+        Resolution::Raw,
+        &built.meta,
+    );
+    from_meta.size_bytes = 512;
+
+    let mut rollup = descriptor("rollup-1", "t1", 1, 1_000, 5_000, &["up"]);
+    rollup.resolution = Resolution::FiveMin;
+
+    let mut v2_file = descriptor("v2-1", "t1", 0, 1_000, 2_000, &["up"]);
+    v2_file.schema_version = "2".to_owned();
+
+    cat.register_l0(vec![
+        from_meta,
+        descriptor("other-tenant", "t2", 0, 1_000, 2_000, &["up"]),
+        descriptor("later-time", "t1", 0, 5_000, 6_000, &["up"]),
+        descriptor("other-metric", "t1", 0, 1_000, 2_000, &["cpu_total"]),
+        rollup,
+        v2_file,
+    ])
+    .await
+    .unwrap();
+
+    let hits = cat
+        .prune_files(
+            &PruneQuery::new("t1", 1_500, 2_500)
+                .with_metric_names(["up"])
+                .with_schema_version("1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].file_id, "meta-1");
+
+    let rollup_hits = cat
+        .prune_files(&PruneQuery::new("t1", 1_000, 5_000).with_resolution(Resolution::FiveMin))
+        .await
+        .unwrap();
+    assert_eq!(rollup_hits.len(), 1);
+    assert_eq!(rollup_hits[0].file_id, "rollup-1");
+
+    // Inverted range yields empty result.
+    assert!(
+        cat.prune_files(&PruneQuery::new("t1", 3_000, 1_000))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn run_compaction_cas_race_suite(store: Arc<dyn ObjectStore>) {
+    let seed = ObjectStoreCatalog::new(Arc::clone(&store), fast_config(10)).unwrap();
+    seed.register_l0(vec![
+        descriptor("a", "t1", 0, 1_000, 2_000, &["up"]),
+        descriptor("b", "t1", 0, 1_500, 2_500, &["up"]),
+        descriptor("c", "t1", 0, 3_000, 4_000, &["cpu"]),
+        descriptor("d", "t1", 0, 3_500, 4_500, &["cpu"]),
+    ])
+    .await
+    .unwrap();
+
+    // Two compactors race on overlapping inputs ["a", "b"]; one must succeed and one must fail
+    // with Conflict. A third compactor compacts disjoint ["c", "d"] concurrently and must succeed.
+    let c1_store = Arc::clone(&store);
+    let c2_store = Arc::clone(&store);
+    let c3_store = Arc::clone(&store);
+
+    let h1 = tokio::spawn(async move {
+        let cat = ObjectStoreCatalog::new(c1_store, fast_config(10)).unwrap();
+        cat.commit_compaction(CompactionCommit {
+            expected_active_inputs: vec!["a".to_owned(), "b".to_owned()],
+            new_outputs: vec![descriptor("l1-ab-1", "t1", 1, 1_000, 2_500, &["up"])],
+            retired_at_ms: 10_000,
+        })
+        .await
+    });
+    let h2 = tokio::spawn(async move {
+        let cat = ObjectStoreCatalog::new(c2_store, fast_config(10)).unwrap();
+        cat.commit_compaction(CompactionCommit {
+            expected_active_inputs: vec!["a".to_owned(), "b".to_owned()],
+            new_outputs: vec![descriptor("l1-ab-2", "t1", 1, 1_000, 2_500, &["up"])],
+            retired_at_ms: 10_000,
+        })
+        .await
+    });
+    let h3 = tokio::spawn(async move {
+        let cat = ObjectStoreCatalog::new(c3_store, fast_config(10)).unwrap();
+        cat.commit_compaction(CompactionCommit {
+            expected_active_inputs: vec!["c".to_owned(), "d".to_owned()],
+            new_outputs: vec![descriptor("l1-cd", "t1", 1, 3_000, 4_500, &["cpu"])],
+            retired_at_ms: 10_000,
+        })
+        .await
+    });
+
+    let r1 = h1.await.unwrap();
+    let r2 = h2.await.unwrap();
+    let r3 = h3.await.unwrap();
+
+    assert!(r3.is_ok(), "disjoint compaction must succeed, got {r3:?}");
+    match (&r1, &r2) {
+        (Ok(_), Err(CatalogError::Conflict { missing_or_retired }))
+        | (Err(CatalogError::Conflict { missing_or_retired }), Ok(_)) => {
+            assert_eq!(missing_or_retired.len(), 2);
+        }
+        other => panic!("expected exactly one winner and one Conflict, got {other:?}"),
+    }
+
+    let active = seed
+        .prune_files(&PruneQuery::new("t1", 0, 10_000))
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 2);
+    assert!(active.iter().all(|f| f.level == 1));
+
+    let retired = seed.retired_files().await.unwrap();
+    assert_eq!(retired.len(), 4);
+    assert!(retired.iter().all(|r| r.retired_at_ms == 10_000));
+}
+
+#[tokio::test]
+async fn compaction_cas_conflict_in_memory() {
+    run_compaction_cas_race_suite(Arc::new(InMemory::new())).await;
+}
+
+#[tokio::test]
+async fn compaction_cas_conflict_local_fs() {
+    let dir = TempDir::new("compaction_cas");
+    let store = Arc::new(LocalFileSystem::new_with_prefix(&dir.0).unwrap());
+    run_compaction_cas_race_suite(store).await;
+}
