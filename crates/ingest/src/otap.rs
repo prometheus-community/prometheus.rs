@@ -2203,18 +2203,31 @@ impl OtapNormalizer {
             })
         };
 
-        let Some(metrics_batch) = otap.univariate_metrics.as_ref() else {
-            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
-        };
-        let Some(dp_batch) = otap.number_data_points.as_ref() else {
-            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
-        };
-        if metrics_batch.num_rows() == 0 || dp_batch.num_rows() == 0 {
-            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
-        }
+        let dp_batch = otap
+            .number_data_points
+            .as_ref()
+            .filter(|b| b.num_rows() > 0);
+        let metrics_batch = otap
+            .univariate_metrics
+            .as_ref()
+            .filter(|b| b.num_rows() > 0);
 
-        // 1. Index UnivariateMetrics by `id` (dense Vec when IDs are compact, HashMap fallback).
+        let Some(metrics_batch) = metrics_batch else {
+            if dp_batch.is_some() || skipped_histograms > 0 {
+                return Err(IngestError::InvalidRequest(
+                    "data points present without UnivariateMetrics".to_owned(),
+                ));
+            }
+            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
+        };
+
+        // 1. Always validate and index UnivariateMetrics by `id`, including on histogram-only
+        //    batches (matching Rw2Decoder validation of histogram-only series).
         let metrics_by_id = MetricTable::from_batch(metrics_batch)?;
+
+        let Some(dp_batch) = dp_batch else {
+            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
+        };
 
         // 2. Index small metadata attribute tables (`ResourceAttrs` and `ScopeAttrs`).
         let promoted_resources = match otap.resource_attrs.as_ref() {
@@ -2246,6 +2259,16 @@ impl OtapNormalizer {
             .column_with_name("id")
             .map(|(i, f)| IdReader::try_new(f, dp_batch.column(i)))
             .transpose()?;
+        if dp_ids.is_none()
+            && otap
+                .number_dp_attrs
+                .as_ref()
+                .is_some_and(|b| b.num_rows() > 0)
+        {
+            return Err(IngestError::InvalidRequest(
+                "NumberDpAttrs present but NumberDataPoints is missing `id` column".to_owned(),
+            ));
+        }
 
         let dp_ids_strictly_increasing = dp_ids
             .as_ref()
