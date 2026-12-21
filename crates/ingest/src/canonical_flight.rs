@@ -41,7 +41,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::decompress::DEFAULT_MAX_BODY_BYTES;
-use crate::error::IngestError;
+use crate::error::{GRPC_PAYLOAD_LIMIT_HEADER, IngestError};
 
 /// `FlightDescriptor::path[0]` marker identifying canonical `chunk_hot_variant_v1` streams.
 pub const CANONICAL_FLIGHT_PATH: &str = "prometheus.chunk_hot_variant_v1";
@@ -264,12 +264,28 @@ pub async fn send_canonical_batch(
 
 fn ingest_error_from_status(status: Status) -> IngestError {
     match status.code() {
-        tonic::Code::ResourceExhausted => IngestError::RateLimited(status.message().to_owned()),
-        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
+        tonic::Code::ResourceExhausted => {
+            if let Some(limit) = status
+                .metadata()
+                .get(GRPC_PAYLOAD_LIMIT_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                return IngestError::PayloadTooLarge { limit };
+            }
+            IngestError::RateLimited(status.message().to_owned())
+        }
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Aborted => {
             IngestError::Unavailable(status.message().to_owned())
         }
         tonic::Code::InvalidArgument => IngestError::InvalidRequest(status.message().to_owned()),
-        _ => IngestError::Unavailable(format!("{}: {}", status.code(), status.message())),
+        tonic::Code::OutOfRange
+        | tonic::Code::FailedPrecondition
+        | tonic::Code::AlreadyExists
+        | tonic::Code::NotFound => {
+            IngestError::InvalidRequest(format!("{}: {}", status.code(), status.message()))
+        }
+        _ => IngestError::Internal(format!("{}: {}", status.code(), status.message())),
     }
 }
 
@@ -1161,5 +1177,60 @@ mod tests {
             err.to_string().contains("exceed"),
             "expected buffer-length error, got {err}"
         );
+    }
+
+    #[test]
+    fn ingest_error_from_status_distinguishes_size_limit_permanent_and_transient_codes() {
+        use tonic::Code;
+
+        assert!(matches!(
+            ingest_error_from_status(IngestError::PayloadTooLarge { limit: 4096 }.grpc_status()),
+            IngestError::PayloadTooLarge { limit: 4096 }
+        ));
+        assert!(matches!(
+            ingest_error_from_status(Status::resource_exhausted("busy")),
+            IngestError::RateLimited(_)
+        ));
+        for code in [Code::Unavailable, Code::DeadlineExceeded, Code::Aborted] {
+            assert!(
+                matches!(
+                    ingest_error_from_status(Status::new(code, "retry")),
+                    IngestError::Unavailable(_)
+                ),
+                "expected Unavailable for {code:?}"
+            );
+        }
+        for code in [
+            Code::InvalidArgument,
+            Code::OutOfRange,
+            Code::FailedPrecondition,
+            Code::AlreadyExists,
+            Code::NotFound,
+        ] {
+            assert!(
+                matches!(
+                    ingest_error_from_status(Status::new(code, "bad")),
+                    IngestError::InvalidRequest(_)
+                ),
+                "expected InvalidRequest for {code:?}"
+            );
+        }
+        for code in [
+            Code::Unimplemented,
+            Code::PermissionDenied,
+            Code::Unauthenticated,
+            Code::Internal,
+            Code::DataLoss,
+            Code::Unknown,
+            Code::Cancelled,
+        ] {
+            assert!(
+                matches!(
+                    ingest_error_from_status(Status::new(code, "perm")),
+                    IngestError::Internal(_)
+                ),
+                "expected Internal for {code:?}"
+            );
+        }
     }
 }
