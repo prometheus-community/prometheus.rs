@@ -324,7 +324,9 @@ impl CanonicalStreamDecoder {
                 let schema = Arc::new(Schema::try_from(msg).map_err(|e| {
                     IngestError::InvalidRequest(format!("invalid Flight schema: {e}"))
                 })?);
-                validate_schema(schema.as_ref())?;
+                // The schema comes from the remote peer, so schema violations are client errors.
+                validate_schema(schema.as_ref())
+                    .map_err(|e| IngestError::InvalidRequest(e.to_string()))?;
                 if let Some(expected) = &self.expected_schema
                     && (schema.fields() != expected.fields()
                         || schema.metadata() != expected.metadata())
@@ -805,6 +807,25 @@ mod tests {
             decode_canonical_flight_data(&bad_frames, DEFAULT_MAX_CANONICAL_BATCH_BYTES),
             Err(IngestError::InvalidRequest(_))
         ));
+
+        // Non-canonical schema from a peer maps to InvalidRequest (400 / InvalidArgument), not 500.
+        let non_canonical = Schema::new(vec![arrow_schema::Field::new(
+            "not_a_metric",
+            DataType::Int64,
+            false,
+        )]);
+        let mut dict_tracker = DictionaryTracker::new(false);
+        let bad_schema_frame = FlightData::from(
+            IpcDataGenerator::default().schema_to_bytes_with_dictionary_tracker(
+                &non_canonical,
+                &mut dict_tracker,
+                &IpcWriteOptions::default(),
+            ),
+        );
+        let err =
+            decode_canonical_flight_data(&[bad_schema_frame], DEFAULT_MAX_CANONICAL_BATCH_BYTES)
+                .unwrap_err();
+        assert!(matches!(err, IngestError::InvalidRequest(_)), "got {err:?}");
     }
 
     async fn spawn_canonical_server(
