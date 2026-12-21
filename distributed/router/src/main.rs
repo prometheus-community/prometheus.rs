@@ -292,14 +292,38 @@ async fn run(cli: CliConfig) -> Result<(), String> {
     }
 
     let flight_server = flight.map(|(listener, _, svc)| (listener, svc));
-    let res = serve_servers(http_listener, http_state, flight_server, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await;
+    let res = serve_servers(http_listener, http_state, flight_server, shutdown_signal()).await;
     if let Some(poller) = dns_poller {
         poller.abort();
     }
     res
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                eprintln!("prom-router failed to install SIGTERM handler: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
 }
 
 fn tcp_incoming(
