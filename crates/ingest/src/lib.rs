@@ -18,6 +18,7 @@
 
 mod decompress;
 mod error;
+mod otap;
 mod rw2;
 mod schema;
 mod wire;
@@ -27,6 +28,9 @@ pub use decompress::{
     RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE, parse_content_encoding, parse_rw2_content_type,
 };
 pub use error::IngestError;
+pub use otap::{
+    DATA_POINT_FLAG_NO_RECORDED_VALUE, OtapConfig, OtapMetricBatch, OtapNormalizer, OtapPayloadType,
+};
 pub use prometheus_schema::{FileMeta, PromBatch, SchemaConfig};
 pub use rw2::{
     DEFAULT_MAX_EXPANDED_LABEL_BYTES, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS,

@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 arrow-array.workspace = true
+arrow-schema.workspace = true
 prometheus-schema.workspace = true
 ruzstd.workspace = true
 snap.workspace = true
