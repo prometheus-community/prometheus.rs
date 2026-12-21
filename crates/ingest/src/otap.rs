@@ -21,15 +21,21 @@
 //! `DATA_POINT_FLAG_NO_RECORDED_VALUE` to `STALE_NAN` translation, HA replica label
 //! stripping, and canonical XXH3 `series_id` hashing.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Float64Type, Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type,
 };
-use arrow_array::{Array, ArrayRef, RecordBatch, StringViewArray};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, Float64Array, Int64Array,
+    RecordBatch, StringArray, StringViewArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
+    UInt32Array,
+};
 use arrow_schema::{DataType, Field, TimeUnit};
-use prometheus_schema::{ChunkBatchBuilder, STALE_NAN, Sample};
+use prometheus_schema::{COL_NAME, ChunkBatchBuilder, STALE_NAN, Sample};
 
 use crate::error::IngestError;
 use crate::schema::{IngestBatch, IngestConfig, IngestStats};
@@ -43,9 +49,22 @@ const ATTR_TYPE_STR: u8 = 1;
 const ATTR_TYPE_INT: u8 = 2;
 const ATTR_TYPE_DOUBLE: u8 = 3;
 const ATTR_TYPE_BOOL: u8 = 4;
+const ATTR_TYPE_BYTES: u8 = 7;
 
 /// OTAP field metadata key recording column ID encoding (`"plain"`, `"delta"`, `"quasidelta"`).
 const OTAP_ENCODING_METADATA_KEY: &str = "encoding";
+
+/// Maximum packed attribute index entries retained between calls on [`OtapNormalizer`].
+const MAX_RETAINED_ATTR_INDEX: usize = 16_384;
+/// Maximum per-series sample scratch capacity retained between calls on [`OtapNormalizer`].
+const MAX_RETAINED_SAMPLES: usize = 4_096;
+/// Maximum formatted numeric attribute buffer bytes retained between calls on [`OtapNormalizer`].
+const MAX_RETAINED_FMT_BYTES: usize = 4_096;
+/// Maximum dictionary key replica flag entries retained between calls on [`OtapNormalizer`].
+const MAX_RETAINED_KEY_FLAGS: usize = 4_096;
+
+/// Dense metric table upper bound to prevent memory blowup on sparse IDs.
+const MAX_DENSE_METRIC_ID: usize = 65_536;
 
 /// Metric subset of OTAP `ArrowPayloadType` wire discriminants.
 ///
@@ -146,12 +165,19 @@ impl OtapMetricBatch {
         }
     }
 
-    /// Returns `true` when the batch carries no univariate metric descriptors.
+    /// Returns `true` when the batch carries no metric descriptors or data-point tables.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.univariate_metrics
-            .as_ref()
-            .is_none_or(|b| b.num_rows() == 0)
+        [
+            self.univariate_metrics.as_ref(),
+            self.number_data_points.as_ref(),
+            self.histogram_data_points.as_ref(),
+            self.exp_histogram_data_points.as_ref(),
+            self.summary_data_points.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|b| b.num_rows() == 0)
     }
 }
 
@@ -204,6 +230,12 @@ impl OtapConfig {
         self
     }
 
+    /// Returns the sorted allowlist of promoted resource attribute keys.
+    #[must_use]
+    pub fn promote_resource_attributes(&self) -> &[String] {
+        &self.promote_resource_attributes
+    }
+
     /// Enables or disables promoting all resource attributes.
     #[must_use]
     pub const fn with_promote_all_resource_attributes(mut self, enable: bool) -> Self {
@@ -238,32 +270,14 @@ impl OtapConfig {
 
 /// Zero-allocation string lookup over Arrow `Utf8`, `Utf8View`, or `Dictionary<U8|U16|U32, Utf8|Utf8View>`.
 enum StringColAccessor<'a> {
-    Utf8(&'a arrow_array::StringArray),
+    Utf8(&'a StringArray),
     Utf8View(&'a StringViewArray),
-    DictU8Utf8(
-        &'a arrow_array::DictionaryArray<UInt8Type>,
-        &'a arrow_array::StringArray,
-    ),
-    DictU16Utf8(
-        &'a arrow_array::DictionaryArray<UInt16Type>,
-        &'a arrow_array::StringArray,
-    ),
-    DictU32Utf8(
-        &'a arrow_array::DictionaryArray<UInt32Type>,
-        &'a arrow_array::StringArray,
-    ),
-    DictU8View(
-        &'a arrow_array::DictionaryArray<UInt8Type>,
-        &'a StringViewArray,
-    ),
-    DictU16View(
-        &'a arrow_array::DictionaryArray<UInt16Type>,
-        &'a StringViewArray,
-    ),
-    DictU32View(
-        &'a arrow_array::DictionaryArray<UInt32Type>,
-        &'a StringViewArray,
-    ),
+    DictU8Utf8(&'a DictionaryArray<UInt8Type>, &'a StringArray),
+    DictU16Utf8(&'a DictionaryArray<UInt16Type>, &'a StringArray),
+    DictU32Utf8(&'a DictionaryArray<UInt32Type>, &'a StringArray),
+    DictU8View(&'a DictionaryArray<UInt8Type>, &'a StringViewArray),
+    DictU16View(&'a DictionaryArray<UInt16Type>, &'a StringViewArray),
+    DictU32View(&'a DictionaryArray<UInt32Type>, &'a StringViewArray),
 }
 
 impl<'a> StringColAccessor<'a> {
@@ -311,217 +325,952 @@ impl<'a> StringColAccessor<'a> {
         match self {
             Self::Utf8(arr) => arr.is_valid(row).then(|| arr.value(row)),
             Self::Utf8View(arr) => arr.is_valid(row).then(|| arr.value(row)),
-            Self::DictU8Utf8(dict, vals) => dict
-                .is_valid(row)
-                .then(|| vals.value(dict.keys().value(row) as usize)),
-            Self::DictU16Utf8(dict, vals) => dict
-                .is_valid(row)
-                .then(|| vals.value(dict.keys().value(row) as usize)),
-            Self::DictU32Utf8(dict, vals) => dict
-                .is_valid(row)
-                .then(|| vals.value(dict.keys().value(row) as usize)),
-            Self::DictU8View(dict, vals) => dict
-                .is_valid(row)
-                .then(|| vals.value(dict.keys().value(row) as usize)),
-            Self::DictU16View(dict, vals) => dict
-                .is_valid(row)
-                .then(|| vals.value(dict.keys().value(row) as usize)),
-            Self::DictU32View(dict, vals) => dict
-                .is_valid(row)
-                .then(|| vals.value(dict.keys().value(row) as usize)),
+            Self::DictU8Utf8(dict, vals) => dict.is_valid(row).then(|| {
+                let idx = dict.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+            Self::DictU16Utf8(dict, vals) => dict.is_valid(row).then(|| {
+                let idx = dict.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+            Self::DictU32Utf8(dict, vals) => dict.is_valid(row).then(|| {
+                let idx = dict.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+            Self::DictU8View(dict, vals) => dict.is_valid(row).then(|| {
+                let idx = dict.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+            Self::DictU16View(dict, vals) => dict.is_valid(row).then(|| {
+                let idx = dict.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+            Self::DictU32View(dict, vals) => dict.is_valid(row).then(|| {
+                let idx = dict.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+        }
+    }
+
+    /// Returns `true` when rows `a` and `b` are both non-null and hold equal strings.
+    ///
+    /// Fast-paths dictionary columns with a single integer key comparison before dereferencing
+    /// dictionary values.
+    #[inline]
+    fn eq_valid_rows(&self, a: usize, b: usize) -> bool {
+        match self {
+            Self::Utf8(arr) => arr.is_valid(a) && arr.is_valid(b) && arr.value(a) == arr.value(b),
+            Self::Utf8View(arr) => {
+                arr.is_valid(a) && arr.is_valid(b) && arr.value(a) == arr.value(b)
+            }
+            Self::DictU8Utf8(dict, vals) => {
+                if !dict.is_valid(a) || !dict.is_valid(b) {
+                    return false;
+                }
+                let ka = dict.keys().value(a) as usize;
+                let kb = dict.keys().value(b) as usize;
+                if ka == kb {
+                    return vals.is_valid(ka);
+                }
+                vals.is_valid(ka) && vals.is_valid(kb) && vals.value(ka) == vals.value(kb)
+            }
+            Self::DictU16Utf8(dict, vals) => {
+                if !dict.is_valid(a) || !dict.is_valid(b) {
+                    return false;
+                }
+                let ka = dict.keys().value(a) as usize;
+                let kb = dict.keys().value(b) as usize;
+                if ka == kb {
+                    return vals.is_valid(ka);
+                }
+                vals.is_valid(ka) && vals.is_valid(kb) && vals.value(ka) == vals.value(kb)
+            }
+            Self::DictU32Utf8(dict, vals) => {
+                if !dict.is_valid(a) || !dict.is_valid(b) {
+                    return false;
+                }
+                let ka = dict.keys().value(a) as usize;
+                let kb = dict.keys().value(b) as usize;
+                if ka == kb {
+                    return vals.is_valid(ka);
+                }
+                vals.is_valid(ka) && vals.is_valid(kb) && vals.value(ka) == vals.value(kb)
+            }
+            Self::DictU8View(dict, vals) => {
+                if !dict.is_valid(a) || !dict.is_valid(b) {
+                    return false;
+                }
+                let ka = dict.keys().value(a) as usize;
+                let kb = dict.keys().value(b) as usize;
+                if ka == kb {
+                    return vals.is_valid(ka);
+                }
+                vals.is_valid(ka) && vals.is_valid(kb) && vals.value(ka) == vals.value(kb)
+            }
+            Self::DictU16View(dict, vals) => {
+                if !dict.is_valid(a) || !dict.is_valid(b) {
+                    return false;
+                }
+                let ka = dict.keys().value(a) as usize;
+                let kb = dict.keys().value(b) as usize;
+                if ka == kb {
+                    return vals.is_valid(ka);
+                }
+                vals.is_valid(ka) && vals.is_valid(kb) && vals.value(ka) == vals.value(kb)
+            }
+            Self::DictU32View(dict, vals) => {
+                if !dict.is_valid(a) || !dict.is_valid(b) {
+                    return false;
+                }
+                let ka = dict.keys().value(a) as usize;
+                let kb = dict.keys().value(b) as usize;
+                if ka == kb {
+                    return vals.is_valid(ka);
+                }
+                vals.is_valid(ka) && vals.is_valid(kb) && vals.value(ka) == vals.value(kb)
+            }
+        }
+    }
+
+    /// Precomputes `pred` for every dictionary entry into `flags` and returns `true` when this
+    /// column is dictionary-encoded.
+    fn precompute_dict_flags(&self, flags: &mut Vec<bool>, pred: impl Fn(&str) -> bool) -> bool {
+        flags.clear();
+        match self {
+            Self::Utf8(_) | Self::Utf8View(_) => false,
+            Self::DictU8Utf8(_, vals) | Self::DictU16Utf8(_, vals) | Self::DictU32Utf8(_, vals) => {
+                flags.reserve(vals.len());
+                for i in 0..vals.len() {
+                    flags.push(vals.is_valid(i) && pred(vals.value(i)));
+                }
+                true
+            }
+            Self::DictU8View(_, vals) | Self::DictU16View(_, vals) | Self::DictU32View(_, vals) => {
+                flags.reserve(vals.len());
+                for i in 0..vals.len() {
+                    flags.push(vals.is_valid(i) && pred(vals.value(i)));
+                }
+                true
+            }
+        }
+    }
+
+    /// Looks up a precomputed dictionary flag for `row` in O(1), returning `None` if `row` is null
+    /// or the column is not dictionary-encoded.
+    #[inline]
+    fn dict_flag(&self, row: usize, flags: &[bool]) -> Option<bool> {
+        let idx = match self {
+            Self::Utf8(_) | Self::Utf8View(_) => return None,
+            Self::DictU8Utf8(d, _) | Self::DictU8View(d, _) => {
+                d.is_valid(row).then(|| d.keys().value(row) as usize)?
+            }
+            Self::DictU16Utf8(d, _) | Self::DictU16View(d, _) => {
+                d.is_valid(row).then(|| d.keys().value(row) as usize)?
+            }
+            Self::DictU32Utf8(d, _) | Self::DictU32View(d, _) => {
+                d.is_valid(row).then(|| d.keys().value(row) as usize)?
+            }
+        };
+        flags.get(idx).copied()
+    }
+}
+
+/// Optional binary column accessor used to compare `ATTR_TYPE_BYTES` rows in quasi-delta decoding.
+enum BinaryColAccessor<'a> {
+    Binary(&'a BinaryArray),
+    DictU8(&'a DictionaryArray<UInt8Type>, &'a BinaryArray),
+    DictU16(&'a DictionaryArray<UInt16Type>, &'a BinaryArray),
+    DictU32(&'a DictionaryArray<UInt32Type>, &'a BinaryArray),
+}
+
+impl<'a> BinaryColAccessor<'a> {
+    fn try_from_array(array: &'a ArrayRef) -> Option<Self> {
+        match array.data_type() {
+            DataType::Binary => Some(Self::Binary(array.as_binary::<i32>())),
+            DataType::Dictionary(k, v) if matches!(v.as_ref(), DataType::Binary) => {
+                match k.as_ref() {
+                    DataType::UInt8 => {
+                        let d = array.as_dictionary::<UInt8Type>();
+                        Some(Self::DictU8(d, d.values().as_binary::<i32>()))
+                    }
+                    DataType::UInt16 => {
+                        let d = array.as_dictionary::<UInt16Type>();
+                        Some(Self::DictU16(d, d.values().as_binary::<i32>()))
+                    }
+                    DataType::UInt32 => {
+                        let d = array.as_dictionary::<UInt32Type>();
+                        Some(Self::DictU32(d, d.values().as_binary::<i32>()))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn eq_valid_rows(&self, a: usize, b: usize) -> bool {
+        match self {
+            Self::Binary(arr) => arr.is_valid(a) && arr.is_valid(b) && arr.value(a) == arr.value(b),
+            Self::DictU8(d, vals) => {
+                if !d.is_valid(a) || !d.is_valid(b) {
+                    return false;
+                }
+                let ka = d.keys().value(a) as usize;
+                let kb = d.keys().value(b) as usize;
+                if ka == kb {
+                    return vals.is_valid(ka);
+                }
+                vals.is_valid(ka) && vals.is_valid(kb) && vals.value(ka) == vals.value(kb)
+            }
+            Self::DictU16(d, vals) => {
+                if !d.is_valid(a) || !d.is_valid(b) {
+                    return false;
+                }
+                let ka = d.keys().value(a) as usize;
+                let kb = d.keys().value(b) as usize;
+                if ka == kb {
+                    return vals.is_valid(ka);
+                }
+                vals.is_valid(ka) && vals.is_valid(kb) && vals.value(ka) == vals.value(kb)
+            }
+            Self::DictU32(d, vals) => {
+                if !d.is_valid(a) || !d.is_valid(b) {
+                    return false;
+                }
+                let ka = d.keys().value(a) as usize;
+                let kb = d.keys().value(b) as usize;
+                if ka == kb {
+                    return vals.is_valid(ka);
+                }
+                vals.is_valid(ka) && vals.is_valid(kb) && vals.value(ka) == vals.value(kb)
+            }
         }
     }
 }
 
-/// Decodes an OTAP `u16` or `u32` ID column into plain `u32` values, honoring OTAP's
-/// `"encoding" = "plain"` vs default delta-encoding metadata convention.
-fn decode_id_column(field: &Field, array: &ArrayRef) -> Result<Vec<u32>, IngestError> {
-    let is_delta = field
+/// OTAP column encoding for non-attribute ID columns (`id`, `resource.id`, `scope.id`,
+/// `NumberDataPoints.parent_id`).
+///
+/// Per `open-telemetry/otel-arrow`, omitting `"encoding"` metadata implies delta encoding
+/// (matching the Go OTAP exporter), while `"plain"` marks unencoded values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdEncoding {
+    Plain,
+    Delta,
+}
+
+fn parse_id_encoding(field: &Field) -> Result<IdEncoding, IngestError> {
+    match field
         .metadata()
         .get(OTAP_ENCODING_METADATA_KEY)
-        .is_some_and(|enc| enc == "delta");
+        .map(String::as_str)
+    {
+        Some("plain") => Ok(IdEncoding::Plain),
+        Some("delta") | None => Ok(IdEncoding::Delta),
+        Some(other) => Err(IngestError::InvalidRequest(format!(
+            "unsupported encoding {other:?} on ID column {:?}",
+            field.name()
+        ))),
+    }
+}
 
-    let mut out = Vec::with_capacity(array.len());
-    match array.data_type() {
-        DataType::UInt16 => {
-            let arr = array.as_primitive::<UInt16Type>();
-            let mut acc: u16 = 0;
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    return Err(IngestError::InvalidRequest(format!(
-                        "unexpected null in ID column {:?} at row {i}",
-                        field.name()
-                    )));
-                }
-                let raw = arr.value(i);
-                if is_delta {
-                    acc = acc.wrapping_add(raw);
-                    out.push(u32::from(acc));
-                } else {
-                    out.push(u32::from(raw));
-                }
+/// OTAP column encoding for attribute `parent_id` columns (`ResourceAttrs`, `ScopeAttrs`,
+/// `NumberDpAttrs`).
+///
+/// Per `open-telemetry/otel-arrow`, omitting `"encoding"` metadata on attribute `parent_id`
+/// columns implies quasi-delta encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttrParentEncoding {
+    Plain,
+    Delta,
+    QuasiDelta,
+}
+
+fn parse_attr_parent_encoding(field: &Field) -> Result<AttrParentEncoding, IngestError> {
+    match field
+        .metadata()
+        .get(OTAP_ENCODING_METADATA_KEY)
+        .map(String::as_str)
+    {
+        Some("plain") => Ok(AttrParentEncoding::Plain),
+        Some("delta") => Ok(AttrParentEncoding::Delta),
+        Some("quasidelta") | None => Ok(AttrParentEncoding::QuasiDelta),
+        Some(other) => Err(IngestError::InvalidRequest(format!(
+            "unsupported encoding {other:?} on attribute parent_id column {:?}",
+            field.name()
+        ))),
+    }
+}
+
+/// Zero-allocation sequential reader for plain or delta-encoded `UInt16` / `UInt32` ID columns.
+enum IdReader<'a> {
+    PlainU16(&'a UInt16Array),
+    PlainU32(&'a UInt32Array),
+    DeltaU16 { arr: &'a UInt16Array, acc: u16 },
+    DeltaU32 { arr: &'a UInt32Array, acc: u32 },
+}
+
+impl<'a> IdReader<'a> {
+    fn try_new(field: &Field, array: &'a ArrayRef) -> Result<Self, IngestError> {
+        let encoding = parse_id_encoding(field)?;
+        Self::try_new_with_encoding(field, array, encoding)
+    }
+
+    fn try_new_with_encoding(
+        field: &Field,
+        array: &'a ArrayRef,
+        encoding: IdEncoding,
+    ) -> Result<Self, IngestError> {
+        match (array.data_type(), encoding) {
+            (DataType::UInt16, IdEncoding::Plain) => {
+                Ok(Self::PlainU16(array.as_primitive::<UInt16Type>()))
             }
-        }
-        DataType::UInt32 => {
-            let arr = array.as_primitive::<UInt32Type>();
-            let mut acc: u32 = 0;
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    return Err(IngestError::InvalidRequest(format!(
-                        "unexpected null in ID column {:?} at row {i}",
-                        field.name()
-                    )));
-                }
-                let raw = arr.value(i);
-                if is_delta {
-                    acc = acc.wrapping_add(raw);
-                    out.push(acc);
-                } else {
-                    out.push(raw);
-                }
+            (DataType::UInt32, IdEncoding::Plain) => {
+                Ok(Self::PlainU32(array.as_primitive::<UInt32Type>()))
             }
-        }
-        other => {
-            return Err(IngestError::InvalidRequest(format!(
+            (DataType::UInt16, IdEncoding::Delta) => Ok(Self::DeltaU16 {
+                arr: array.as_primitive::<UInt16Type>(),
+                acc: 0,
+            }),
+            (DataType::UInt32, IdEncoding::Delta) => Ok(Self::DeltaU32 {
+                arr: array.as_primitive::<UInt32Type>(),
+                acc: 0,
+            }),
+            (other, _) => Err(IngestError::InvalidRequest(format!(
                 "expected UInt16 or UInt32 for ID column {:?}, got {other:?}",
                 field.name()
-            )));
+            ))),
         }
     }
-    Ok(out)
-}
 
-/// Extracts an optional `id` child column from a nested `Struct` column (for example `resource.id`
-/// or `scope.id` in `UnivariateMetrics`).
-fn decode_struct_id_column(
-    batch: &RecordBatch,
-    struct_col_name: &str,
-) -> Result<Option<Vec<u32>>, IngestError> {
-    let Some((idx, _)) = batch.schema().column_with_name(struct_col_name) else {
-        return Ok(None);
-    };
-    let struct_arr = batch.column(idx).as_struct_opt().ok_or_else(|| {
-        IngestError::InvalidRequest(format!("column {struct_col_name:?} must be a Struct"))
-    })?;
-    let Some(id_col) = struct_arr.column_by_name("id") else {
-        return Ok(None);
-    };
-    let DataType::Struct(fields) = struct_arr.data_type() else {
-        unreachable!();
-    };
-    let id_field = fields
-        .iter()
-        .find(|f| f.name() == "id")
-        .expect("id field exists");
-    let ids = decode_id_column(id_field, id_col)?;
-    Ok(Some(ids))
-}
-
-/// Indexed attribute rows grouped by `parent_id`.
-type AttrIndex = HashMap<u32, Vec<(String, String)>>;
-
-/// Parses an OTAP attributes table (`ResourceAttrs`, `ScopeAttrs`, or `NumberDpAttrs`)
-/// into a map from `parent_id` to `(key, formatted_value)` pairs.
-fn index_attributes_table(batch: &RecordBatch) -> Result<AttrIndex, IngestError> {
-    let schema = batch.schema();
-    let (pid_idx, pid_field) = schema.column_with_name("parent_id").ok_or_else(|| {
-        IngestError::InvalidRequest("attributes table missing parent_id".to_owned())
-    })?;
-    let parent_ids = decode_id_column(pid_field, batch.column(pid_idx))?;
-
-    let (key_idx, _) = schema
-        .column_with_name("key")
-        .ok_or_else(|| IngestError::InvalidRequest("attributes table missing key".to_owned()))?;
-    let key_col = StringColAccessor::try_new("key", batch.column(key_idx))?;
-
-    let (type_idx, _) = schema
-        .column_with_name("type")
-        .ok_or_else(|| IngestError::InvalidRequest("attributes table missing type".to_owned()))?;
-    let type_col = batch
-        .column(type_idx)
-        .as_primitive_opt::<UInt8Type>()
-        .ok_or_else(|| {
-            IngestError::InvalidRequest("attributes table column `type` must be UInt8".to_owned())
-        })?;
-
-    let str_col = schema
-        .column_with_name("str")
-        .map(|(i, _)| StringColAccessor::try_new("str", batch.column(i)))
-        .transpose()?;
-    let int_col = schema
-        .column_with_name("int")
-        .and_then(|(i, _)| batch.column(i).as_primitive_opt::<Int64Type>());
-    let double_col = schema
-        .column_with_name("double")
-        .and_then(|(i, _)| batch.column(i).as_primitive_opt::<Float64Type>());
-    let bool_col = schema
-        .column_with_name("bool")
-        .and_then(|(i, _)| batch.column(i).as_boolean_opt());
-
-    let mut index: AttrIndex = HashMap::new();
-    for (row, &parent_id) in parent_ids.iter().enumerate() {
-        let Some(key) = key_col.get(row) else {
-            continue;
-        };
-        if key.is_empty() || type_col.is_null(row) {
-            continue;
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::PlainU16(a) | Self::DeltaU16 { arr: a, .. } => a.len(),
+            Self::PlainU32(a) | Self::DeltaU32 { arr: a, .. } => a.len(),
         }
-        let val_str: Option<String> = match type_col.value(row) {
-            ATTR_TYPE_EMPTY => None,
-            ATTR_TYPE_STR => str_col.as_ref().and_then(|c| c.get(row)).map(str::to_owned),
-            ATTR_TYPE_INT => int_col
-                .filter(|c| c.is_valid(row))
-                .map(|c| c.value(row).to_string()),
-            ATTR_TYPE_DOUBLE => double_col
-                .filter(|c| c.is_valid(row))
-                .map(|c| c.value(row).to_string()),
-            ATTR_TYPE_BOOL => bool_col
-                .filter(|c| c.is_valid(row))
-                .map(|c| if c.value(row) { "true" } else { "false" }.to_owned()),
-            // Map, Slice, and Bytes attributes are skipped when converting to flat Prometheus labels.
-            _ => None,
+    }
+
+    /// Reads the next sequential row (caller must invoke in ascending `0..len` order).
+    #[inline]
+    fn next_required(&mut self, row: usize, col_name: &str) -> Result<u32, IngestError> {
+        match self {
+            Self::PlainU16(arr) => {
+                if arr.is_null(row) {
+                    return Err(IngestError::InvalidRequest(format!(
+                        "unexpected null in ID column {col_name:?} at row {row}"
+                    )));
+                }
+                Ok(u32::from(arr.value(row)))
+            }
+            Self::PlainU32(arr) => {
+                if arr.is_null(row) {
+                    return Err(IngestError::InvalidRequest(format!(
+                        "unexpected null in ID column {col_name:?} at row {row}"
+                    )));
+                }
+                Ok(arr.value(row))
+            }
+            Self::DeltaU16 { arr, acc } => {
+                if arr.is_null(row) {
+                    return Err(IngestError::InvalidRequest(format!(
+                        "unexpected null in ID column {col_name:?} at row {row}"
+                    )));
+                }
+                *acc = acc.wrapping_add(arr.value(row));
+                Ok(u32::from(*acc))
+            }
+            Self::DeltaU32 { arr, acc } => {
+                if arr.is_null(row) {
+                    return Err(IngestError::InvalidRequest(format!(
+                        "unexpected null in ID column {col_name:?} at row {row}"
+                    )));
+                }
+                *acc = acc.wrapping_add(arr.value(row));
+                Ok(*acc)
+            }
+        }
+    }
+
+    /// Reads an optional ID at `row` (returning `None` on nulls without advancing delta state).
+    #[inline]
+    fn next_optional(&mut self, row: usize) -> Option<u32> {
+        match self {
+            Self::PlainU16(arr) => arr.is_valid(row).then(|| u32::from(arr.value(row))),
+            Self::PlainU32(arr) => arr.is_valid(row).then(|| arr.value(row)),
+            Self::DeltaU16 { arr, acc } => arr.is_valid(row).then(|| {
+                *acc = acc.wrapping_add(arr.value(row));
+                u32::from(*acc)
+            }),
+            Self::DeltaU32 { arr, acc } => arr.is_valid(row).then(|| {
+                *acc = acc.wrapping_add(arr.value(row));
+                *acc
+            }),
+        }
+    }
+
+    /// Returns `true` if the decoded ID sequence has no nulls and is strictly increasing.
+    fn is_strictly_increasing_no_nulls(&self) -> bool {
+        match self {
+            Self::PlainU16(arr) => {
+                arr.null_count() == 0 && arr.values().windows(2).all(|w| w[0] < w[1])
+            }
+            Self::PlainU32(arr) => {
+                arr.null_count() == 0 && arr.values().windows(2).all(|w| w[0] < w[1])
+            }
+            Self::DeltaU16 { arr, .. } => {
+                if arr.null_count() != 0 {
+                    return false;
+                }
+                let vals = arr.values();
+                let Some((&first, rest)) = vals.split_first() else {
+                    return true;
+                };
+                let mut acc = first;
+                for &d in rest {
+                    if d == 0 {
+                        return false;
+                    }
+                    let (next, overflow) = acc.overflowing_add(d);
+                    if overflow {
+                        return false;
+                    }
+                    acc = next;
+                }
+                true
+            }
+            Self::DeltaU32 { arr, .. } => {
+                if arr.null_count() != 0 {
+                    return false;
+                }
+                let vals = arr.values();
+                let Some((&first, rest)) = vals.split_first() else {
+                    return true;
+                };
+                let mut acc = first;
+                for &d in rest {
+                    if d == 0 {
+                        return false;
+                    }
+                    let (next, overflow) = acc.overflowing_add(d);
+                    if overflow {
+                        return false;
+                    }
+                    acc = next;
+                }
+                true
+            }
+        }
+    }
+
+    /// Returns `true` if the decoded ID sequence has no nulls and is monotonically non-decreasing.
+    fn is_non_decreasing_no_nulls(&self) -> bool {
+        match self {
+            Self::PlainU16(arr) => {
+                arr.null_count() == 0 && arr.values().windows(2).all(|w| w[0] <= w[1])
+            }
+            Self::PlainU32(arr) => {
+                arr.null_count() == 0 && arr.values().windows(2).all(|w| w[0] <= w[1])
+            }
+            Self::DeltaU16 { arr, .. } => {
+                if arr.null_count() != 0 {
+                    return false;
+                }
+                let vals = arr.values();
+                let Some((&first, rest)) = vals.split_first() else {
+                    return true;
+                };
+                let mut acc = first;
+                for &d in rest {
+                    let (next, overflow) = acc.overflowing_add(d);
+                    if overflow {
+                        return false;
+                    }
+                    acc = next;
+                }
+                true
+            }
+            Self::DeltaU32 { arr, .. } => {
+                if arr.null_count() != 0 {
+                    return false;
+                }
+                let vals = arr.values();
+                let Some((&first, rest)) = vals.split_first() else {
+                    return true;
+                };
+                let mut acc = first;
+                for &d in rest {
+                    let (next, overflow) = acc.overflowing_add(d);
+                    if overflow {
+                        return false;
+                    }
+                    acc = next;
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Optional nested `struct.id` reader (for `resource.id` and `scope.id` on `UnivariateMetrics`).
+struct StructIdReader<'a> {
+    struct_arr: &'a arrow_array::StructArray,
+    id_reader: IdReader<'a>,
+}
+
+impl<'a> StructIdReader<'a> {
+    fn try_new(batch: &'a RecordBatch, struct_col_name: &str) -> Result<Option<Self>, IngestError> {
+        let Some((idx, _)) = batch.schema_ref().column_with_name(struct_col_name) else {
+            return Ok(None);
         };
-        if let Some(val) = val_str
-            && !val.is_empty()
-        {
-            index
-                .entry(parent_id)
-                .or_default()
-                .push((key.to_owned(), val));
+        let struct_arr = batch.column(idx).as_struct_opt().ok_or_else(|| {
+            IngestError::InvalidRequest(format!("column {struct_col_name:?} must be a Struct"))
+        })?;
+        let Some(id_col) = struct_arr.column_by_name("id") else {
+            return Ok(None);
+        };
+        let DataType::Struct(fields) = struct_arr.data_type() else {
+            unreachable!();
+        };
+        let id_field = fields
+            .iter()
+            .find(|f| f.name() == "id")
+            .expect("id field exists");
+        let id_reader = IdReader::try_new(id_field, id_col)?;
+        Ok(Some(Self {
+            struct_arr,
+            id_reader,
+        }))
+    }
+
+    #[inline]
+    fn next(&mut self, row: usize) -> Option<u32> {
+        if self.struct_arr.is_null(row) {
+            return None;
+        }
+        self.id_reader.next_optional(row)
+    }
+}
+
+/// Zero-allocation reader for `NumberDataPoints.time_unix_nano`.
+enum TimestampReader<'a> {
+    Absent,
+    TimestampNs(&'a TimestampNanosecondArray),
+    Int64(&'a Int64Array),
+}
+
+impl<'a> TimestampReader<'a> {
+    fn try_new(batch: &'a RecordBatch) -> Result<Self, IngestError> {
+        let Some((idx, _)) = batch.schema_ref().column_with_name("time_unix_nano") else {
+            return Ok(Self::Absent);
+        };
+        let col = batch.column(idx);
+        match col.data_type() {
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => Ok(Self::TimestampNs(
+                col.as_primitive::<TimestampNanosecondType>(),
+            )),
+            DataType::Int64 => Ok(Self::Int64(col.as_primitive::<Int64Type>())),
+            other => Err(IngestError::InvalidRequest(format!(
+                "unsupported time_unix_nano column type: {other:?}"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn get_ms(&self, row: usize) -> i64 {
+        let ns = match self {
+            Self::Absent => 0,
+            Self::TimestampNs(arr) => {
+                if arr.is_valid(row) {
+                    arr.value(row)
+                } else {
+                    0
+                }
+            }
+            Self::Int64(arr) => {
+                if arr.is_valid(row) {
+                    arr.value(row)
+                } else {
+                    0
+                }
+            }
+        };
+        ns.div_euclid(1_000_000)
+    }
+}
+
+/// Label value referencing either borrowed Arrow string memory or the reusable numeric scratch
+/// formatting buffer on [`OtapNormalizer`].
+#[derive(Clone, Copy)]
+enum LabelVal<'a> {
+    Borrowed(&'a str),
+    Arena(usize, usize),
+}
+
+impl<'a> LabelVal<'a> {
+    #[inline]
+    fn as_str<'b>(&'b self, fmt_buf: &'b str) -> &'b str
+    where
+        'a: 'b,
+    {
+        match *self {
+            Self::Borrowed(s) => s,
+            Self::Arena(start, end) => &fmt_buf[start..end],
+        }
+    }
+}
+
+/// Borrowed view over an OTAP attributes `RecordBatch` (`ResourceAttrs`, `ScopeAttrs`, or
+/// `NumberDpAttrs`) supporting plain, delta, and quasi-delta `parent_id` decoding without
+/// per-attribute `String` allocations.
+struct AttrTable<'a> {
+    parent_id_field: &'a Field,
+    parent_id_arr: &'a ArrayRef,
+    encoding: AttrParentEncoding,
+    key: StringColAccessor<'a>,
+    attr_type: &'a UInt8Array,
+    str_col: Option<StringColAccessor<'a>>,
+    int_col: Option<&'a Int64Array>,
+    double_col: Option<&'a Float64Array>,
+    bool_col: Option<&'a BooleanArray>,
+    bytes_col: Option<BinaryColAccessor<'a>>,
+    num_rows: usize,
+}
+
+impl<'a> AttrTable<'a> {
+    fn try_new(batch: &'a RecordBatch) -> Result<Self, IngestError> {
+        let schema = batch.schema_ref();
+        let (pid_idx, pid_field) = schema.column_with_name("parent_id").ok_or_else(|| {
+            IngestError::InvalidRequest("attributes table missing parent_id".to_owned())
+        })?;
+        let parent_id_arr = batch.column(pid_idx);
+        if !matches!(
+            parent_id_arr.data_type(),
+            DataType::UInt16 | DataType::UInt32
+        ) {
+            return Err(IngestError::InvalidRequest(format!(
+                "expected UInt16 or UInt32 for ID column {:?}, got {:?}",
+                pid_field.name(),
+                parent_id_arr.data_type()
+            )));
+        }
+        let encoding = parse_attr_parent_encoding(pid_field)?;
+
+        let (key_idx, _) = schema.column_with_name("key").ok_or_else(|| {
+            IngestError::InvalidRequest("attributes table missing key".to_owned())
+        })?;
+        let key = StringColAccessor::try_new("key", batch.column(key_idx))?;
+
+        let (type_idx, _) = schema.column_with_name("type").ok_or_else(|| {
+            IngestError::InvalidRequest("attributes table missing type".to_owned())
+        })?;
+        let attr_type = batch
+            .column(type_idx)
+            .as_primitive_opt::<UInt8Type>()
+            .ok_or_else(|| {
+                IngestError::InvalidRequest(
+                    "attributes table column `type` must be UInt8".to_owned(),
+                )
+            })?;
+
+        let str_col = schema
+            .column_with_name("str")
+            .map(|(i, _)| StringColAccessor::try_new("str", batch.column(i)))
+            .transpose()?;
+        let int_col = schema
+            .column_with_name("int")
+            .and_then(|(i, _)| batch.column(i).as_primitive_opt::<Int64Type>());
+        let double_col = schema
+            .column_with_name("double")
+            .and_then(|(i, _)| batch.column(i).as_primitive_opt::<Float64Type>());
+        let bool_col = schema
+            .column_with_name("bool")
+            .and_then(|(i, _)| batch.column(i).as_boolean_opt());
+        let bytes_col = schema
+            .column_with_name("bytes")
+            .and_then(|(i, _)| BinaryColAccessor::try_from_array(batch.column(i)));
+
+        Ok(Self {
+            parent_id_field: pid_field,
+            parent_id_arr,
+            encoding,
+            key,
+            attr_type,
+            str_col,
+            int_col,
+            double_col,
+            bool_col,
+            bytes_col,
+            num_rows: batch.num_rows(),
+        })
+    }
+
+    /// Returns `true` when rows `a` and `b` carry identical `(type, key, non-null value)`.
+    #[inline]
+    fn same_attr_row(&self, a: usize, b: usize) -> bool {
+        if self.attr_type.is_null(a) || self.attr_type.is_null(b) {
+            return false;
+        }
+        let ta = self.attr_type.value(a);
+        if ta != self.attr_type.value(b) || !self.key.eq_valid_rows(a, b) {
+            return false;
+        }
+        match ta {
+            ATTR_TYPE_STR => self.str_col.as_ref().is_some_and(|c| c.eq_valid_rows(a, b)),
+            ATTR_TYPE_INT => self
+                .int_col
+                .is_some_and(|c| c.is_valid(a) && c.is_valid(b) && c.value(a) == c.value(b)),
+            ATTR_TYPE_DOUBLE => self
+                .double_col
+                .is_some_and(|c| c.is_valid(a) && c.is_valid(b) && c.value(a) == c.value(b)),
+            ATTR_TYPE_BOOL => self
+                .bool_col
+                .is_some_and(|c| c.is_valid(a) && c.is_valid(b) && c.value(a) == c.value(b)),
+            ATTR_TYPE_BYTES => self
+                .bytes_col
+                .as_ref()
+                .is_some_and(|c| c.eq_valid_rows(a, b)),
+            // Empty, Map, and Slice rows break quasi-delta runs (matching otel-arrow).
+            _ => false,
+        }
+    }
+
+    /// Reads `(key, value)` at `row`, writing formatted numeric values into `fmt_buf`.
+    #[inline]
+    fn read_label(&self, row: usize, fmt_buf: &mut String) -> Option<(&'a str, LabelVal<'a>)> {
+        let key = self.key.get(row)?;
+        if key.is_empty() || self.attr_type.is_null(row) {
+            return None;
+        }
+        let val = match self.attr_type.value(row) {
+            ATTR_TYPE_EMPTY => return None,
+            ATTR_TYPE_STR => {
+                let s = self.str_col.as_ref()?.get(row)?;
+                if s.is_empty() {
+                    return None;
+                }
+                LabelVal::Borrowed(s)
+            }
+            ATTR_TYPE_INT => {
+                let c = self.int_col?;
+                if !c.is_valid(row) {
+                    return None;
+                }
+                let start = fmt_buf.len();
+                let _ = write!(fmt_buf, "{}", c.value(row));
+                LabelVal::Arena(start, fmt_buf.len())
+            }
+            ATTR_TYPE_DOUBLE => {
+                let c = self.double_col?;
+                if !c.is_valid(row) {
+                    return None;
+                }
+                let start = fmt_buf.len();
+                let _ = write!(fmt_buf, "{}", c.value(row));
+                LabelVal::Arena(start, fmt_buf.len())
+            }
+            ATTR_TYPE_BOOL => {
+                let c = self.bool_col?;
+                if !c.is_valid(row) {
+                    return None;
+                }
+                LabelVal::Borrowed(if c.value(row) { "true" } else { "false" })
+            }
+            // Map, Slice, and Bytes attributes are skipped when converting to flat Prometheus labels.
+            _ => return None,
+        };
+        Some((key, val))
+    }
+
+    /// Reads `(key, Cow<'a, str>)` for small metadata tables (`ResourceAttrs`, `ScopeAttrs`).
+    fn read_cow(&self, row: usize) -> Option<(&'a str, Cow<'a, str>)> {
+        let key = self.key.get(row)?;
+        if key.is_empty() || self.attr_type.is_null(row) {
+            return None;
+        }
+        let val = match self.attr_type.value(row) {
+            ATTR_TYPE_EMPTY => return None,
+            ATTR_TYPE_STR => {
+                let s = self.str_col.as_ref()?.get(row)?;
+                if s.is_empty() {
+                    return None;
+                }
+                Cow::Borrowed(s)
+            }
+            ATTR_TYPE_INT => {
+                let c = self.int_col?;
+                if !c.is_valid(row) {
+                    return None;
+                }
+                Cow::Owned(c.value(row).to_string())
+            }
+            ATTR_TYPE_DOUBLE => {
+                let c = self.double_col?;
+                if !c.is_valid(row) {
+                    return None;
+                }
+                Cow::Owned(c.value(row).to_string())
+            }
+            ATTR_TYPE_BOOL => {
+                let c = self.bool_col?;
+                if !c.is_valid(row) {
+                    return None;
+                }
+                Cow::Borrowed(if c.value(row) { "true" } else { "false" })
+            }
+            _ => return None,
+        };
+        Some((key, val))
+    }
+
+    /// Decodes all `parent_id` values into `out` as packed `(u64::from(parent_id) << 32) | row`.
+    fn fill_packed_index(&self, out: &mut Vec<u64>) -> Result<(), IngestError> {
+        if u32::try_from(self.num_rows).is_err() {
+            return Err(IngestError::InvalidRequest(
+                "attributes table exceeds u32::MAX rows".to_owned(),
+            ));
+        }
+        out.clear();
+        out.reserve(self.num_rows);
+
+        match self.encoding {
+            AttrParentEncoding::Plain => {
+                let mut reader = IdReader::try_new_with_encoding(
+                    self.parent_id_field,
+                    self.parent_id_arr,
+                    IdEncoding::Plain,
+                )?;
+                for row in 0..self.num_rows {
+                    let pid = reader.next_required(row, "parent_id")?;
+                    out.push((u64::from(pid) << 32) | (row as u64));
+                }
+            }
+            AttrParentEncoding::Delta => {
+                let mut reader = IdReader::try_new_with_encoding(
+                    self.parent_id_field,
+                    self.parent_id_arr,
+                    IdEncoding::Delta,
+                )?;
+                for row in 0..self.num_rows {
+                    let pid = reader.next_required(row, "parent_id")?;
+                    out.push((u64::from(pid) << 32) | (row as u64));
+                }
+            }
+            AttrParentEncoding::QuasiDelta => match self.parent_id_arr.data_type() {
+                DataType::UInt16 => {
+                    let arr = self.parent_id_arr.as_primitive::<UInt16Type>();
+                    let mut prev: u16 = 0;
+                    for row in 0..self.num_rows {
+                        if arr.is_null(row) {
+                            return Err(IngestError::InvalidRequest(format!(
+                                "unexpected null in ID column \"parent_id\" at row {row}"
+                            )));
+                        }
+                        let raw = arr.value(row);
+                        let pid = if row > 0 && self.same_attr_row(row - 1, row) {
+                            prev.wrapping_add(raw)
+                        } else {
+                            raw
+                        };
+                        prev = pid;
+                        out.push((u64::from(pid) << 32) | (row as u64));
+                    }
+                }
+                DataType::UInt32 => {
+                    let arr = self.parent_id_arr.as_primitive::<UInt32Type>();
+                    let mut prev: u32 = 0;
+                    for row in 0..self.num_rows {
+                        if arr.is_null(row) {
+                            return Err(IngestError::InvalidRequest(format!(
+                                "unexpected null in ID column \"parent_id\" at row {row}"
+                            )));
+                        }
+                        let raw = arr.value(row);
+                        let pid = if row > 0 && self.same_attr_row(row - 1, row) {
+                            prev.wrapping_add(raw)
+                        } else {
+                            raw
+                        };
+                        prev = pid;
+                        out.push((u64::from(pid) << 32) | (row as u64));
+                    }
+                }
+                other => {
+                    return Err(IngestError::InvalidRequest(format!(
+                        "expected UInt16 or UInt32 for ID column \"parent_id\", got {other:?}"
+                    )));
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// Returns a sequential `IdReader` when `parent_id` is plain or delta encoded (not quasi-delta).
+    fn plain_or_delta_pid_reader(&self) -> Result<Option<IdReader<'a>>, IngestError> {
+        let enc = match self.encoding {
+            AttrParentEncoding::Plain => IdEncoding::Plain,
+            AttrParentEncoding::Delta => IdEncoding::Delta,
+            AttrParentEncoding::QuasiDelta => return Ok(None),
+        };
+        IdReader::try_new_with_encoding(self.parent_id_field, self.parent_id_arr, enc).map(Some)
+    }
+}
+
+/// Indexed attribute rows grouped by `parent_id` using zero-copy borrowed strings where possible.
+type CowAttrIndex<'a> = HashMap<u32, Vec<(&'a str, Cow<'a, str>)>>;
+
+fn index_small_attributes_table<'a>(
+    batch: &'a RecordBatch,
+) -> Result<CowAttrIndex<'a>, IngestError> {
+    let table = AttrTable::try_new(batch)?;
+    let mut packed = Vec::new();
+    table.fill_packed_index(&mut packed)?;
+
+    let mut index: CowAttrIndex<'a> = HashMap::new();
+    for entry in packed {
+        let pid = (entry >> 32) as u32;
+        let row = (entry & 0xffff_ffff) as usize;
+        if let Some(kv) = table.read_cow(row) {
+            index.entry(pid).or_default().push(kv);
         }
     }
     Ok(index)
 }
 
 /// Pre-computed promoted resource labels (plus optional synthetic `job`/`instance`) for a resource ID.
-struct PromotedResource {
-    labels: Vec<(String, String)>,
+struct PromotedResource<'a> {
+    labels: Vec<(&'a str, Cow<'a, str>)>,
 }
 
-fn build_promoted_resources(
-    raw_resource_attrs: &AttrIndex,
+fn build_promoted_resources<'a>(
+    raw_resource_attrs: &CowAttrIndex<'a>,
     config: &OtapConfig,
-) -> HashMap<u32, PromotedResource> {
+) -> HashMap<u32, PromotedResource<'a>> {
     let mut out = HashMap::with_capacity(raw_resource_attrs.len());
     for (&res_id, attrs) in raw_resource_attrs {
         let mut service_name: Option<&str> = None;
         let mut service_namespace: Option<&str> = None;
         let mut service_instance_id: Option<&str> = None;
-        let mut labels = Vec::new();
 
         for (k, v) in attrs {
-            match k.as_str() {
-                "service.name" => service_name = Some(v.as_str()),
-                "service.namespace" => service_namespace = Some(v.as_str()),
-                "service.instance.id" => service_instance_id = Some(v.as_str()),
+            match *k {
+                "service.name" => service_name = Some(v.as_ref()),
+                "service.namespace" => service_namespace = Some(v.as_ref()),
+                "service.instance.id" => service_instance_id = Some(v.as_ref()),
                 _ => {}
-            }
-            if config.should_promote_resource_attr(k) && !config.ingest.is_replica_label(k) {
-                labels.push((k.clone(), v.clone()));
             }
         }
 
+        let mut labels: Vec<(&'a str, Cow<'a, str>)> = Vec::new();
+        // Place derived `instance`/`job` before promoted resource attributes so explicit labels
+        // override them deterministically.
         if config.translate_service_to_job_instance {
+            if let Some(inst) = service_instance_id
+                && !config.ingest.is_replica_label("instance")
+            {
+                labels.push(("instance", Cow::Owned(inst.to_owned())));
+            }
             if let Some(svc_name) = service_name
                 && !config.ingest.is_replica_label("job")
             {
@@ -529,13 +1278,13 @@ fn build_promoted_resources(
                     Some(ns) if !ns.is_empty() => format!("{ns}/{svc_name}"),
                     _ => svc_name.to_owned(),
                 };
-                // Put derived job/instance before promoted attributes so explicit labels override.
-                labels.insert(0, ("job".to_owned(), job));
+                labels.push(("job", Cow::Owned(job)));
             }
-            if let Some(inst) = service_instance_id
-                && !config.ingest.is_replica_label("instance")
-            {
-                labels.insert(0, ("instance".to_owned(), inst.to_owned()));
+        }
+
+        for (k, v) in attrs {
+            if config.should_promote_resource_attr(k) && !config.ingest.is_replica_label(k) {
+                labels.push((*k, v.clone()));
             }
         }
 
@@ -545,50 +1294,298 @@ fn build_promoted_resources(
 }
 
 /// Metric metadata resolved from one row of `UnivariateMetrics`.
+#[derive(Clone, Copy)]
 struct MetricEntry<'a> {
     name: &'a str,
     resource_id: Option<u32>,
     scope_id: Option<u32>,
 }
 
-/// Extracts timestamp in milliseconds from `time_unix_nano` (`Timestamp(Nanosecond, _)` or `Int64`).
-fn extract_timestamps_ms(batch: &RecordBatch) -> Result<Vec<i64>, IngestError> {
-    let Some((idx, _)) = batch.schema().column_with_name("time_unix_nano") else {
-        return Ok(vec![0; batch.num_rows()]);
-    };
-    let col = batch.column(idx);
-    let mut out = Vec::with_capacity(batch.num_rows());
-    match col.data_type() {
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            let arr = col.as_primitive::<TimestampNanosecondType>();
-            for i in 0..arr.len() {
-                let ns = if arr.is_valid(i) { arr.value(i) } else { 0 };
-                out.push(ns.div_euclid(1_000_000));
+/// Fast dense-or-sparse lookup for `UnivariateMetrics` rows keyed by `id`.
+enum MetricTable<'a> {
+    Dense(Vec<Option<MetricEntry<'a>>>),
+    Sparse(HashMap<u32, MetricEntry<'a>>),
+}
+
+impl<'a> MetricTable<'a> {
+    fn from_batch(metrics_batch: &'a RecordBatch) -> Result<Self, IngestError> {
+        let m_schema = metrics_batch.schema_ref();
+        let (m_id_idx, m_id_field) = m_schema.column_with_name("id").ok_or_else(|| {
+            IngestError::InvalidRequest("UnivariateMetrics missing required `id` column".to_owned())
+        })?;
+        let mut id_reader = IdReader::try_new(m_id_field, metrics_batch.column(m_id_idx))?;
+
+        let (m_name_idx, _) = m_schema.column_with_name("name").ok_or_else(|| {
+            IngestError::InvalidRequest(
+                "UnivariateMetrics missing required `name` column".to_owned(),
+            )
+        })?;
+        let metric_names = StringColAccessor::try_new("name", metrics_batch.column(m_name_idx))?;
+        let mut resource_ids = StructIdReader::try_new(metrics_batch, "resource")?;
+        let mut scope_ids = StructIdReader::try_new(metrics_batch, "scope")?;
+
+        let num_rows = metrics_batch.num_rows();
+        let mut entries = Vec::with_capacity(num_rows);
+        let mut max_id = 0u32;
+
+        for row in 0..num_rows {
+            let id = id_reader.next_required(row, "id")?;
+            max_id = max_id.max(id);
+            let name = metric_names.get(row).ok_or_else(|| {
+                IngestError::InvalidRequest(format!("UnivariateMetrics row {row} has null name"))
+            })?;
+            if name.is_empty() {
+                return Err(IngestError::InvalidRequest(format!(
+                    "UnivariateMetrics row {row} has empty name"
+                )));
             }
+            entries.push((
+                id,
+                MetricEntry {
+                    name,
+                    resource_id: resource_ids.as_mut().and_then(|r| r.next(row)),
+                    scope_id: scope_ids.as_mut().and_then(|r| r.next(row)),
+                },
+            ));
         }
-        DataType::Int64 => {
-            let arr = col.as_primitive::<Int64Type>();
-            for i in 0..arr.len() {
-                let ns = if arr.is_valid(i) { arr.value(i) } else { 0 };
-                out.push(ns.div_euclid(1_000_000));
+
+        let max_id_usize = max_id as usize;
+        if max_id_usize < MAX_DENSE_METRIC_ID && max_id_usize <= num_rows.saturating_mul(4).max(64)
+        {
+            let mut dense = vec![None; max_id_usize + 1];
+            for (id, entry) in entries {
+                dense[id as usize] = Some(entry);
             }
-        }
-        other => {
-            return Err(IngestError::InvalidRequest(format!(
-                "unsupported time_unix_nano column type: {other:?}"
-            )));
+            Ok(Self::Dense(dense))
+        } else {
+            let mut sparse = HashMap::with_capacity(num_rows);
+            for (id, entry) in entries {
+                sparse.insert(id, entry);
+            }
+            Ok(Self::Sparse(sparse))
         }
     }
-    Ok(out)
+
+    #[inline]
+    fn get(&self, id: u32) -> Option<MetricEntry<'a>> {
+        match self {
+            Self::Dense(v) => v.get(id as usize).copied().flatten(),
+            Self::Sparse(m) => m.get(&id).copied(),
+        }
+    }
+}
+
+/// Strategy for joining `NumberDpAttrs` rows to `NumberDataPoints.id`.
+enum DpAttrLookup<'a> {
+    /// No `NumberDpAttrs` table (or empty).
+    None,
+    /// Zero-allocation two-pointer streaming join when `NumberDataPoints.id` is strictly
+    /// increasing and `NumberDpAttrs.parent_id` is plain/delta and non-decreasing.
+    Streaming {
+        table: AttrTable<'a>,
+        pid_reader: IdReader<'a>,
+        cursor: usize,
+        current_pid: Option<u32>,
+    },
+    /// Reusable packed `(parent_id << 32) | attr_row_idx` index for quasi-delta or unsorted
+    /// tables. Uses a linear cursor when `dp_ids` is strictly increasing, binary search otherwise.
+    Indexed {
+        table: AttrTable<'a>,
+        dp_ids_strictly_increasing: bool,
+        cursor: usize,
+    },
+}
+
+/// Reference to the attribute rows belonging to a single data point, avoiding heap allocation.
+#[derive(Clone, Copy, Default)]
+enum AttrSlice {
+    #[default]
+    Empty,
+    /// Direct row range in `NumberDpAttrs` (streaming path).
+    Direct(usize, usize),
+    /// Range into `OtapNormalizer::dp_attr_index` (indexed path).
+    Indexed(usize, usize),
+}
+
+impl AttrSlice {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Direct(s, e) | Self::Indexed(s, e) => e - s,
+        }
+    }
+
+    #[inline]
+    fn attr_row(self, offset: usize, index: &[u64]) -> usize {
+        match self {
+            Self::Empty => unreachable!(),
+            Self::Direct(s, _) => s + offset,
+            Self::Indexed(s, _) => (index[s + offset] & 0xffff_ffff) as usize,
+        }
+    }
+}
+
+impl<'a> DpAttrLookup<'a> {
+    fn try_new(
+        dp_attrs_batch: Option<&'a RecordBatch>,
+        dp_ids_strictly_increasing: bool,
+        index_scratch: &mut Vec<u64>,
+    ) -> Result<Self, IngestError> {
+        let Some(batch) = dp_attrs_batch else {
+            return Ok(Self::None);
+        };
+        if batch.num_rows() == 0 {
+            return Ok(Self::None);
+        }
+
+        let table = AttrTable::try_new(batch)?;
+        if dp_ids_strictly_increasing
+            && let Some(mut pid_reader) = table.plain_or_delta_pid_reader()?
+            && pid_reader.is_non_decreasing_no_nulls()
+        {
+            let first = pid_reader.next_required(0, "parent_id")?;
+            return Ok(Self::Streaming {
+                table,
+                pid_reader,
+                cursor: 0,
+                current_pid: Some(first),
+            });
+        }
+
+        table.fill_packed_index(index_scratch)?;
+        if !index_scratch.windows(2).all(|w| w[0] <= w[1]) {
+            index_scratch.sort_unstable();
+        }
+        Ok(Self::Indexed {
+            table,
+            dp_ids_strictly_increasing,
+            cursor: 0,
+        })
+    }
+
+    fn table(&self) -> Option<&AttrTable<'a>> {
+        match self {
+            Self::None => None,
+            Self::Streaming { table, .. } | Self::Indexed { table, .. } => Some(table),
+        }
+    }
+
+    #[inline]
+    fn lookup(&mut self, dp_id: u32, index: &[u64]) -> Result<AttrSlice, IngestError> {
+        match self {
+            Self::None => Ok(AttrSlice::Empty),
+            Self::Streaming {
+                pid_reader,
+                cursor,
+                current_pid,
+                ..
+            } => {
+                let len = pid_reader.len();
+                while let Some(pid) = *current_pid {
+                    if pid < dp_id {
+                        *cursor += 1;
+                        *current_pid = if *cursor < len {
+                            Some(pid_reader.next_required(*cursor, "parent_id")?)
+                        } else {
+                            None
+                        };
+                    } else {
+                        break;
+                    }
+                }
+                let start = *cursor;
+                while let Some(pid) = *current_pid {
+                    if pid == dp_id {
+                        *cursor += 1;
+                        *current_pid = if *cursor < len {
+                            Some(pid_reader.next_required(*cursor, "parent_id")?)
+                        } else {
+                            None
+                        };
+                    } else {
+                        break;
+                    }
+                }
+                if start == *cursor {
+                    Ok(AttrSlice::Empty)
+                } else {
+                    Ok(AttrSlice::Direct(start, *cursor))
+                }
+            }
+            Self::Indexed {
+                dp_ids_strictly_increasing,
+                cursor,
+                ..
+            } => {
+                let target_pid = u64::from(dp_id);
+                let (start, end) = if *dp_ids_strictly_increasing {
+                    while *cursor < index.len() && (index[*cursor] >> 32) < target_pid {
+                        *cursor += 1;
+                    }
+                    let start = *cursor;
+                    while *cursor < index.len() && (index[*cursor] >> 32) == target_pid {
+                        *cursor += 1;
+                    }
+                    (start, *cursor)
+                } else {
+                    let target = target_pid << 32;
+                    let start = index.partition_point(|&entry| entry < target);
+                    let mut end = start;
+                    while end < index.len() && (index[end] >> 32) == target_pid {
+                        end += 1;
+                    }
+                    (start, end)
+                };
+                if start == end {
+                    Ok(AttrSlice::Empty)
+                } else {
+                    Ok(AttrSlice::Indexed(start, end))
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when two data points carry identical raw attribute rows in the same order.
+    #[inline]
+    fn same_attrs(&self, a: AttrSlice, b: AttrSlice, index: &[u64]) -> bool {
+        let len = a.len();
+        if len != b.len() {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let Some(table) = self.table() else {
+            return true;
+        };
+        for i in 0..len {
+            let ra = a.attr_row(i, index);
+            let rb = b.attr_row(i, index);
+            if !table.same_attr_row(ra, rb) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Reusable OTAP-to-Arrow normalizer.
 ///
 /// Joins `UnivariateMetrics`, `NumberDataPoints`, `NumberDpAttrs`, `ResourceAttrs`, and
-/// `ScopeAttrs` directly into canonical flat `IngestBatch` Arrow batches without protobuf
-/// decoding.
+/// `ScopeAttrs` directly into canonical `chunk_hot_variant_v1` `IngestBatch` Arrow batches
+/// without protobuf decoding, recycling bounded internal scratch buffers across calls.
 pub struct OtapNormalizer {
     config: OtapConfig,
+    /// Reusable packed `(parent_id << 32) | attr_row_idx` scratch for out-of-order / quasi-delta
+    /// `NumberDpAttrs`.
+    dp_attr_index: Vec<u64>,
+    /// Reusable sample scratch buffer for coalescing consecutive data points of the same series.
+    pending_samples: Vec<Sample>,
+    /// Reusable formatting arena for non-string (`int`, `double`) attribute values.
+    fmt_buf: String,
+    /// Reusable per-dictionary-entry replica-label flag cache for `NumberDpAttrs.key`.
+    dp_key_replica_flags: Vec<bool>,
 }
 
 impl Default for OtapNormalizer {
@@ -601,7 +1598,13 @@ impl OtapNormalizer {
     /// Creates a new OTAP normalizer with the given configuration.
     #[must_use]
     pub fn new(config: OtapConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            dp_attr_index: Vec::new(),
+            pending_samples: Vec::new(),
+            fmt_buf: String::new(),
+            dp_key_replica_flags: Vec::new(),
+        }
     }
 
     /// Returns a reference to the normalizer configuration.
@@ -610,8 +1613,35 @@ impl OtapNormalizer {
         &self.config
     }
 
+    /// Clears and caps retained scratch buffers so idle normalizers hold no payload data and
+    /// traffic spikes cannot pin unbounded capacities.
+    fn reset_scratch(&mut self) {
+        self.dp_attr_index.clear();
+        if self.dp_attr_index.capacity() > MAX_RETAINED_ATTR_INDEX {
+            self.dp_attr_index.shrink_to(MAX_RETAINED_ATTR_INDEX);
+        }
+        self.pending_samples.clear();
+        if self.pending_samples.capacity() > MAX_RETAINED_SAMPLES {
+            self.pending_samples.shrink_to(MAX_RETAINED_SAMPLES);
+        }
+        self.fmt_buf.clear();
+        if self.fmt_buf.capacity() > MAX_RETAINED_FMT_BYTES {
+            self.fmt_buf.shrink_to(MAX_RETAINED_FMT_BYTES);
+        }
+        self.dp_key_replica_flags.clear();
+        if self.dp_key_replica_flags.capacity() > MAX_RETAINED_KEY_FLAGS {
+            self.dp_key_replica_flags.shrink_to(MAX_RETAINED_KEY_FLAGS);
+        }
+    }
+
     /// Normalizes an [`OtapMetricBatch`] directly into a canonical [`IngestBatch`].
     pub fn normalize(&mut self, otap: &OtapMetricBatch) -> Result<IngestBatch, IngestError> {
+        let result = self.normalize_inner(otap);
+        self.reset_scratch();
+        result
+    }
+
+    fn normalize_inner(&mut self, otap: &OtapMetricBatch) -> Result<IngestBatch, IngestError> {
         let skipped_histograms = otap
             .histogram_data_points
             .as_ref()
@@ -637,88 +1667,71 @@ impl OtapNormalizer {
         let Some(metrics_batch) = otap.univariate_metrics.as_ref() else {
             return empty_result(skipped_histograms, &self.config.ingest);
         };
-
         let Some(dp_batch) = otap.number_data_points.as_ref() else {
             return empty_result(skipped_histograms, &self.config.ingest);
         };
-
         if metrics_batch.num_rows() == 0 || dp_batch.num_rows() == 0 {
             return empty_result(skipped_histograms, &self.config.ingest);
         }
 
-        // 1. Index UnivariateMetrics by `id`.
-        let m_schema = metrics_batch.schema();
-        let (m_id_idx, m_id_field) = m_schema.column_with_name("id").ok_or_else(|| {
-            IngestError::InvalidRequest("UnivariateMetrics missing required `id` column".to_owned())
-        })?;
-        let metric_ids = decode_id_column(m_id_field, metrics_batch.column(m_id_idx))?;
+        // 1. Index UnivariateMetrics by `id` (dense Vec when IDs are compact, HashMap fallback).
+        let metrics_by_id = MetricTable::from_batch(metrics_batch)?;
 
-        let (m_name_idx, _) = m_schema.column_with_name("name").ok_or_else(|| {
-            IngestError::InvalidRequest(
-                "UnivariateMetrics missing required `name` column".to_owned(),
-            )
-        })?;
-        let metric_names = StringColAccessor::try_new("name", metrics_batch.column(m_name_idx))?;
-        let resource_ids = decode_struct_id_column(metrics_batch, "resource")?;
-        let scope_ids = decode_struct_id_column(metrics_batch, "scope")?;
-
-        let mut metrics_by_id: HashMap<u32, MetricEntry<'_>> =
-            HashMap::with_capacity(metrics_batch.num_rows());
-        for row in 0..metrics_batch.num_rows() {
-            let name = metric_names.get(row).ok_or_else(|| {
-                IngestError::InvalidRequest(format!("UnivariateMetrics row {row} has null name"))
-            })?;
-            if name.is_empty() {
-                return Err(IngestError::InvalidRequest(format!(
-                    "UnivariateMetrics row {row} has empty name"
-                )));
-            }
-            metrics_by_id.insert(
-                metric_ids[row],
-                MetricEntry {
-                    name,
-                    resource_id: resource_ids.as_ref().map(|ids| ids[row]),
-                    scope_id: scope_ids.as_ref().map(|ids| ids[row]),
-                },
-            );
-        }
-
-        // 2. Index attribute tables by parent_id.
+        // 2. Index small metadata attribute tables (`ResourceAttrs` and `ScopeAttrs`).
         let promoted_resources = match otap.resource_attrs.as_ref() {
             Some(b) if b.num_rows() > 0 => {
-                let raw = index_attributes_table(b)?;
+                let raw = index_small_attributes_table(b)?;
                 build_promoted_resources(&raw, &self.config)
             }
             _ => HashMap::new(),
         };
         let scope_attrs = if self.config.promote_scope_attributes {
             match otap.scope_attrs.as_ref() {
-                Some(b) if b.num_rows() > 0 => index_attributes_table(b)?,
+                Some(b) if b.num_rows() > 0 => index_small_attributes_table(b)?,
                 _ => HashMap::new(),
             }
         } else {
             HashMap::new()
         };
-        let dp_attrs = match otap.number_dp_attrs.as_ref() {
-            Some(b) if b.num_rows() > 0 => index_attributes_table(b)?,
-            _ => HashMap::new(),
-        };
 
-        // 3. Extract NumberDataPoints columns.
-        let dp_schema = dp_batch.schema();
+        // 3. Prepare zero-allocation column readers over NumberDataPoints and NumberDpAttrs.
+        let dp_schema = dp_batch.schema_ref();
         let (dp_pid_idx, dp_pid_field) =
             dp_schema.column_with_name("parent_id").ok_or_else(|| {
                 IngestError::InvalidRequest(
                     "NumberDataPoints missing required `parent_id` column".to_owned(),
                 )
             })?;
-        let dp_parent_ids = decode_id_column(dp_pid_field, dp_batch.column(dp_pid_idx))?;
-        let dp_ids = dp_schema
+        let mut dp_parent_ids = IdReader::try_new(dp_pid_field, dp_batch.column(dp_pid_idx))?;
+        let mut dp_ids = dp_schema
             .column_with_name("id")
-            .map(|(i, f)| decode_id_column(f, dp_batch.column(i)))
+            .map(|(i, f)| IdReader::try_new(f, dp_batch.column(i)))
             .transpose()?;
 
-        let timestamps_ms = extract_timestamps_ms(dp_batch)?;
+        let dp_ids_strictly_increasing = dp_ids
+            .as_ref()
+            .is_some_and(IdReader::is_strictly_increasing_no_nulls);
+        let mut dp_attr_lookup = DpAttrLookup::try_new(
+            otap.number_dp_attrs.as_ref(),
+            dp_ids_strictly_increasing,
+            &mut self.dp_attr_index,
+        )?;
+
+        // Precompute O(1) dictionary-entry replica flags once per batch when replica stripping is active.
+        let has_replica_labels = !self.config.ingest.replica_labels().is_empty();
+        let use_dict_replica_flags =
+            if has_replica_labels && let Some(table) = dp_attr_lookup.table() {
+                table
+                    .key
+                    .precompute_dict_flags(&mut self.dp_key_replica_flags, |k| {
+                        self.config.ingest.is_replica_label(k)
+                    })
+            } else {
+                self.dp_key_replica_flags.clear();
+                false
+            };
+
+        let timestamps = TimestampReader::try_new(dp_batch)?;
         let double_col = dp_schema
             .column_with_name("double_value")
             .map(|(i, _)| {
@@ -759,23 +1772,32 @@ impl OtapNormalizer {
             })
             .transpose()?;
 
-        // 4. Normalize each data point into the canonical `chunk_hot_variant_v1` Arrow schema.
+        // 4. Stream data points into `ChunkBatchBuilder`, coalescing consecutive data points that
+        //    belong to the same `(metric_id, raw_dp_attrs)` series run into a single chunk push.
         let mut builder = ChunkBatchBuilder::new(self.config.ingest.schema().clone());
-
-        let mut merged_labels: Vec<(&str, &str)> = Vec::new();
-        let mut dedup_labels: Vec<(&str, &str)> = Vec::new();
         let mut stats = IngestStats {
             skipped_histograms,
             ..IngestStats::default()
         };
 
-        for row in 0..dp_batch.num_rows() {
-            let metric_id = dp_parent_ids[row];
-            let metric = metrics_by_id.get(&metric_id).ok_or_else(|| {
-                IngestError::InvalidRequest(format!(
-                    "NumberDataPoints row {row} references unknown metric parent_id {metric_id}"
-                ))
-            })?;
+        let mut pending_metric_id: Option<u32> = None;
+        let mut pending_metric_name: &str = "";
+        let mut pending_attr_slice = AttrSlice::Empty;
+        let mut pending_labels: Vec<(&str, LabelVal<'_>)> = Vec::with_capacity(16);
+        self.pending_samples.clear();
+        self.fmt_buf.clear();
+
+        let num_dp_rows = dp_batch.num_rows();
+        for row in 0..num_dp_rows {
+            let metric_id = dp_parent_ids.next_required(row, "parent_id")?;
+            let dp_id = dp_ids
+                .as_mut()
+                .map(|r| r.next_required(row, "id"))
+                .transpose()?;
+            let attr_slice = match dp_id {
+                Some(id) => dp_attr_lookup.lookup(id, &self.dp_attr_index)?,
+                None => AttrSlice::Empty,
+            };
 
             let flags = flags_col
                 .filter(|c| c.is_valid(row))
@@ -791,60 +1813,158 @@ impl OtapNormalizer {
                     "NumberDataPoints row {row} has neither double_value, int_value, nor NO_RECORDED_VALUE flag"
                 )));
             };
+            let sample = Sample::new(timestamps.get_ms(row), value);
+
+            // Fast path: consecutive data points for the same metric with identical raw attributes
+            // append directly to the current chunk without re-merging, sorting, or hashing labels.
+            if pending_metric_id == Some(metric_id)
+                && dp_attr_lookup.same_attrs(pending_attr_slice, attr_slice, &self.dp_attr_index)
+            {
+                self.pending_samples.push(sample);
+                continue;
+            }
+
+            // Flush previous series run before starting a new one.
+            if pending_metric_id.is_some() {
+                let fmt_buf = self.fmt_buf.as_str();
+                builder.push_series(
+                    pending_metric_name,
+                    pending_labels.iter().map(|(k, v)| (*k, v.as_str(fmt_buf))),
+                    self.pending_samples.drain(..),
+                )?;
+                stats.series += 1;
+            }
+
+            let metric = metrics_by_id.get(metric_id).ok_or_else(|| {
+                IngestError::InvalidRequest(format!(
+                    "NumberDataPoints row {row} references unknown metric parent_id {metric_id}"
+                ))
+            })?;
+
+            self.fmt_buf.clear();
+            pending_labels.clear();
+            let mut is_sorted_unique = true;
+            let mut prev_key: Option<&str> = None;
+
+            #[inline]
+            fn push_label<'b>(
+                labels: &mut Vec<(&'b str, LabelVal<'b>)>,
+                prev_key: &mut Option<&'b str>,
+                is_sorted_unique: &mut bool,
+                k: &'b str,
+                v: LabelVal<'b>,
+            ) {
+                if k == COL_NAME {
+                    return;
+                }
+                if let Some(prev) = *prev_key
+                    && k <= prev
+                {
+                    *is_sorted_unique = false;
+                }
+                *prev_key = Some(k);
+                labels.push((k, v));
+            }
 
             // Merge labels in ascending precedence: resource -> scope -> data point.
-            // Later entries overwrite earlier entries with the same key.
-            merged_labels.clear();
             if let Some(res_id) = metric.resource_id
                 && let Some(res) = promoted_resources.get(&res_id)
             {
                 for (k, v) in &res.labels {
-                    merged_labels.push((k.as_str(), v.as_str()));
+                    push_label(
+                        &mut pending_labels,
+                        &mut prev_key,
+                        &mut is_sorted_unique,
+                        k,
+                        LabelVal::Borrowed(v.as_ref()),
+                    );
                 }
             }
             if let Some(sc_id) = metric.scope_id
                 && let Some(attrs) = scope_attrs.get(&sc_id)
             {
                 for (k, v) in attrs {
-                    if !self.config.ingest.is_replica_label(k) {
-                        merged_labels.push((k.as_str(), v.as_str()));
+                    if !has_replica_labels || !self.config.ingest.is_replica_label(k) {
+                        push_label(
+                            &mut pending_labels,
+                            &mut prev_key,
+                            &mut is_sorted_unique,
+                            k,
+                            LabelVal::Borrowed(v.as_ref()),
+                        );
                     }
                 }
             }
-            if let Some(ids) = dp_ids.as_ref()
-                && let Some(attrs) = dp_attrs.get(&ids[row])
-            {
-                for (k, v) in attrs {
-                    if !self.config.ingest.is_replica_label(k) {
-                        merged_labels.push((k.as_str(), v.as_str()));
+            if let Some(table) = dp_attr_lookup.table() {
+                let attr_len = attr_slice.len();
+                for offset in 0..attr_len {
+                    let attr_row = attr_slice.attr_row(offset, &self.dp_attr_index);
+                    if has_replica_labels {
+                        let is_replica = if use_dict_replica_flags {
+                            table
+                                .key
+                                .dict_flag(attr_row, &self.dp_key_replica_flags)
+                                .unwrap_or(false)
+                        } else {
+                            table
+                                .key
+                                .get(attr_row)
+                                .is_some_and(|k| self.config.ingest.is_replica_label(k))
+                        };
+                        if is_replica {
+                            continue;
+                        }
+                    }
+                    if let Some((k, v)) = table.read_label(attr_row, &mut self.fmt_buf) {
+                        push_label(
+                            &mut pending_labels,
+                            &mut prev_key,
+                            &mut is_sorted_unique,
+                            k,
+                            v,
+                        );
                     }
                 }
             }
 
-            // Stable sort by key and keep the last value per key so data-point attributes
-            // override scope/resource attributes deterministically.
-            merged_labels.sort_by(|a, b| a.0.cmp(b.0));
-            dedup_labels.clear();
-            for &(k, v) in &merged_labels {
-                if let Some(last) = dedup_labels.last_mut()
-                    && last.0 == k
-                {
-                    last.1 = v;
-                } else {
-                    dedup_labels.push((k, v));
+            // Only sort and deduplicate in-place when labels were not already strictly sorted.
+            // Stable sort preserves resource -> scope -> data-point override precedence.
+            if !is_sorted_unique {
+                pending_labels.sort_by(|a, b| a.0.cmp(b.0));
+                let mut write = 0usize;
+                for read in 0..pending_labels.len() {
+                    let item = pending_labels[read];
+                    if write > 0 && pending_labels[write - 1].0 == item.0 {
+                        pending_labels[write - 1] = item;
+                    } else {
+                        pending_labels[write] = item;
+                        write += 1;
+                    }
                 }
+                pending_labels.truncate(write);
             }
 
-            builder.push_series(
-                metric.name,
-                dedup_labels.iter().copied(),
-                [Sample::new(timestamps_ms[row], value)],
-            )?;
-            stats.written_samples += 1;
+            pending_metric_id = Some(metric_id);
+            pending_metric_name = metric.name;
+            pending_attr_slice = attr_slice;
+            self.pending_samples.push(sample);
         }
 
-        stats.series = stats.written_samples;
+        // Flush final series run.
+        if pending_metric_id.is_some() {
+            let fmt_buf = self.fmt_buf.as_str();
+            builder.push_series(
+                pending_metric_name,
+                pending_labels.iter().map(|(k, v)| (*k, v.as_str(fmt_buf))),
+                self.pending_samples.drain(..),
+            )?;
+            stats.series += 1;
+        }
+
         let built = builder.finish()?;
+        // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
+        // identical timestamps within a coalesced series run (matching Rw2Decoder).
+        stats.written_samples = built.meta.sample_count;
         Ok(IngestBatch {
             batch: built.batch,
             meta: built.meta,
@@ -876,6 +1996,10 @@ mod tests {
 
     fn delta_meta() -> HashMap<String, String> {
         HashMap::from([("encoding".to_owned(), "delta".to_owned())])
+    }
+
+    fn quasidelta_meta() -> HashMap<String, String> {
+        HashMap::from([("encoding".to_owned(), "quasidelta".to_owned())])
     }
 
     fn build_univariate_metrics(names: &[&str], res_ids: &[u16], delta_ids: bool) -> RecordBatch {
@@ -915,6 +2039,43 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    fn decode_labels(
+        batch: &RecordBatch,
+        hot_labels: &[String],
+        row: usize,
+    ) -> BTreeMap<String, String> {
+        let va = VariantArray::try_new(batch.column(4).as_ref()).unwrap();
+        let metadata = va.metadata_column().as_binary_view();
+        let residual_val = va.value_column().as_binary_view();
+        let typed_struct = va.typed_value_column().map(|t| t.as_struct());
+
+        let mut m = BTreeMap::new();
+        if let Some(typed) = typed_struct
+            && !typed.is_null(row)
+        {
+            for key in hot_labels {
+                let hs = typed.column_by_name(key).unwrap().as_struct();
+                let sv = hs.column_by_name("typed_value").unwrap().as_string_view();
+                if !hs.is_null(row) && !sv.is_null(row) && !sv.value(row).is_empty() {
+                    m.insert(key.clone(), sv.value(row).to_owned());
+                }
+            }
+        }
+        if !residual_val.is_null(row) {
+            let v = Variant::try_new(metadata.value(row), residual_val.value(row)).unwrap();
+            if let Some(obj) = v.as_object() {
+                for (k, val) in obj.iter() {
+                    if let Some(s) = val.as_string()
+                        && !s.is_empty()
+                    {
+                        m.insert(k.to_owned(), s.to_owned());
+                    }
+                }
+            }
+        }
+        m
     }
 
     #[test]
@@ -1046,40 +2207,7 @@ mod tests {
         assert_eq!(out.batch.num_rows(), 3);
         let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
 
-        let va = VariantArray::try_new(out.batch.column(4).as_ref()).unwrap();
-        let metadata = va.metadata_column().as_binary_view();
-        let residual_val = va.value_column().as_binary_view();
-        let typed_struct = va.typed_value_column().map(|t| t.as_struct());
-
-        let decode_labels = |row: usize| -> BTreeMap<String, String> {
-            let mut m = BTreeMap::new();
-            if let Some(typed) = typed_struct
-                && !typed.is_null(row)
-            {
-                for key in &hot_labels {
-                    let hs = typed.column_by_name(key).unwrap().as_struct();
-                    let sv = hs.column_by_name("typed_value").unwrap().as_string_view();
-                    if !hs.is_null(row) && !sv.is_null(row) && !sv.value(row).is_empty() {
-                        m.insert(key.clone(), sv.value(row).to_owned());
-                    }
-                }
-            }
-            if !residual_val.is_null(row) {
-                let v = Variant::try_new(metadata.value(row), residual_val.value(row)).unwrap();
-                if let Some(obj) = v.as_object() {
-                    for (k, val) in obj.iter() {
-                        if let Some(s) = val.as_string()
-                            && !s.is_empty()
-                        {
-                            m.insert(k.to_owned(), s.to_owned());
-                        }
-                    }
-                }
-            }
-            m
-        };
-
-        // Canonical sort order places `"api.requests.total"` (row 0) before `"http_requests_total"`
+        // Canonical sort order places `"cpu.usage"` (row 0) before `"http_requests_total"`
         // (rows 1 and 2, which share identical canonical `series_id` after replica stripping).
         let ids = out.batch.column(1).as_primitive::<UInt64Type>();
         assert_eq!(ids.value(1), ids.value(2));
@@ -1096,11 +2224,158 @@ mod tests {
         assert_eq!(vals.value(1), 42.5);
         assert!(is_stale_nan(vals.value(2)));
 
-        let l0 = decode_labels(0);
+        let l0 = decode_labels(&out.batch, &hot_labels, 0);
         assert_eq!(l0.get("host.cpus").map(String::as_str), Some("16"));
-        let l1 = decode_labels(1);
+        let l1 = decode_labels(&out.batch, &hot_labels, 1);
         assert!(!l1.contains_key("replica"));
         assert!(!l1.contains_key("ignored.attr"));
         assert_eq!(l1.get("job").map(String::as_str), Some("prod/checkout"));
+    }
+
+    #[test]
+    fn decodes_quasidelta_and_omitted_metadata_default_encodings() {
+        // Omitted `"encoding"` metadata on ID columns defaults to delta (UnivariateMetrics /
+        // NumberDataPoints) and quasi-delta (NumberDpAttrs), matching Go OTAP exporters.
+        let metrics = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt16, false),
+                Field::new("name", DataType::Utf8, false),
+            ])),
+            vec![
+                // Delta IDs: 0, +1 => [0, 1].
+                Arc::new(UInt16Array::from(vec![0u16, 1])),
+                Arc::new(StringArray::from(vec!["m_a", "m_b"])),
+            ],
+        )
+        .unwrap();
+
+        let dp = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, false),
+                Field::new("parent_id", DataType::UInt16, false),
+                Field::new("time_unix_nano", DataType::Int64, false),
+                Field::new("double_value", DataType::Float64, false),
+            ])),
+            vec![
+                // Delta dp IDs: 10, +2 => 12, +3 => 15.
+                Arc::new(UInt32Array::from(vec![10u32, 2, 3])),
+                // Delta parent metric IDs: 0, +0 => 0, +1 => 1.
+                Arc::new(UInt16Array::from(vec![0u16, 0, 1])),
+                Arc::new(Int64Array::from(vec![
+                    1_000_000_000i64,
+                    2_000_000_000,
+                    3_000_000_000,
+                ])),
+                Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])),
+            ],
+        )
+        .unwrap();
+
+        // Quasi-delta NumberDpAttrs (omitted metadata AND explicit "quasidelta" behave identically):
+        // Row 0: ("job", "api") -> parent_id = 10
+        // Row 1: ("job", "api") -> same (type, key, str), delta +2 => parent_id = 12
+        // Row 2: ("job", "web") -> value changed, resets => parent_id = 15
+        // Row 3: ("code", 200)  -> type changed, resets => parent_id = 10
+        // Row 4: ("code", 200)  -> same (type, key, int), delta +2 => parent_id = 12
+        let build_attrs = |meta: HashMap<String, String>| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("parent_id", DataType::UInt32, false).with_metadata(meta),
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("type", DataType::UInt8, false),
+                    Field::new("str", DataType::Utf8, true),
+                    Field::new("int", DataType::Int64, true),
+                ])),
+                vec![
+                    Arc::new(UInt32Array::from(vec![10u32, 2, 15, 10, 2])),
+                    Arc::new(StringArray::from(vec!["job", "job", "job", "code", "code"])),
+                    Arc::new(UInt8Array::from(vec![
+                        ATTR_TYPE_STR,
+                        ATTR_TYPE_STR,
+                        ATTR_TYPE_STR,
+                        ATTR_TYPE_INT,
+                        ATTR_TYPE_INT,
+                    ])),
+                    Arc::new(StringArray::from(vec![
+                        Some("api"),
+                        Some("api"),
+                        Some("web"),
+                        None,
+                        None,
+                    ])),
+                    Arc::new(Int64Array::from(vec![
+                        None,
+                        None,
+                        None,
+                        Some(200),
+                        Some(200),
+                    ])),
+                ],
+            )
+            .unwrap()
+        };
+
+        for attrs_meta in [HashMap::new(), quasidelta_meta()] {
+            let otap = OtapMetricBatch::default()
+                .with_table(OtapPayloadType::UnivariateMetrics, metrics.clone())
+                .with_table(OtapPayloadType::NumberDataPoints, dp.clone())
+                .with_table(OtapPayloadType::NumberDpAttrs, build_attrs(attrs_meta));
+
+            let mut norm = OtapNormalizer::default();
+            let out = norm.normalize(&otap).unwrap();
+            let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
+
+            // dp 10 and dp 12 belong to m_a with identical attrs ("job"="api", "code"="200"),
+            // so they coalesce into a single 2-sample chunk row; dp 15 is m_b ("job"="web").
+            assert_eq!(out.batch.num_rows(), 2);
+            assert_eq!(out.stats.series, 2);
+            assert_eq!(out.stats.written_samples, 3);
+            assert_eq!(
+                decode_labels(&out.batch, &hot_labels, 0),
+                BTreeMap::from([
+                    ("code".to_owned(), "200".to_owned()),
+                    ("job".to_owned(), "api".to_owned()),
+                ])
+            );
+            assert_eq!(
+                decode_labels(&out.batch, &hot_labels, 1),
+                BTreeMap::from([("job".to_owned(), "web".to_owned())])
+            );
+        }
+    }
+
+    #[test]
+    fn coalesces_consecutive_series_and_deduplicates_timestamps_for_written_samples() {
+        let metrics = build_univariate_metrics(&["up"], &[0], false);
+        let dp = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("time_unix_nano", DataType::Int64, false),
+                Field::new("double_value", DataType::Float64, false),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32, 1, 2])),
+                Arc::new(UInt16Array::from(vec![0u16, 0, 0])),
+                Arc::new(Int64Array::from(vec![
+                    1_000_000_000i64,
+                    1_000_000_000, // duplicate timestamp: last write wins
+                    2_000_000_000,
+                ])),
+                Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])),
+            ],
+        )
+        .unwrap();
+
+        let otap = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, metrics)
+            .with_table(OtapPayloadType::NumberDataPoints, dp);
+
+        let mut norm = OtapNormalizer::default();
+        let out = norm.normalize(&otap).unwrap();
+        assert_eq!(out.batch.num_rows(), 1);
+        assert_eq!(out.stats.series, 1);
+        assert_eq!(out.stats.written_samples, 2);
+        assert_eq!(out.meta.sample_count, 2);
     }
 }

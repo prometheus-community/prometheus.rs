@@ -280,6 +280,10 @@ fn otap_matches_go_rw2_fixture_row_for_row() {
         otap_out.stats.skipped_histograms,
         rw2_out.stats.skipped_histograms
     );
+    // Coalesced OTAP series chunks must match RW 2.0 chunk-for-chunk, including FileMeta bounds.
+    assert_eq!(otap_out.batch.num_rows(), rw2_out.batch.num_rows());
+    assert_eq!(otap_out.meta, rw2_out.meta);
+    assert_eq!(otap_out.batch, rw2_out.batch);
 
     let rw2_rows = extract_rows(&rw2_out);
     let otap_rows = extract_rows(&otap_out);
