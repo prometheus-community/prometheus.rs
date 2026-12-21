@@ -325,16 +325,28 @@ impl CanonicalStreamDecoder {
                     IngestError::InvalidRequest(format!("invalid Flight schema: {e}"))
                 })?);
                 // The schema comes from the remote peer, so schema violations are client errors.
-                validate_schema(schema.as_ref())
+                let hot_labels = validate_schema(schema.as_ref())
                     .map_err(|e| IngestError::InvalidRequest(e.to_string()))?;
-                if let Some(expected) = &self.expected_schema
-                    && (schema.fields() != expected.fields()
-                        || schema.metadata() != expected.metadata())
-                {
-                    return Err(IngestError::InvalidRequest(
-                        "incoming canonical Flight schema does not match configured SchemaConfig"
-                            .to_owned(),
-                    ));
+                if let Some(expected) = &self.expected_schema {
+                    if schema.fields() != expected.fields()
+                        || schema.metadata() != expected.metadata()
+                    {
+                        return Err(IngestError::InvalidRequest(
+                            "incoming canonical Flight schema does not match configured SchemaConfig"
+                                .to_owned(),
+                        ));
+                    }
+                } else {
+                    // Reject unexpected top-level or nested columns by default even without a
+                    // pinned `SchemaConfig`, while still accepting any valid hot-label set.
+                    let canonical_cfg = SchemaConfig::new(hot_labels)
+                        .map_err(|e| IngestError::InvalidRequest(e.to_string()))?;
+                    if schema.fields() != hot_variant_schema(&canonical_cfg).fields() {
+                        return Err(IngestError::InvalidRequest(
+                            "incoming canonical Flight schema contains unexpected columns or field differences"
+                                .to_owned(),
+                        ));
+                    }
                 }
                 let tenant = resolve_tenant(
                     msg.flight_descriptor.as_ref(),
@@ -359,11 +371,15 @@ impl CanonicalStreamDecoder {
                         "delta IPC dictionary batches are not supported".to_owned(),
                     ));
                 }
-                if dict_batch.data().and_then(|d| d.compression()).is_some() {
+                let dict_data = dict_batch.data().ok_or_else(|| {
+                    IngestError::InvalidRequest("missing IPC dictionary batch data".to_owned())
+                })?;
+                if dict_data.compression().is_some() {
                     return Err(IngestError::InvalidRequest(
                         "compressed IPC dictionary batches are not supported".to_owned(),
                     ));
                 }
+                validate_ipc_buffers(dict_data, msg.data_body.len())?;
                 let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
                 arrow_ipc::reader::read_dictionary(
                     &body,
@@ -391,6 +407,7 @@ impl CanonicalStreamDecoder {
                         "compressed IPC record batches are not supported".to_owned(),
                     ));
                 }
+                validate_ipc_buffers(rb_header, msg.data_body.len())?;
                 let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
                 let batch = arrow_ipc::reader::read_record_batch(
                     &body,
@@ -422,6 +439,43 @@ impl CanonicalStreamDecoder {
             ))),
         }
     }
+}
+
+/// Verifies that every IPC buffer descriptor fits inside `body_len` and that their lengths sum
+/// to at most `body_len` before decoding.
+///
+/// Prevents a crafted batch from pointing many misaligned buffers at the same body slice to force
+/// Arrow's alignment copy to allocate far more than `max_batch_bytes`. We avoid checking
+/// `RecordBatch::get_array_memory_size()` afterward because zero-copy slices of a shared IPC body
+/// count the full backing buffer capacity once per slice.
+fn validate_ipc_buffers(
+    rb: arrow_ipc::RecordBatch<'_>,
+    body_len: usize,
+) -> Result<(), IngestError> {
+    let Some(buffers) = rb.buffers() else {
+        return Ok(());
+    };
+    let mut total_len: usize = 0;
+    for buf in buffers.iter() {
+        let offset = usize::try_from(buf.offset()).map_err(|_| {
+            IngestError::InvalidRequest("IPC buffer has negative or overflowing offset".to_owned())
+        })?;
+        let length = usize::try_from(buf.length()).map_err(|_| {
+            IngestError::InvalidRequest("IPC buffer has negative or overflowing length".to_owned())
+        })?;
+        if offset.checked_add(length).is_none_or(|end| end > body_len) {
+            return Err(IngestError::InvalidRequest(
+                "IPC buffer range exceeds frame data_body length".to_owned(),
+            ));
+        }
+        total_len = total_len.saturating_add(length);
+        if total_len > body_len {
+            return Err(IngestError::InvalidRequest(
+                "IPC buffer lengths exceed frame data_body length".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn resolve_tenant(
@@ -1020,5 +1074,92 @@ mod tests {
             resolve_tenant(Some(&desc("tenant-b")), Some(DEFAULT_TENANT_ID)),
             Err(IngestError::InvalidRequest(_))
         ));
+    }
+
+    #[test]
+    fn decoder_rejects_unexpected_columns_and_overlapping_ipc_buffers() {
+        let cfg = SchemaConfig::default();
+        let base = hot_variant_schema(&cfg);
+        let mut extra_fields: Vec<arrow_schema::Field> =
+            base.fields().iter().map(|f| f.as_ref().clone()).collect();
+        extra_fields.push(arrow_schema::Field::new(
+            "extra_col",
+            DataType::Int64,
+            false,
+        ));
+        let extended = Schema::new_with_metadata(extra_fields, base.metadata().clone());
+        let mut dict_tracker = DictionaryTracker::new(false);
+        let extended_frame = FlightData::from(
+            IpcDataGenerator::default().schema_to_bytes_with_dictionary_tracker(
+                &extended,
+                &mut dict_tracker,
+                &IpcWriteOptions::default(),
+            ),
+        );
+        assert!(matches!(
+            decode_canonical_flight_data(&[extended_frame], DEFAULT_MAX_CANONICAL_BATCH_BYTES),
+            Err(IngestError::InvalidRequest(_))
+        ));
+
+        // Custom canonical hot-label sets remain accepted when no expected schema is pinned.
+        let custom_cfg = SchemaConfig::new(["job"]).unwrap();
+        let custom_batch = sample_canonical_batch(&custom_cfg, 2);
+        let custom_frames = encode_canonical_flight_data("tenant-a", &custom_batch).unwrap();
+        assert_eq!(
+            decode_canonical_flight_data(&custom_frames, DEFAULT_MAX_CANONICAL_BATCH_BYTES)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Aliasing multiple misaligned buffer descriptors onto the largest body slice must fail
+        // before decoding when summed buffer lengths exceed `data_body.len()`.
+        let batch = sample_canonical_batch(&cfg, 10);
+        let mut frames = encode_canonical_flight_data("tenant-a", &batch).unwrap();
+        let body_len = frames[1].data_body.len();
+        let mut header = frames[1].data_header.to_vec();
+        let (largest_offset, largest_len, buf_bytes) = {
+            let msg = arrow_ipc::root_as_message(&header).unwrap();
+            let rb = msg.header_as_record_batch().unwrap();
+            let raw: Vec<u8> = rb.buffers().unwrap().iter().flat_map(|b| b.0).collect();
+            let largest = rb
+                .buffers()
+                .unwrap()
+                .iter()
+                .max_by_key(|b| b.length())
+                .unwrap();
+            (largest.offset(), largest.length(), raw)
+        };
+        let vec_start = header
+            .windows(buf_bytes.len())
+            .position(|w| w == buf_bytes.as_slice())
+            .expect("buffers vector bytes must appear contiguously in IPC header");
+        assert!(largest_len > 2);
+        let mut aliased = [0u8; 16];
+        aliased[..8].copy_from_slice(&(largest_offset + 1).to_le_bytes());
+        aliased[8..].copy_from_slice(&(largest_len - 1).to_le_bytes());
+        let mut rewritten = 0usize;
+        for chunk in header[vec_start..vec_start + buf_bytes.len()]
+            .as_chunks_mut::<16>()
+            .0
+        {
+            *chunk = aliased;
+            rewritten += 1;
+            if rewritten * (largest_len as usize - 1) > body_len {
+                break;
+            }
+        }
+        assert!(
+            rewritten * (largest_len as usize - 1) > body_len,
+            "expected rewritten buffer sum to exceed body_len={body_len}"
+        );
+        frames[1].data_header = header.into();
+        let err =
+            decode_canonical_flight_data(&frames, DEFAULT_MAX_CANONICAL_BATCH_BYTES).unwrap_err();
+        assert!(matches!(err, IngestError::InvalidRequest(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("exceed"),
+            "expected buffer-length error, got {err}"
+        );
     }
 }
