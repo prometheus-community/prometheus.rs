@@ -30,9 +30,9 @@ use arrow_array::types::{
     Float64Type, Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type,
 };
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, Float64Array, Int64Array,
-    RecordBatch, StringArray, StringViewArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
-    UInt32Array,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray, Float64Array,
+    Int64Array, RecordBatch, StringArray, StringViewArray, TimestampNanosecondArray, UInt8Array,
+    UInt16Array, UInt32Array,
 };
 use arrow_schema::{DataType, Field, TimeUnit};
 use prometheus_schema::{COL_NAME, ChunkBatchBuilder, STALE_NAN, Sample};
@@ -794,36 +794,106 @@ impl<'a> StringColAccessor<'a> {
     }
 }
 
+/// Zero-allocation integer lookup over Arrow `Int64` or `Dictionary<U8|U16|U32, Int64>`.
+enum Int64ColAccessor<'a> {
+    Plain(&'a Int64Array),
+    DictU8(&'a DictionaryArray<UInt8Type>, &'a Int64Array),
+    DictU16(&'a DictionaryArray<UInt16Type>, &'a Int64Array),
+    DictU32(&'a DictionaryArray<UInt32Type>, &'a Int64Array),
+}
+
+impl<'a> Int64ColAccessor<'a> {
+    fn try_new(col_name: &str, array: &'a ArrayRef) -> Result<Self, IngestError> {
+        match array.data_type() {
+            DataType::Int64 => Ok(Self::Plain(array.as_primitive::<Int64Type>())),
+            DataType::Dictionary(k, v) if matches!(v.as_ref(), DataType::Int64) => match k.as_ref()
+            {
+                DataType::UInt8 => {
+                    let d = array.as_dictionary::<UInt8Type>();
+                    Ok(Self::DictU8(d, d.values().as_primitive::<Int64Type>()))
+                }
+                DataType::UInt16 => {
+                    let d = array.as_dictionary::<UInt16Type>();
+                    Ok(Self::DictU16(d, d.values().as_primitive::<Int64Type>()))
+                }
+                DataType::UInt32 => {
+                    let d = array.as_dictionary::<UInt32Type>();
+                    Ok(Self::DictU32(d, d.values().as_primitive::<Int64Type>()))
+                }
+                other => Err(IngestError::InvalidRequest(format!(
+                    "unsupported int dictionary key type for column {col_name:?}: {other:?}"
+                ))),
+            },
+            other => Err(IngestError::InvalidRequest(format!(
+                "expected Int64 or Int64 dictionary column for {col_name:?}, got {other:?}"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn get(&self, row: usize) -> Option<i64> {
+        match self {
+            Self::Plain(arr) => arr.is_valid(row).then(|| arr.value(row)),
+            Self::DictU8(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+            Self::DictU16(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+            Self::DictU32(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+        }
+    }
+
+    #[inline]
+    fn eq_valid_rows(&self, a: usize, b: usize) -> bool {
+        match (self.get(a), self.get(b)) {
+            (Some(va), Some(vb)) => va == vb,
+            _ => false,
+        }
+    }
+}
+
 /// Optional binary column accessor used to compare `ATTR_TYPE_BYTES` rows in quasi-delta decoding.
 enum BinaryColAccessor<'a> {
     Binary(&'a BinaryArray),
+    BinaryView(&'a BinaryViewArray),
     DictU8(&'a DictionaryArray<UInt8Type>, &'a BinaryArray),
     DictU16(&'a DictionaryArray<UInt16Type>, &'a BinaryArray),
     DictU32(&'a DictionaryArray<UInt32Type>, &'a BinaryArray),
 }
 
 impl<'a> BinaryColAccessor<'a> {
-    fn try_from_array(array: &'a ArrayRef) -> Option<Self> {
+    fn try_new(col_name: &str, array: &'a ArrayRef) -> Result<Self, IngestError> {
         match array.data_type() {
-            DataType::Binary => Some(Self::Binary(array.as_binary::<i32>())),
+            DataType::Binary => Ok(Self::Binary(array.as_binary::<i32>())),
+            DataType::BinaryView => Ok(Self::BinaryView(array.as_binary_view())),
             DataType::Dictionary(k, v) if matches!(v.as_ref(), DataType::Binary) => {
                 match k.as_ref() {
                     DataType::UInt8 => {
                         let d = array.as_dictionary::<UInt8Type>();
-                        Some(Self::DictU8(d, d.values().as_binary::<i32>()))
+                        Ok(Self::DictU8(d, d.values().as_binary::<i32>()))
                     }
                     DataType::UInt16 => {
                         let d = array.as_dictionary::<UInt16Type>();
-                        Some(Self::DictU16(d, d.values().as_binary::<i32>()))
+                        Ok(Self::DictU16(d, d.values().as_binary::<i32>()))
                     }
                     DataType::UInt32 => {
                         let d = array.as_dictionary::<UInt32Type>();
-                        Some(Self::DictU32(d, d.values().as_binary::<i32>()))
+                        Ok(Self::DictU32(d, d.values().as_binary::<i32>()))
                     }
-                    _ => None,
+                    other => Err(IngestError::InvalidRequest(format!(
+                        "unsupported binary dictionary key type for column {col_name:?}: {other:?}"
+                    ))),
                 }
             }
-            _ => None,
+            other => Err(IngestError::InvalidRequest(format!(
+                "expected Binary, BinaryView, or Binary dictionary column for {col_name:?}, got {other:?}"
+            ))),
         }
     }
 
@@ -831,6 +901,9 @@ impl<'a> BinaryColAccessor<'a> {
     fn eq_valid_rows(&self, a: usize, b: usize) -> bool {
         match self {
             Self::Binary(arr) => arr.is_valid(a) && arr.is_valid(b) && arr.value(a) == arr.value(b),
+            Self::BinaryView(arr) => {
+                arr.is_valid(a) && arr.is_valid(b) && arr.value(a) == arr.value(b)
+            }
             Self::DictU8(d, vals) => {
                 if !d.is_valid(a) || !d.is_valid(b) {
                     return false;
@@ -864,6 +937,87 @@ impl<'a> BinaryColAccessor<'a> {
                 }
                 vals.is_valid(ka) && vals.is_valid(kb) && vals.value(ka) == vals.value(kb)
             }
+        }
+    }
+}
+
+/// Accessor for attribute `parent_id` columns supporting primitive `UInt16`/`UInt32` and
+/// OTAP's `Dictionary<UInt8|UInt16, UInt16|UInt32>` columns.
+enum ParentIdCol<'a> {
+    U16(&'a UInt16Array),
+    U32(&'a UInt32Array),
+    DictU8U16(&'a DictionaryArray<UInt8Type>, &'a UInt16Array),
+    DictU16U16(&'a DictionaryArray<UInt16Type>, &'a UInt16Array),
+    DictU8U32(&'a DictionaryArray<UInt8Type>, &'a UInt32Array),
+    DictU16U32(&'a DictionaryArray<UInt16Type>, &'a UInt32Array),
+}
+
+impl<'a> ParentIdCol<'a> {
+    fn try_new(col_name: &str, array: &'a ArrayRef) -> Result<Self, IngestError> {
+        match array.data_type() {
+            DataType::UInt16 => Ok(Self::U16(array.as_primitive::<UInt16Type>())),
+            DataType::UInt32 => Ok(Self::U32(array.as_primitive::<UInt32Type>())),
+            DataType::Dictionary(k, v) => match (k.as_ref(), v.as_ref()) {
+                (DataType::UInt8, DataType::UInt16) => {
+                    let d = array.as_dictionary::<UInt8Type>();
+                    Ok(Self::DictU8U16(d, d.values().as_primitive::<UInt16Type>()))
+                }
+                (DataType::UInt16, DataType::UInt16) => {
+                    let d = array.as_dictionary::<UInt16Type>();
+                    Ok(Self::DictU16U16(d, d.values().as_primitive::<UInt16Type>()))
+                }
+                (DataType::UInt8, DataType::UInt32) => {
+                    let d = array.as_dictionary::<UInt8Type>();
+                    Ok(Self::DictU8U32(d, d.values().as_primitive::<UInt32Type>()))
+                }
+                (DataType::UInt16, DataType::UInt32) => {
+                    let d = array.as_dictionary::<UInt16Type>();
+                    Ok(Self::DictU16U32(d, d.values().as_primitive::<UInt32Type>()))
+                }
+                other => Err(IngestError::InvalidRequest(format!(
+                    "unsupported dictionary type for ID column {col_name:?}: {other:?}"
+                ))),
+            },
+            other => Err(IngestError::InvalidRequest(format!(
+                "expected UInt16, UInt32, or UInt16/UInt32 dictionary for ID column {col_name:?}, got {other:?}"
+            ))),
+        }
+    }
+
+    #[inline]
+    const fn is_u16(&self) -> bool {
+        matches!(
+            self,
+            Self::U16(_) | Self::DictU8U16(..) | Self::DictU16U16(..)
+        )
+    }
+
+    #[inline]
+    const fn is_primitive(&self) -> bool {
+        matches!(self, Self::U16(_) | Self::U32(_))
+    }
+
+    #[inline]
+    fn get_raw(&self, row: usize) -> Option<u32> {
+        match self {
+            Self::U16(a) => a.is_valid(row).then(|| u32::from(a.value(row))),
+            Self::U32(a) => a.is_valid(row).then(|| a.value(row)),
+            Self::DictU8U16(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| u32::from(vals.value(idx)))
+            })?,
+            Self::DictU16U16(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| u32::from(vals.value(idx)))
+            })?,
+            Self::DictU8U32(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+            Self::DictU16U32(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
         }
     }
 }
@@ -1246,11 +1400,12 @@ impl<'a> LabelVal<'a> {
 struct AttrTable<'a> {
     parent_id_field: &'a Field,
     parent_id_arr: &'a ArrayRef,
+    parent_id_col: ParentIdCol<'a>,
     encoding: AttrParentEncoding,
     key: StringColAccessor<'a>,
     attr_type: &'a UInt8Array,
     str_col: Option<StringColAccessor<'a>>,
-    int_col: Option<&'a Int64Array>,
+    int_col: Option<Int64ColAccessor<'a>>,
     double_col: Option<&'a Float64Array>,
     bool_col: Option<&'a BooleanArray>,
     bytes_col: Option<BinaryColAccessor<'a>>,
@@ -1264,16 +1419,7 @@ impl<'a> AttrTable<'a> {
             IngestError::InvalidRequest("attributes table missing parent_id".to_owned())
         })?;
         let parent_id_arr = batch.column(pid_idx);
-        if !matches!(
-            parent_id_arr.data_type(),
-            DataType::UInt16 | DataType::UInt32
-        ) {
-            return Err(IngestError::InvalidRequest(format!(
-                "expected UInt16 or UInt32 for ID column {:?}, got {:?}",
-                pid_field.name(),
-                parent_id_arr.data_type()
-            )));
-        }
+        let parent_id_col = ParentIdCol::try_new(pid_field.name(), parent_id_arr)?;
         let encoding = parse_attr_parent_encoding(pid_field)?;
 
         let (key_idx, _) = schema.column_with_name("key").ok_or_else(|| {
@@ -1299,20 +1445,40 @@ impl<'a> AttrTable<'a> {
             .transpose()?;
         let int_col = schema
             .column_with_name("int")
-            .and_then(|(i, _)| batch.column(i).as_primitive_opt::<Int64Type>());
+            .map(|(i, _)| Int64ColAccessor::try_new("int", batch.column(i)))
+            .transpose()?;
         let double_col = schema
             .column_with_name("double")
-            .and_then(|(i, _)| batch.column(i).as_primitive_opt::<Float64Type>());
+            .map(|(i, _)| {
+                batch
+                    .column(i)
+                    .as_primitive_opt::<Float64Type>()
+                    .ok_or_else(|| {
+                        IngestError::InvalidRequest(
+                            "attributes table column `double` must be Float64".to_owned(),
+                        )
+                    })
+            })
+            .transpose()?;
         let bool_col = schema
             .column_with_name("bool")
-            .and_then(|(i, _)| batch.column(i).as_boolean_opt());
+            .map(|(i, _)| {
+                batch.column(i).as_boolean_opt().ok_or_else(|| {
+                    IngestError::InvalidRequest(
+                        "attributes table column `bool` must be Boolean".to_owned(),
+                    )
+                })
+            })
+            .transpose()?;
         let bytes_col = schema
             .column_with_name("bytes")
-            .and_then(|(i, _)| BinaryColAccessor::try_from_array(batch.column(i)));
+            .map(|(i, _)| BinaryColAccessor::try_new("bytes", batch.column(i)))
+            .transpose()?;
 
         Ok(Self {
             parent_id_field: pid_field,
             parent_id_arr,
+            parent_id_col,
             encoding,
             key,
             attr_type,
@@ -1337,9 +1503,7 @@ impl<'a> AttrTable<'a> {
         }
         match ta {
             ATTR_TYPE_STR => self.str_col.as_ref().is_some_and(|c| c.eq_valid_rows(a, b)),
-            ATTR_TYPE_INT => self
-                .int_col
-                .is_some_and(|c| c.is_valid(a) && c.is_valid(b) && c.value(a) == c.value(b)),
+            ATTR_TYPE_INT => self.int_col.as_ref().is_some_and(|c| c.eq_valid_rows(a, b)),
             ATTR_TYPE_DOUBLE => self
                 .double_col
                 .is_some_and(|c| c.is_valid(a) && c.is_valid(b) && c.value(a) == c.value(b)),
@@ -1372,12 +1536,9 @@ impl<'a> AttrTable<'a> {
                 LabelVal::Borrowed(s)
             }
             ATTR_TYPE_INT => {
-                let c = self.int_col?;
-                if !c.is_valid(row) {
-                    return None;
-                }
+                let v = self.int_col.as_ref()?.get(row)?;
                 let start = fmt_buf.len();
-                let _ = write!(fmt_buf, "{}", c.value(row));
+                let _ = write!(fmt_buf, "{v}");
                 LabelVal::Arena(start, fmt_buf.len())
             }
             ATTR_TYPE_DOUBLE => {
@@ -1417,13 +1578,7 @@ impl<'a> AttrTable<'a> {
                 }
                 Cow::Borrowed(s)
             }
-            ATTR_TYPE_INT => {
-                let c = self.int_col?;
-                if !c.is_valid(row) {
-                    return None;
-                }
-                Cow::Owned(c.value(row).to_string())
-            }
+            ATTR_TYPE_INT => Cow::Owned(self.int_col.as_ref()?.get(row)?.to_string()),
             ATTR_TYPE_DOUBLE => {
                 let c = self.double_col?;
                 if !c.is_valid(row) {
@@ -1453,80 +1608,44 @@ impl<'a> AttrTable<'a> {
         out.clear();
         out.reserve(self.num_rows);
 
-        match self.encoding {
-            AttrParentEncoding::Plain => {
-                let mut reader = IdReader::try_new_with_encoding(
-                    self.parent_id_field,
-                    self.parent_id_arr,
-                    IdEncoding::Plain,
-                )?;
-                for row in 0..self.num_rows {
-                    let pid = reader.next_required(row, "parent_id")?;
-                    out.push((u64::from(pid) << 32) | (row as u64));
-                }
+        let is_u16 = self.parent_id_col.is_u16();
+        let wrap_add = |acc: u32, raw: u32| -> u32 {
+            if is_u16 {
+                u32::from((acc as u16).wrapping_add(raw as u16))
+            } else {
+                acc.wrapping_add(raw)
             }
-            AttrParentEncoding::Delta => {
-                let mut reader = IdReader::try_new_with_encoding(
-                    self.parent_id_field,
-                    self.parent_id_arr,
-                    IdEncoding::Delta,
-                )?;
-                for row in 0..self.num_rows {
-                    let pid = reader.next_required(row, "parent_id")?;
-                    out.push((u64::from(pid) << 32) | (row as u64));
-                }
-            }
-            AttrParentEncoding::QuasiDelta => match self.parent_id_arr.data_type() {
-                DataType::UInt16 => {
-                    let arr = self.parent_id_arr.as_primitive::<UInt16Type>();
-                    let mut prev: u16 = 0;
-                    for row in 0..self.num_rows {
-                        if arr.is_null(row) {
-                            return Err(IngestError::InvalidRequest(format!(
-                                "unexpected null in ID column \"parent_id\" at row {row}"
-                            )));
-                        }
-                        let raw = arr.value(row);
-                        let pid = if row > 0 && self.same_attr_row(row - 1, row) {
-                            prev.wrapping_add(raw)
-                        } else {
-                            raw
-                        };
-                        prev = pid;
-                        out.push((u64::from(pid) << 32) | (row as u64));
+        };
+
+        let mut prev = 0u32;
+        for row in 0..self.num_rows {
+            let raw = self.parent_id_col.get_raw(row).ok_or_else(|| {
+                IngestError::InvalidRequest(format!(
+                    "unexpected null in ID column \"parent_id\" at row {row}"
+                ))
+            })?;
+            let pid = match self.encoding {
+                AttrParentEncoding::Plain => raw,
+                AttrParentEncoding::Delta => wrap_add(prev, raw),
+                AttrParentEncoding::QuasiDelta => {
+                    if row > 0 && self.same_attr_row(row - 1, row) {
+                        wrap_add(prev, raw)
+                    } else {
+                        raw
                     }
                 }
-                DataType::UInt32 => {
-                    let arr = self.parent_id_arr.as_primitive::<UInt32Type>();
-                    let mut prev: u32 = 0;
-                    for row in 0..self.num_rows {
-                        if arr.is_null(row) {
-                            return Err(IngestError::InvalidRequest(format!(
-                                "unexpected null in ID column \"parent_id\" at row {row}"
-                            )));
-                        }
-                        let raw = arr.value(row);
-                        let pid = if row > 0 && self.same_attr_row(row - 1, row) {
-                            prev.wrapping_add(raw)
-                        } else {
-                            raw
-                        };
-                        prev = pid;
-                        out.push((u64::from(pid) << 32) | (row as u64));
-                    }
-                }
-                other => {
-                    return Err(IngestError::InvalidRequest(format!(
-                        "expected UInt16 or UInt32 for ID column \"parent_id\", got {other:?}"
-                    )));
-                }
-            },
+            };
+            prev = pid;
+            out.push((u64::from(pid) << 32) | (row as u64));
         }
         Ok(())
     }
 
-    /// Returns a sequential `IdReader` when `parent_id` is plain or delta encoded (not quasi-delta).
+    /// Returns a sequential `IdReader` when `parent_id` is a primitive plain or delta column.
     fn plain_or_delta_pid_reader(&self) -> Result<Option<IdReader<'a>>, IngestError> {
+        if !self.parent_id_col.is_primitive() {
+            return Ok(None);
+        }
         let enc = match self.encoding {
             AttrParentEncoding::Plain => IdEncoding::Plain,
             AttrParentEncoding::Delta => IdEncoding::Delta,
