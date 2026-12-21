@@ -154,6 +154,7 @@ async fn rw2_write_handler(
             resp
         }
         Err(err) => {
+            log_router_failure("rw2", tenant_id, &err);
             let status = StatusCode::from_u16(err.http_status_code())
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let written = match &err {
@@ -220,6 +221,21 @@ fn extract_grpc_tenant<'a>(
     validate_tenant_value(raw).map_err(Status::invalid_argument)
 }
 
+fn log_router_failure(protocol: &str, tenant_id: &str, err: &RouterError) {
+    if let RouterError::PartialFailure {
+        written_samples,
+        failures,
+    } = err
+    {
+        for failure in failures {
+            eprintln!(
+                "prom-router {protocol} shard forward failed: tenant={tenant_id} peer={} endpoint={} written_samples={written_samples} err={}",
+                failure.peer_id, failure.endpoint, failure.error
+            );
+        }
+    }
+}
+
 fn attach_rw2_headers(headers: &mut HeaderMap, rw2: Rw2ResponseHeaders) {
     for (name, val) in rw2.header_pairs() {
         if let (Ok(hn), Ok(hv)) = (
@@ -258,7 +274,10 @@ impl OtapBatchSink for RouterOtapSink {
                 .route_batch(&self.tenant_id, &batch.batch)
                 .await
                 .map(|_| ())
-                .map_err(|err| err.into_ingest_error())
+                .map_err(|err| {
+                    log_router_failure("otap", &self.tenant_id, &err);
+                    err.into_ingest_error()
+                })
         })
     }
 }
