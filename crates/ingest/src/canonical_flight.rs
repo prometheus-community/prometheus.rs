@@ -1,0 +1,896 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Arrow Flight `do_put` framing and server/client helpers for canonical `chunk_hot_variant_v1`
+//! batches.
+//!
+//! Used for internal distributed hops such as `prom-router` -> `prom-ingester` so incoming RW 2.0
+//! and OTAP payloads are normalized once at the edge and forwarded as compact, pre-sorted
+//! `chunk_hot_variant_v1` Arrow batches carrying `tenant_id`.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StructArray};
+use arrow_buffer::{OffsetBuffer, ScalarBuffer};
+use arrow_flight::flight_descriptor::DescriptorType;
+use arrow_flight::flight_service_client::FlightServiceClient;
+use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
+use arrow_flight::{
+    Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
+    HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
+};
+use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
+use arrow_schema::{DataType, Schema, SchemaRef};
+use futures_util::{Stream, StreamExt};
+use prometheus_schema::{COL_SAMPLES, SchemaConfig, hot_variant_schema, validate_schema};
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Request, Response, Status, Streaming};
+
+use crate::decompress::DEFAULT_MAX_BODY_BYTES;
+use crate::error::IngestError;
+
+/// `FlightDescriptor::path[0]` marker identifying canonical `chunk_hot_variant_v1` streams.
+pub const CANONICAL_FLIGHT_PATH: &str = "prometheus.chunk_hot_variant_v1";
+
+/// HTTP and gRPC metadata header name carrying the tenant identifier.
+pub const TENANT_HEADER: &str = "x-scope-orgid";
+
+/// Fallback tenant identifier used when neither descriptor path nor request metadata supplies one.
+pub const DEFAULT_TENANT_ID: &str = "anonymous";
+
+/// Default maximum total IPC payload bytes accepted for a single canonical Flight batch (32 MiB).
+pub const DEFAULT_MAX_CANONICAL_BATCH_BYTES: usize = DEFAULT_MAX_BODY_BYTES;
+
+/// Validated canonical `chunk_hot_variant_v1` Arrow batch received over Arrow Flight.
+#[derive(Clone, Debug)]
+pub struct CanonicalBatch {
+    /// Tenant owning the series in `batch`.
+    pub tenant_id: String,
+    /// Canonical `chunk_hot_variant_v1` Arrow `RecordBatch`.
+    pub batch: RecordBatch,
+    /// Number of float64 samples contained in `batch`.
+    pub sample_count: u64,
+}
+
+/// Caller-supplied async sink receiving canonical `chunk_hot_variant_v1` batches from Arrow Flight.
+pub trait CanonicalBatchSink: Send + Sync + 'static {
+    /// Handles a validated [`CanonicalBatch`] and returns the number of written samples to report
+    /// in the Arrow Flight `PutResult` acknowledgment.
+    fn ingest(
+        &self,
+        batch: CanonicalBatch,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>>;
+}
+
+/// Counts total samples across all chunk rows in a validated `chunk_hot_variant_v1` batch in O(1).
+pub fn count_batch_samples(batch: &RecordBatch) -> Result<u64, IngestError> {
+    let samples = batch
+        .column_by_name(COL_SAMPLES)
+        .ok_or_else(|| {
+            IngestError::InvalidRequest(format!("batch missing `{COL_SAMPLES}` column"))
+        })?
+        .as_list_opt::<i32>()
+        .ok_or_else(|| {
+            IngestError::InvalidRequest(format!("`{COL_SAMPLES}` column must be a ListArray"))
+        })?;
+    if samples.is_empty() {
+        return Ok(0);
+    }
+    let offsets = samples.value_offsets();
+    let first = offsets[0];
+    let last = offsets[samples.len()];
+    if first < 0 || last < first {
+        return Err(IngestError::InvalidRequest(
+            "invalid negative or decreasing offsets in `samples` column".to_owned(),
+        ));
+    }
+    Ok((last - first) as u64)
+}
+
+/// Compacts sliced `Utf8View`, `BinaryView`, and `List` buffers inside `batch` so Arrow IPC
+/// encoding transmits only the rows retained in `batch` instead of unreferenced parent buffers.
+///
+/// Slicing a [`RecordBatch`] keeps zero-copy `Arc` references to the original variadic string/byte
+/// buffers and `ListArray` child arrays. Call this before encoding a shard slice for network
+/// forwarding.
+pub fn compact_record_batch(batch: &RecordBatch) -> Result<RecordBatch, IngestError> {
+    let cols = batch
+        .columns()
+        .iter()
+        .map(compact_array)
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(batch.schema(), cols).map_err(|e| IngestError::Schema(e.into()))
+}
+
+fn compact_array(arr: &ArrayRef) -> Result<ArrayRef, IngestError> {
+    match arr.data_type() {
+        DataType::Utf8View => Ok(Arc::new(arr.as_string_view().gc())),
+        DataType::BinaryView => Ok(Arc::new(arr.as_binary_view().gc())),
+        DataType::Struct(fields) => {
+            let s = arr.as_struct();
+            let children = s
+                .columns()
+                .iter()
+                .map(compact_array)
+                .collect::<Result<Vec<_>, _>>()?;
+            let compacted = StructArray::try_new(fields.clone(), children, s.nulls().cloned())
+                .map_err(|e| IngestError::Schema(e.into()))?;
+            Ok(Arc::new(compacted))
+        }
+        DataType::List(field) => {
+            let list = arr.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[list.len()] as usize;
+            let values = if first > 0 || last < list.values().len() {
+                let sliced = list.values().slice(first, last.saturating_sub(first));
+                compact_array(&sliced)?
+            } else {
+                compact_array(list.values())?
+            };
+            let shifted: Vec<i32> = if first > 0 {
+                offsets.iter().map(|&o| o - offsets[0]).collect()
+            } else {
+                offsets.to_vec()
+            };
+            let compacted = ListArray::try_new(
+                Arc::clone(field),
+                OffsetBuffer::new(ScalarBuffer::from(shifted)),
+                values,
+                list.nulls().cloned(),
+            )
+            .map_err(|e| IngestError::Schema(e.into()))?;
+            Ok(Arc::new(compacted))
+        }
+        _ => Ok(Arc::clone(arr)),
+    }
+}
+
+/// Encodes a validated canonical `chunk_hot_variant_v1` [`RecordBatch`] into Arrow Flight
+/// `FlightData` messages tagged with `tenant_id`.
+pub fn encode_canonical_flight_data(
+    tenant_id: &str,
+    batch: &RecordBatch,
+) -> Result<Vec<FlightData>, IngestError> {
+    if tenant_id.is_empty() {
+        return Err(IngestError::InvalidRequest(
+            "tenant_id must not be empty".to_owned(),
+        ));
+    }
+    validate_schema(batch.schema().as_ref())?;
+
+    let write_options = IpcWriteOptions::default();
+    let generator = IpcDataGenerator::default();
+    let mut dict_tracker = DictionaryTracker::new(false);
+
+    let schema_ipc = generator.schema_to_bytes_with_dictionary_tracker(
+        batch.schema().as_ref(),
+        &mut dict_tracker,
+        &write_options,
+    );
+    let mut schema_flight = FlightData::from(schema_ipc);
+    schema_flight.flight_descriptor = Some(FlightDescriptor {
+        r#type: DescriptorType::Path as i32,
+        cmd: Vec::new().into(),
+        path: vec![CANONICAL_FLIGHT_PATH.to_owned(), tenant_id.to_owned()],
+    });
+
+    let mut write_context = IpcWriteContext::default();
+    let (encoded_dicts, encoded_batch) = generator
+        .encode(batch, &mut dict_tracker, &write_options, &mut write_context)
+        .map_err(|e| IngestError::Schema(e.into()))?;
+
+    let mut out = Vec::with_capacity(2 + encoded_dicts.len());
+    out.push(schema_flight);
+    for dict in encoded_dicts {
+        out.push(FlightData::from(dict));
+    }
+    out.push(FlightData::from(encoded_batch));
+    Ok(out)
+}
+
+/// Decodes a sequence of canonical `chunk_hot_variant_v1` `FlightData` messages into validated
+/// [`CanonicalBatch`]es.
+pub fn decode_canonical_flight_data(
+    messages: &[FlightData],
+    max_batch_bytes: usize,
+) -> Result<Vec<CanonicalBatch>, IngestError> {
+    let mut decoder = CanonicalStreamDecoder::new(max_batch_bytes, None, None);
+    let mut out = Vec::new();
+    for msg in messages {
+        if let Some(batch) = decoder.push_frame(msg)? {
+            out.push(batch);
+        }
+    }
+    Ok(out)
+}
+
+/// Connects a [`FlightServiceClient`] to `endpoint` (for example `"http://127.0.0.1:9095"`).
+pub async fn connect_canonical_client(
+    endpoint: impl Into<String>,
+) -> Result<FlightServiceClient<Channel>, IngestError> {
+    let channel = Endpoint::from_shared(endpoint.into())
+        .map_err(|e| IngestError::InvalidConfig(format!("invalid Flight endpoint: {e}")))?
+        .connect()
+        .await
+        .map_err(|e| IngestError::Unavailable(format!("failed to connect Flight endpoint: {e}")))?;
+    Ok(FlightServiceClient::new(channel))
+}
+
+/// Sends a canonical `chunk_hot_variant_v1` [`RecordBatch`] to a remote Arrow Flight `do_put`
+/// endpoint (such as `prom-ingester`) and returns the acknowledged written sample count.
+pub async fn send_canonical_batch(
+    client: &mut FlightServiceClient<Channel>,
+    tenant_id: &str,
+    batch: &RecordBatch,
+) -> Result<u64, IngestError> {
+    let frames = encode_canonical_flight_data(tenant_id, batch)?;
+    let mut request = Request::new(futures_util::stream::iter(frames));
+    if let Ok(val) = tenant_id.parse() {
+        request.metadata_mut().insert(TENANT_HEADER, val);
+    }
+
+    let response = client
+        .do_put(request)
+        .await
+        .map_err(ingest_error_from_status)?;
+    let mut acks = response.into_inner();
+    let mut total_written = 0u64;
+    while let Some(ack) = acks.message().await.map_err(ingest_error_from_status)? {
+        if ack.app_metadata.len() == 8 {
+            let bytes: [u8; 8] = ack.app_metadata.as_ref().try_into().expect("checked len 8");
+            total_written = total_written.saturating_add(u64::from_le_bytes(bytes));
+        }
+    }
+    Ok(total_written)
+}
+
+fn ingest_error_from_status(status: Status) -> IngestError {
+    match status.code() {
+        tonic::Code::ResourceExhausted => IngestError::RateLimited(status.message().to_owned()),
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded => {
+            IngestError::Unavailable(status.message().to_owned())
+        }
+        tonic::Code::InvalidArgument => IngestError::InvalidRequest(status.message().to_owned()),
+        _ => IngestError::Unavailable(format!("{}: {}", status.code(), status.message())),
+    }
+}
+
+/// Stateful incremental Arrow IPC decoder for a single canonical Flight `do_put` stream.
+struct CanonicalStreamDecoder {
+    max_batch_bytes: usize,
+    expected_schema: Option<SchemaRef>,
+    fallback_tenant: String,
+    active_tenant: Option<String>,
+    active_schema: Option<SchemaRef>,
+    dictionaries_by_id: HashMap<i64, ArrayRef>,
+    buffered_bytes: usize,
+}
+
+impl CanonicalStreamDecoder {
+    fn new(
+        max_batch_bytes: usize,
+        expected_schema: Option<SchemaRef>,
+        header_tenant: Option<String>,
+    ) -> Self {
+        let fallback_tenant = header_tenant
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| DEFAULT_TENANT_ID.to_owned());
+        Self {
+            max_batch_bytes,
+            expected_schema,
+            fallback_tenant,
+            active_tenant: None,
+            active_schema: None,
+            dictionaries_by_id: HashMap::new(),
+            buffered_bytes: 0,
+        }
+    }
+
+    fn push_frame(&mut self, msg: &FlightData) -> Result<Option<CanonicalBatch>, IngestError> {
+        let frame_bytes = msg.data_header.len().saturating_add(msg.data_body.len());
+        self.buffered_bytes = self.buffered_bytes.saturating_add(frame_bytes);
+        if self.buffered_bytes > self.max_batch_bytes {
+            return Err(IngestError::PayloadTooLarge {
+                limit: self.max_batch_bytes,
+            });
+        }
+
+        if msg.data_header.is_empty() {
+            return Err(IngestError::InvalidRequest(
+                "FlightData frame has empty data_header".to_owned(),
+            ));
+        }
+
+        let message = arrow_ipc::root_as_message(&msg.data_header[..])
+            .map_err(|e| IngestError::InvalidRequest(format!("invalid IPC message header: {e}")))?;
+
+        match message.header_type() {
+            arrow_ipc::MessageHeader::Schema => {
+                let schema = Arc::new(Schema::try_from(msg).map_err(|e| {
+                    IngestError::InvalidRequest(format!("invalid Flight schema: {e}"))
+                })?);
+                validate_schema(schema.as_ref())?;
+                if let Some(expected) = &self.expected_schema
+                    && (schema.fields() != expected.fields()
+                        || schema.metadata() != expected.metadata())
+                {
+                    return Err(IngestError::InvalidRequest(
+                        "incoming canonical Flight schema does not match configured SchemaConfig"
+                            .to_owned(),
+                    ));
+                }
+                let tenant = resolve_tenant(msg.flight_descriptor.as_ref(), &self.fallback_tenant)?;
+                self.active_tenant = Some(tenant);
+                self.active_schema = Some(schema);
+                self.dictionaries_by_id.clear();
+                Ok(None)
+            }
+            arrow_ipc::MessageHeader::DictionaryBatch => {
+                let schema = self.active_schema.as_ref().ok_or_else(|| {
+                    IngestError::InvalidRequest(
+                        "received Flight DictionaryBatch before schema message".to_owned(),
+                    )
+                })?;
+                let dict_batch = message.header_as_dictionary_batch().ok_or_else(|| {
+                    IngestError::InvalidRequest("missing IPC dictionary batch header".to_owned())
+                })?;
+                if dict_batch.isDelta() {
+                    return Err(IngestError::InvalidRequest(
+                        "delta IPC dictionary batches are not supported".to_owned(),
+                    ));
+                }
+                if dict_batch.data().and_then(|d| d.compression()).is_some() {
+                    return Err(IngestError::InvalidRequest(
+                        "compressed IPC dictionary batches are not supported".to_owned(),
+                    ));
+                }
+                let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
+                arrow_ipc::reader::read_dictionary(
+                    &body,
+                    dict_batch,
+                    schema,
+                    &mut self.dictionaries_by_id,
+                    &message.version(),
+                )
+                .map_err(|e| {
+                    IngestError::InvalidRequest(format!("failed to decode IPC dictionary: {e}"))
+                })?;
+                Ok(None)
+            }
+            arrow_ipc::MessageHeader::RecordBatch => {
+                let schema = self.active_schema.as_ref().ok_or_else(|| {
+                    IngestError::InvalidRequest(
+                        "received Flight RecordBatch before schema message".to_owned(),
+                    )
+                })?;
+                let rb_header = message.header_as_record_batch().ok_or_else(|| {
+                    IngestError::InvalidRequest("missing IPC record batch header".to_owned())
+                })?;
+                if rb_header.compression().is_some() {
+                    return Err(IngestError::InvalidRequest(
+                        "compressed IPC record batches are not supported".to_owned(),
+                    ));
+                }
+                let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
+                let batch = arrow_ipc::reader::read_record_batch(
+                    &body,
+                    rb_header,
+                    Arc::clone(schema),
+                    &self.dictionaries_by_id,
+                    None,
+                    &message.version(),
+                )
+                .map_err(|e| {
+                    IngestError::InvalidRequest(format!("failed to decode IPC record batch: {e}"))
+                })?;
+                let sample_count = count_batch_samples(&batch)?;
+                let tenant_id = self
+                    .active_tenant
+                    .clone()
+                    .unwrap_or_else(|| self.fallback_tenant.clone());
+                // Reset per-batch byte accounting once the batch is materialized and handed off.
+                self.buffered_bytes = 0;
+                Ok(Some(CanonicalBatch {
+                    tenant_id,
+                    batch,
+                    sample_count,
+                }))
+            }
+            other => Err(IngestError::InvalidRequest(format!(
+                "unsupported IPC message type {other:?} in canonical Flight stream"
+            ))),
+        }
+    }
+}
+
+fn resolve_tenant(
+    descriptor: Option<&FlightDescriptor>,
+    fallback_tenant: &str,
+) -> Result<String, IngestError> {
+    let Some(desc) = descriptor else {
+        return Ok(fallback_tenant.to_owned());
+    };
+    if desc.path.is_empty() {
+        return Ok(fallback_tenant.to_owned());
+    }
+    if desc.path[0] != CANONICAL_FLIGHT_PATH {
+        return Err(IngestError::InvalidRequest(format!(
+            "unexpected FlightDescriptor.path[0] {:?}, expected {CANONICAL_FLIGHT_PATH:?}",
+            desc.path[0]
+        )));
+    }
+    if let Some(tenant) = desc.path.get(1) {
+        if tenant.is_empty() {
+            return Err(IngestError::InvalidRequest(
+                "FlightDescriptor tenant path segment must not be empty".to_owned(),
+            ));
+        }
+        return Ok(tenant.clone());
+    }
+    Ok(fallback_tenant.to_owned())
+}
+
+/// Tonic [`FlightService`] implementation accepting canonical `chunk_hot_variant_v1` batches via
+/// `do_put` and forwarding them to any [`CanonicalBatchSink`].
+pub struct CanonicalFlightService<S> {
+    sink: Arc<S>,
+    max_batch_bytes: usize,
+    expected_schema: Option<SchemaRef>,
+}
+
+impl<S: CanonicalBatchSink> CanonicalFlightService<S> {
+    /// Creates a new canonical Arrow Flight receiver backed by `sink`.
+    #[must_use]
+    pub fn new(sink: Arc<S>) -> Self {
+        Self {
+            sink,
+            max_batch_bytes: DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+            expected_schema: None,
+        }
+    }
+
+    /// Sets the maximum IPC payload bytes accepted per canonical batch.
+    pub fn with_max_batch_bytes(mut self, max_bytes: usize) -> Result<Self, IngestError> {
+        if max_bytes == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_batch_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        self.max_batch_bytes = max_bytes;
+        Ok(self)
+    }
+
+    /// Enforces that incoming batches match the exact Arrow schema derived from `config`.
+    #[must_use]
+    pub fn with_expected_schema(mut self, config: &SchemaConfig) -> Self {
+        self.expected_schema = Some(hot_variant_schema(config));
+        self
+    }
+
+    /// Wraps this service into a tonic [`FlightServiceServer`] with decoding limits aligned to
+    /// `max_batch_bytes`.
+    #[must_use]
+    pub fn into_server(self) -> FlightServiceServer<Self> {
+        let max_msg_bytes = self.max_batch_bytes;
+        FlightServiceServer::new(self).max_decoding_message_size(max_msg_bytes)
+    }
+}
+
+type BoxedStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+
+#[tonic::async_trait]
+impl<S: CanonicalBatchSink> FlightService for CanonicalFlightService<S> {
+    type HandshakeStream = BoxedStream<HandshakeResponse>;
+    type ListFlightsStream = BoxedStream<FlightInfo>;
+    type DoGetStream = BoxedStream<FlightData>;
+    type DoPutStream = BoxedStream<PutResult>;
+    type DoActionStream = BoxedStream<arrow_flight::Result>;
+    type ListActionsStream = BoxedStream<ActionType>;
+    type DoExchangeStream = BoxedStream<FlightData>;
+
+    async fn handshake(
+        &self,
+        _request: Request<Streaming<HandshakeRequest>>,
+    ) -> Result<Response<Self::HandshakeStream>, Status> {
+        Err(Status::unimplemented("handshake is not supported"))
+    }
+
+    async fn list_flights(
+        &self,
+        _request: Request<Criteria>,
+    ) -> Result<Response<Self::ListFlightsStream>, Status> {
+        Err(Status::unimplemented("list_flights is not supported"))
+    }
+
+    async fn get_flight_info(
+        &self,
+        _request: Request<FlightDescriptor>,
+    ) -> Result<Response<FlightInfo>, Status> {
+        Err(Status::unimplemented("get_flight_info is not supported"))
+    }
+
+    async fn poll_flight_info(
+        &self,
+        _request: Request<FlightDescriptor>,
+    ) -> Result<Response<PollInfo>, Status> {
+        Err(Status::unimplemented("poll_flight_info is not supported"))
+    }
+
+    async fn get_schema(
+        &self,
+        _request: Request<FlightDescriptor>,
+    ) -> Result<Response<SchemaResult>, Status> {
+        Err(Status::unimplemented("get_schema is not supported"))
+    }
+
+    async fn do_get(
+        &self,
+        _request: Request<Ticket>,
+    ) -> Result<Response<Self::DoGetStream>, Status> {
+        Err(Status::unimplemented("do_get is not supported"))
+    }
+
+    async fn do_put(
+        &self,
+        request: Request<Streaming<FlightData>>,
+    ) -> Result<Response<Self::DoPutStream>, Status> {
+        let header_tenant = request
+            .metadata()
+            .get(TENANT_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+
+        struct DoPutState<S> {
+            stream: Streaming<FlightData>,
+            decoder: CanonicalStreamDecoder,
+            sink: Arc<S>,
+            done: bool,
+        }
+
+        let state = DoPutState {
+            stream: request.into_inner(),
+            decoder: CanonicalStreamDecoder::new(
+                self.max_batch_bytes,
+                self.expected_schema.clone(),
+                header_tenant,
+            ),
+            sink: Arc::clone(&self.sink),
+            done: false,
+        };
+
+        let out_stream: Self::DoPutStream =
+            Box::pin(futures_util::stream::unfold(state, |mut st| async move {
+                if st.done {
+                    return None;
+                }
+                loop {
+                    match st.stream.next().await {
+                        Some(Err(status)) => {
+                            st.done = true;
+                            return Some((Err(status), st));
+                        }
+                        Some(Ok(msg)) => match st.decoder.push_frame(&msg) {
+                            Ok(Some(batch)) => match st.sink.ingest(batch).await {
+                                Ok(written) => {
+                                    return Some((
+                                        Ok(PutResult {
+                                            app_metadata: written.to_le_bytes().to_vec().into(),
+                                        }),
+                                        st,
+                                    ));
+                                }
+                                Err(e) => {
+                                    st.done = true;
+                                    return Some((Err(e.grpc_status()), st));
+                                }
+                            },
+                            Ok(None) => continue,
+                            Err(e) => {
+                                st.done = true;
+                                return Some((Err(e.grpc_status()), st));
+                            }
+                        },
+                        None => return None,
+                    }
+                }
+            }));
+
+        Ok(Response::new(out_stream))
+    }
+
+    async fn do_exchange(
+        &self,
+        _request: Request<Streaming<FlightData>>,
+    ) -> Result<Response<Self::DoExchangeStream>, Status> {
+        Err(Status::unimplemented("do_exchange is not supported"))
+    }
+
+    async fn do_action(
+        &self,
+        _request: Request<Action>,
+    ) -> Result<Response<Self::DoActionStream>, Status> {
+        Err(Status::unimplemented("do_action is not supported"))
+    }
+
+    async fn list_actions(
+        &self,
+        _request: Request<Empty>,
+    ) -> Result<Response<Self::ListActionsStream>, Status> {
+        Err(Status::unimplemented("list_actions is not supported"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use prometheus_schema::{ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample};
+    use tonic::transport::Server;
+
+    use super::*;
+
+    struct RecordingSink {
+        batches: Mutex<Vec<CanonicalBatch>>,
+        fail_with: Mutex<Option<fn() -> IngestError>>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                batches: Mutex::new(Vec::new()),
+                fail_with: Mutex::new(None),
+            }
+        }
+
+        fn failing(f: fn() -> IngestError) -> Self {
+            Self {
+                batches: Mutex::new(Vec::new()),
+                fail_with: Mutex::new(Some(f)),
+            }
+        }
+    }
+
+    impl CanonicalBatchSink for RecordingSink {
+        fn ingest(
+            &self,
+            batch: CanonicalBatch,
+        ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>> {
+            Box::pin(async move {
+                if let Some(err_fn) = *self.fail_with.lock().unwrap() {
+                    return Err(err_fn());
+                }
+                let count = batch.sample_count;
+                self.batches.lock().unwrap().push(batch);
+                Ok(count)
+            })
+        }
+    }
+
+    fn sample_canonical_batch(cfg: &SchemaConfig, metric_count: usize) -> RecordBatch {
+        let mut builder = ChunkBatchBuilder::new(cfg.clone());
+        for i in 0..metric_count {
+            let name = format!("metric_{i:04}_with_a_long_descriptive_name");
+            let rare_val = format!("rare-payload-value-{i:04}-{}", "x".repeat(64));
+            let samples: Vec<Sample> = (0..10)
+                .map(|s| {
+                    let v = if i == 0 && s == 9 {
+                        STALE_NAN
+                    } else {
+                        (i * 10 + s) as f64
+                    };
+                    Sample::new(1_000 + (s as i64) * 1_000, v)
+                })
+                .collect();
+            builder
+                .push_series(
+                    &name,
+                    [
+                        ("job", "api"),
+                        ("namespace", "prod"),
+                        ("rare_label", rare_val.as_str()),
+                    ],
+                    samples,
+                )
+                .unwrap();
+        }
+        builder.finish().unwrap().batch
+    }
+
+    fn record_batch_body_bytes(frames: &[FlightData]) -> usize {
+        frames.iter().skip(1).map(|f| f.data_body.len()).sum()
+    }
+
+    #[test]
+    fn compact_record_batch_shrinks_sliced_views_and_samples() {
+        let cfg = SchemaConfig::default();
+        let full = sample_canonical_batch(&cfg, 50);
+        let full_body =
+            record_batch_body_bytes(&encode_canonical_flight_data("tenant-a", &full).unwrap());
+
+        // Take a 1-of-50 slice from the middle of the batch.
+        let raw_slice = full.slice(25, 1);
+        let raw_slice_body =
+            record_batch_body_bytes(&encode_canonical_flight_data("tenant-a", &raw_slice).unwrap());
+        let compacted = compact_record_batch(&raw_slice).unwrap();
+        let compacted_body =
+            record_batch_body_bytes(&encode_canonical_flight_data("tenant-a", &compacted).unwrap());
+
+        assert!(
+            compacted_body < raw_slice_body / 4,
+            "expected compaction to drop unreferenced buffers (full={full_body}, raw_slice={raw_slice_body}, compacted={compacted_body})"
+        );
+        assert!(
+            compacted_body < full_body / 10,
+            "expected 1/50 slice data body to shrink proportionally (full={full_body}, compacted={compacted_body})"
+        );
+
+        let decoded = decode_canonical_flight_data(
+            &encode_canonical_flight_data("tenant-a", &compacted).unwrap(),
+            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+        )
+        .unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].tenant_id, "tenant-a");
+        assert_eq!(decoded[0].sample_count, 10);
+        assert_eq!(decoded[0].batch.num_rows(), 1);
+    }
+
+    #[test]
+    fn encode_decode_round_trip_preserves_stale_nan_and_rejects_bad_frames() {
+        let cfg = SchemaConfig::default();
+        let batch = sample_canonical_batch(&cfg, 2);
+        let frames = encode_canonical_flight_data("team-1", &batch).unwrap();
+        let decoded =
+            decode_canonical_flight_data(&frames, DEFAULT_MAX_CANONICAL_BATCH_BYTES).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].tenant_id, "team-1");
+        assert_eq!(decoded[0].sample_count, 20);
+        assert_eq!(decoded[0].batch.num_rows(), 2);
+
+        // Verify STALE_NAN bit pattern survived Arrow IPC round-trip.
+        let samples = decoded[0]
+            .batch
+            .column_by_name(COL_SAMPLES)
+            .unwrap()
+            .as_list::<i32>();
+        let values = samples
+            .values()
+            .as_struct()
+            .column(1)
+            .as_primitive::<arrow_array::types::Float64Type>()
+            .values();
+        assert_eq!(values[9].to_bits(), STALE_NAN_BITS);
+
+        // Empty tenant rejected on encode.
+        assert!(matches!(
+            encode_canonical_flight_data("", &batch),
+            Err(IngestError::InvalidRequest(_))
+        ));
+
+        // Oversized payload rejected on decode.
+        assert!(matches!(
+            decode_canonical_flight_data(&frames, 32),
+            Err(IngestError::PayloadTooLarge { limit: 32 })
+        ));
+
+        // RecordBatch without preceding schema rejected.
+        assert!(matches!(
+            decode_canonical_flight_data(&frames[1..], DEFAULT_MAX_CANONICAL_BATCH_BYTES),
+            Err(IngestError::InvalidRequest(_))
+        ));
+
+        // Wrong descriptor path rejected.
+        let mut bad_frames = frames.clone();
+        bad_frames[0].flight_descriptor = Some(FlightDescriptor {
+            r#type: DescriptorType::Path as i32,
+            cmd: Vec::new().into(),
+            path: vec!["wrong.protocol".to_owned(), "team-1".to_owned()],
+        });
+        assert!(matches!(
+            decode_canonical_flight_data(&bad_frames, DEFAULT_MAX_CANONICAL_BATCH_BYTES),
+            Err(IngestError::InvalidRequest(_))
+        ));
+    }
+
+    async fn spawn_canonical_server(
+        service: CanonicalFlightService<RecordingSink>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream_from_listener(listener);
+        let handle = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (addr, handle)
+    }
+
+    fn tokio_stream_from_listener(
+        listener: tokio::net::TcpListener,
+    ) -> impl Stream<Item = Result<tokio::net::TcpStream, std::io::Error>> {
+        futures_util::stream::unfold(listener, |l| async move {
+            let res = l.accept().await.map(|(s, _)| s);
+            Some((res, l))
+        })
+    }
+
+    #[tokio::test]
+    async fn flight_do_put_streams_canonical_batches_and_propagates_backpressure() {
+        let cfg = SchemaConfig::default();
+        let sink = Arc::new(RecordingSink::new());
+        let service = CanonicalFlightService::new(Arc::clone(&sink)).with_expected_schema(&cfg);
+        let (addr, server) = spawn_canonical_server(service).await;
+
+        let endpoint = format!("http://{addr}");
+        let mut client = connect_canonical_client(endpoint).await.unwrap();
+
+        let batch = sample_canonical_batch(&cfg, 3);
+        let written = send_canonical_batch(&mut client, "tenant-prod", &batch)
+            .await
+            .unwrap();
+        assert_eq!(written, 30);
+
+        {
+            let recorded = sink.batches.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].tenant_id, "tenant-prod");
+            assert_eq!(recorded[0].sample_count, 30);
+        }
+
+        // Schema mismatch rejected with InvalidArgument -> InvalidRequest.
+        let other_cfg = SchemaConfig::new(["job"]).unwrap();
+        let wrong_batch = sample_canonical_batch(&other_cfg, 1);
+        let err = send_canonical_batch(&mut client, "tenant-prod", &wrong_batch)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IngestError::InvalidRequest(_)), "got {err:?}");
+        server.abort();
+
+        // Rate-limited sink propagates ResourceExhausted -> RateLimited.
+        let rl_sink = Arc::new(RecordingSink::failing(|| {
+            IngestError::RateLimited("disk 85% full".to_owned())
+        }));
+        let (rl_addr, rl_server) =
+            spawn_canonical_server(CanonicalFlightService::new(rl_sink)).await;
+        let mut rl_client = connect_canonical_client(format!("http://{rl_addr}"))
+            .await
+            .unwrap();
+        let err = send_canonical_batch(&mut rl_client, "tenant-prod", &batch)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IngestError::RateLimited(_)), "got {err:?}");
+        rl_server.abort();
+
+        // Unavailable sink propagates Unavailable.
+        let unavail_sink = Arc::new(RecordingSink::failing(|| {
+            IngestError::Unavailable("draining".to_owned())
+        }));
+        let (u_addr, u_server) =
+            spawn_canonical_server(CanonicalFlightService::new(unavail_sink)).await;
+        let mut u_client = connect_canonical_client(format!("http://{u_addr}"))
+            .await
+            .unwrap();
+        let err = send_canonical_batch(&mut u_client, "tenant-prod", &batch)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, IngestError::Unavailable(_)), "got {err:?}");
+        u_server.abort();
+    }
+}

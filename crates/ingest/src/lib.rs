@@ -16,6 +16,8 @@
 //! Decodes wire metric payloads (currently Prometheus Remote Write `2.0-rc.7` via [`Rw2Decoder`])
 //! into canonical `prometheus-schema` (`chunk_hot_variant_v1`) Apache Arrow `RecordBatch`es.
 
+#[cfg(feature = "flight")]
+mod canonical_flight;
 mod decompress;
 mod error;
 mod otap;
@@ -25,6 +27,13 @@ mod rw2;
 mod schema;
 mod wire;
 
+#[cfg(feature = "flight")]
+pub use canonical_flight::{
+    CANONICAL_FLIGHT_PATH, CanonicalBatch, CanonicalBatchSink, CanonicalFlightService,
+    DEFAULT_MAX_CANONICAL_BATCH_BYTES, DEFAULT_TENANT_ID, TENANT_HEADER, compact_record_batch,
+    connect_canonical_client, count_batch_samples, decode_canonical_flight_data,
+    encode_canonical_flight_data, send_canonical_batch,
+};
 pub use decompress::{
     Compression, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, RW2_ACCEPT,
     RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE, parse_content_encoding, parse_rw2_content_type,

@@ -50,6 +50,14 @@ pub enum IngestError {
     #[error("invalid ingest config: {0}")]
     InvalidConfig(String),
 
+    /// Downstream sink rejected the write due to memory, rate, or disk backpressure.
+    #[error("ingestion rate limited: {0}")]
+    RateLimited(String),
+
+    /// Downstream sink is temporarily unavailable (for example shutting down or unreachable).
+    #[error("ingestion service unavailable: {0}")]
+    Unavailable(String),
+
     /// Canonical schema or batch construction error from [`prometheus_schema`].
     #[error("schema error: {0}")]
     Schema(#[from] prometheus_schema::Error),
@@ -62,6 +70,8 @@ impl IngestError {
         match self {
             Self::UnsupportedContentType(_) | Self::UnsupportedContentEncoding(_) => 415,
             Self::PayloadTooLarge { .. } => 413,
+            Self::RateLimited(_) => 429,
+            Self::Unavailable(_) => 503,
             Self::Decompress(_) | Self::ProtoDecode(_) | Self::InvalidRequest(_) => 400,
             Self::Schema(prometheus_schema::Error::InvalidData(_)) => 400,
             Self::InvalidConfig(_) | Self::Schema(_) => 500,
@@ -74,7 +84,10 @@ impl IngestError {
     #[must_use]
     pub fn grpc_status(&self) -> tonic::Status {
         match self {
-            Self::PayloadTooLarge { .. } => tonic::Status::resource_exhausted(self.to_string()),
+            Self::PayloadTooLarge { .. } | Self::RateLimited(_) => {
+                tonic::Status::resource_exhausted(self.to_string())
+            }
+            Self::Unavailable(_) => tonic::Status::unavailable(self.to_string()),
             Self::UnsupportedContentType(_)
             | Self::UnsupportedContentEncoding(_)
             | Self::Decompress(_)
@@ -105,6 +118,8 @@ mod tests {
             (IngestError::ProtoDecode("bad wire".into()), 400),
             (IngestError::InvalidRequest("missing __name__".into()), 400),
             (IngestError::InvalidConfig("bad config".into()), 500),
+            (IngestError::RateLimited("memtable full".into()), 429),
+            (IngestError::Unavailable("draining".into()), 503),
             (
                 IngestError::Schema(prometheus_schema::Error::InvalidData("empty".into())),
                 400,
@@ -156,6 +171,14 @@ mod tests {
             (
                 IngestError::InvalidConfig("bad config".into()),
                 Code::Internal,
+            ),
+            (
+                IngestError::RateLimited("memtable full".into()),
+                Code::ResourceExhausted,
+            ),
+            (
+                IngestError::Unavailable("draining".into()),
+                Code::Unavailable,
             ),
             (
                 IngestError::Schema(prometheus_schema::Error::InvalidData("empty".into())),
