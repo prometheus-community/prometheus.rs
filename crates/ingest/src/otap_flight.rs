@@ -145,17 +145,18 @@ impl<S: OtapBatchSink> OtapFlightService<S> {
         Self { config, sink }
     }
 
-    /// Wraps this service into a tonic [`FlightServiceServer`].
+    /// Wraps this service into a tonic [`FlightServiceServer`] with decoding message limits
+    /// aligned to [`OtapConfig::max_batch_bytes`].
     #[must_use]
     pub fn into_server(self) -> FlightServiceServer<Self> {
-        FlightServiceServer::new(self)
+        let max_msg_bytes = self.config.max_batch_bytes();
+        FlightServiceServer::new(self).max_decoding_message_size(max_msg_bytes)
     }
 }
 
 type BoxedStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
-/// Decodes one `FlightData` message sequence for a single table (schema + optional dicts + batch)
-/// using `arrow_ipc::reader::StreamDecoder` semantics via `arrow_flight::utils`.
+/// Decodes one `FlightData` message sequence for a single table (schema + optional dicts + batch).
 struct ActiveTableDecoder {
     payload_type: OtapPayloadType,
     schema: Arc<Schema>,
@@ -176,7 +177,12 @@ impl ActiveTableDecoder {
         })
     }
 
-    fn decode_message(&mut self, msg: &FlightData) -> Result<Option<RecordBatch>, IngestError> {
+    fn decode_message(
+        &mut self,
+        msg: &FlightData,
+        buffered_bytes: &mut usize,
+        max_batch_bytes: usize,
+    ) -> Result<Option<RecordBatch>, IngestError> {
         let message = arrow_ipc::root_as_message(&msg.data_header[..])
             .map_err(|e| IngestError::InvalidRequest(format!("invalid IPC message header: {e}")))?;
         let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
@@ -185,6 +191,23 @@ impl ActiveTableDecoder {
                 let dict_batch = message.header_as_dictionary_batch().ok_or_else(|| {
                     IngestError::InvalidRequest("missing IPC dictionary batch header".to_owned())
                 })?;
+                if dict_batch.isDelta() {
+                    return Err(IngestError::InvalidRequest(
+                        "delta IPC dictionary batches are not supported".to_owned(),
+                    ));
+                }
+                if dict_batch.data().and_then(|d| d.compression()).is_some() {
+                    return Err(IngestError::InvalidRequest(
+                        "compressed IPC dictionary batches are not supported".to_owned(),
+                    ));
+                }
+                let dict_id = dict_batch.id();
+                if self.dictionaries_by_id.contains_key(&dict_id) {
+                    return Err(IngestError::InvalidRequest(format!(
+                        "duplicate IPC dictionary id {dict_id} for table {:?}",
+                        self.payload_type
+                    )));
+                }
                 arrow_ipc::reader::read_dictionary(
                     &body,
                     dict_batch,
@@ -195,12 +218,25 @@ impl ActiveTableDecoder {
                 .map_err(|e| {
                     IngestError::InvalidRequest(format!("invalid IPC dictionary batch: {e}"))
                 })?;
+                if let Some(arr) = self.dictionaries_by_id.get(&dict_id) {
+                    *buffered_bytes = buffered_bytes.saturating_add(arr.get_array_memory_size());
+                    if *buffered_bytes > max_batch_bytes {
+                        return Err(IngestError::PayloadTooLarge {
+                            limit: max_batch_bytes,
+                        });
+                    }
+                }
                 Ok(None)
             }
             arrow_ipc::MessageHeader::RecordBatch => {
                 let record_batch = message.header_as_record_batch().ok_or_else(|| {
                     IngestError::InvalidRequest("missing IPC record batch header".to_owned())
                 })?;
+                if record_batch.compression().is_some() {
+                    return Err(IngestError::InvalidRequest(
+                        "compressed IPC record batches are not supported".to_owned(),
+                    ));
+                }
                 let batch = arrow_ipc::reader::read_record_batch(
                     &body,
                     record_batch,
@@ -212,6 +248,12 @@ impl ActiveTableDecoder {
                 .map_err(|e| {
                     IngestError::InvalidRequest(format!("invalid IPC record batch: {e}"))
                 })?;
+                *buffered_bytes = buffered_bytes.saturating_add(batch.get_array_memory_size());
+                if *buffered_bytes > max_batch_bytes {
+                    return Err(IngestError::PayloadTooLarge {
+                        limit: max_batch_bytes,
+                    });
+                }
                 Ok(Some(batch))
             }
             other => Err(IngestError::InvalidRequest(format!(
@@ -219,6 +261,103 @@ impl ActiveTableDecoder {
             ))),
         }
     }
+}
+
+/// Bounded assembler accumulating Arrow Flight IPC frames into one [`OtapMetricBatch`].
+struct FlightBatchAssembler {
+    active: Option<ActiveTableDecoder>,
+    pending_batch: OtapMetricBatch,
+    buffered_bytes: usize,
+    max_batch_bytes: usize,
+}
+
+impl FlightBatchAssembler {
+    fn new(max_batch_bytes: usize) -> Self {
+        Self {
+            active: None,
+            pending_batch: OtapMetricBatch::default(),
+            buffered_bytes: 0,
+            max_batch_bytes,
+        }
+    }
+
+    fn push_frame(&mut self, msg: &FlightData) -> Result<(), IngestError> {
+        let frame_bytes = msg
+            .data_header
+            .len()
+            .saturating_add(msg.data_body.len())
+            .saturating_add(msg.app_metadata.len());
+        self.buffered_bytes = self.buffered_bytes.saturating_add(frame_bytes);
+        if self.buffered_bytes > self.max_batch_bytes {
+            return Err(IngestError::PayloadTooLarge {
+                limit: self.max_batch_bytes,
+            });
+        }
+
+        if msg.data_header.is_empty() {
+            if !msg.data_body.is_empty() {
+                return Err(IngestError::InvalidRequest(
+                    "FlightData frame with empty data_header cannot carry non-empty data_body"
+                        .to_owned(),
+                ));
+            }
+            return Ok(());
+        }
+
+        if is_schema_flight_message(msg)? {
+            let dec = ActiveTableDecoder::from_schema_msg(msg)?;
+            if self.pending_batch.has_table(dec.payload_type) {
+                return Err(IngestError::InvalidRequest(format!(
+                    "duplicate OTAP table {:?} received before flush",
+                    dec.payload_type
+                )));
+            }
+            self.active = Some(dec);
+            return Ok(());
+        }
+
+        let dec = self.active.as_mut().ok_or_else(|| {
+            IngestError::InvalidRequest(
+                "received Flight data frame before schema header".to_owned(),
+            )
+        })?;
+        if let Some(batch) =
+            dec.decode_message(msg, &mut self.buffered_bytes, self.max_batch_bytes)?
+        {
+            if self.pending_batch.has_table(dec.payload_type) {
+                return Err(IngestError::InvalidRequest(format!(
+                    "duplicate OTAP table {:?} received before flush",
+                    dec.payload_type
+                )));
+            }
+            self.pending_batch.set_table(dec.payload_type, batch);
+        }
+        Ok(())
+    }
+
+    fn take_batch(&mut self) -> OtapMetricBatch {
+        self.active = None;
+        self.buffered_bytes = 0;
+        std::mem::take(&mut self.pending_batch)
+    }
+}
+
+/// Decodes a single batch of Arrow Flight `FlightData` frames (as emitted by
+/// [`encode_otap_flight_data`]) into an [`OtapMetricBatch`], enforcing `max_batch_bytes`.
+pub fn decode_otap_flight_data(
+    frames: &[FlightData],
+    max_batch_bytes: usize,
+) -> Result<OtapMetricBatch, IngestError> {
+    if max_batch_bytes == 0 {
+        return Err(IngestError::InvalidConfig(
+            "max_batch_bytes must be greater than zero".to_owned(),
+        ));
+    }
+    let mut assembler = FlightBatchAssembler::new(max_batch_bytes);
+    for frame in frames {
+        assembler.push_frame(frame)?;
+    }
+    Ok(assembler.take_batch())
 }
 
 fn is_schema_flight_message(msg: &FlightData) -> Result<bool, IngestError> {
@@ -288,8 +427,7 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
     ) -> Result<Response<Self::DoPutStream>, Status> {
         struct DoPutState<S> {
             stream: Streaming<FlightData>,
-            active: Option<ActiveTableDecoder>,
-            pending_batch: OtapMetricBatch,
+            assembler: FlightBatchAssembler,
             normalizer: OtapNormalizer,
             sink: Arc<S>,
             done: bool,
@@ -297,8 +435,7 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
 
         let state = DoPutState {
             stream: request.into_inner(),
-            active: None,
-            pending_batch: OtapMetricBatch::default(),
+            assembler: FlightBatchAssembler::new(self.config.max_batch_bytes()),
             normalizer: OtapNormalizer::new(self.config.clone()),
             sink: Arc::clone(&self.sink),
             done: false,
@@ -306,9 +443,8 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
 
         // Drive incoming frames and flush acks incrementally so bidirectional Flight clients can
         // await each `PutResult` without deadlocking or buffering unbounded acks until stream EOF.
-        let out_stream: Self::DoPutStream = Box::pin(futures_util::stream::unfold(
-            state,
-            |mut st| async move {
+        let out_stream: Self::DoPutStream =
+            Box::pin(futures_util::stream::unfold(state, |mut st| async move {
                 if st.done {
                     return None;
                 }
@@ -323,82 +459,15 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
                             let flush_requested =
                                 msg.app_metadata.as_ref() == OTAP_FLUSH_APP_METADATA;
 
-                            if msg.data_header.is_empty() {
-                                if !msg.data_body.is_empty() {
-                                    st.done = true;
-                                    return Some((
-                                        Err(Status::invalid_argument(
-                                            "FlightData frame with empty data_header cannot carry non-empty data_body"
-                                                .to_owned(),
-                                        )),
-                                        st,
-                                    ));
-                                }
-                            } else {
-                                match is_schema_flight_message(&msg) {
-                                    Ok(true) => match ActiveTableDecoder::from_schema_msg(&msg) {
-                                        Ok(dec) => {
-                                            if st.pending_batch.has_table(dec.payload_type) {
-                                                st.done = true;
-                                                return Some((
-                                                    Err(Status::invalid_argument(format!(
-                                                        "duplicate OTAP table {:?} received before flush",
-                                                        dec.payload_type
-                                                    ))),
-                                                    st,
-                                                ));
-                                            }
-                                            st.active = Some(dec);
-                                        }
-                                        Err(e) => {
-                                            st.done = true;
-                                            return Some((Err(e.grpc_status()), st));
-                                        }
-                                    },
-                                    Ok(false) => {
-                                        let Some(dec) = st.active.as_mut() else {
-                                            st.done = true;
-                                            return Some((
-                                                Err(Status::invalid_argument(
-                                                    "received Flight data frame before schema header"
-                                                        .to_owned(),
-                                                )),
-                                                st,
-                                            ));
-                                        };
-                                        match dec.decode_message(&msg) {
-                                            Ok(Some(batch)) => {
-                                                if st.pending_batch.has_table(dec.payload_type) {
-                                                    st.done = true;
-                                                    return Some((
-                                                        Err(Status::invalid_argument(format!(
-                                                            "duplicate OTAP table {:?} received before flush",
-                                                            dec.payload_type
-                                                        ))),
-                                                        st,
-                                                    ));
-                                                }
-                                                st.pending_batch.set_table(dec.payload_type, batch);
-                                            }
-                                            Ok(None) => {}
-                                            Err(e) => {
-                                                st.done = true;
-                                                return Some((Err(e.grpc_status()), st));
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        st.done = true;
-                                        return Some((Err(e.grpc_status()), st));
-                                    }
-                                }
+                            if let Err(e) = st.assembler.push_frame(&msg) {
+                                st.done = true;
+                                return Some((Err(e.grpc_status()), st));
                             }
 
                             if flush_requested {
-                                // Unconditionally drain `pending_batch` on flush so orphan
+                                // Unconditionally drain the assembler on flush so orphan
                                 // attribute-only tables can never leak into the next batch.
-                                let batch_to_flush = std::mem::take(&mut st.pending_batch);
-                                st.active = None;
+                                let batch_to_flush = st.assembler.take_batch();
                                 if !batch_to_flush.is_empty() {
                                     let normalized = match st.normalizer.normalize(&batch_to_flush)
                                     {
@@ -424,10 +493,10 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
                         }
                         None => {
                             st.done = true;
-                            if st.pending_batch.is_empty() {
+                            let batch_to_flush = st.assembler.take_batch();
+                            if batch_to_flush.is_empty() {
                                 return None;
                             }
-                            let batch_to_flush = std::mem::take(&mut st.pending_batch);
                             let normalized = match st.normalizer.normalize(&batch_to_flush) {
                                 Ok(n) => n,
                                 Err(e) => return Some((Err(e.grpc_status()), st)),
@@ -445,8 +514,7 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
                         }
                     }
                 }
-            },
-        ));
+            }));
         Ok(Response::new(out_stream))
     }
 
