@@ -27,9 +27,10 @@ use prometheus_schema::{
 use vortex::array::ArrayRef as VxArrayRef;
 use vortex::arrow::ArrowSessionExt;
 use vortex::buffer::{ByteBuffer, ByteBufferMut};
-use vortex::compressor::BtrBlocksCompressorBuilder;
+use vortex::compressor::{BtrBlocksCompressorBuilder, CompressionSessionExt};
 use vortex::file::{VortexWriteOptions, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::session::VortexSession;
+use vortex_compressor::scheme::SchemeExt;
 
 use crate::{
     CompressionPreset, Error, Result, open_vortex_buffer, read_all_batches,
@@ -37,6 +38,13 @@ use crate::{
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// String-fragmentation schemes excluded from [`CompressionPreset::Compact`].
+///
+/// Zstd handles string and binary columns in Compact mode, whereas `fsst-rs` and `onpair` allocate
+/// multi-MiB training scratch tables unconditionally (even on tiny dictionaries) and are sampled
+/// before `StringDictScheme`.
+const COMPACT_EXCLUDED_SCHEMES: &[&str] = &["vortex.string.fsst", "vortex.string.onpair"];
 
 fn build_write_options(
     session: &VortexSession,
@@ -47,9 +55,22 @@ fn build_write_options(
 
     let mut opts = session.write_options();
     if preset == CompressionPreset::Compact {
+        // NOTE: Go through `from_session` + `exclude_schemes` rather than `empty()` so enabled
+        // editions, registered arrays, and `Scheme::refine` upgrades stay faithful to `session`.
+        // TODO(bwplotka): remove `vortex-compressor` once
+        // https://github.com/vortex-data/vortex/pull/13635 lands and re-exports `SchemeExt`, and
+        // revisit excluding these once upstream guards tiny inputs.
+        let excluded = session
+            .compression()
+            .schemes()
+            .into_iter()
+            .filter(|scheme| COMPACT_EXCLUDED_SCHEMES.contains(&scheme.scheme_name()))
+            .map(SchemeExt::id);
         let strat = WriteStrategyBuilder::from_session(session)
             .with_btrblocks_builder(
-                BtrBlocksCompressorBuilder::from_session(session).with_compact(),
+                BtrBlocksCompressorBuilder::from_session(session)
+                    .with_compact()
+                    .exclude_schemes(excluded),
             )
             .build();
         opts = opts.with_strategy(strat);
@@ -314,5 +335,70 @@ mod tests {
         let n1 = parse_nonce(g1.path());
         let n2 = parse_nonce(g2.path());
         assert_ne!(n1, n2);
+    }
+
+    #[tokio::test]
+    async fn compact_preset_excludes_fsst_and_onpair_and_preserves_editions() {
+        use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
+        use vortex::array::stream::ArrayStreamExt;
+
+        use crate::default_session;
+
+        let session = default_session();
+        let registered: Vec<&str> = session
+            .compression()
+            .schemes()
+            .into_iter()
+            .map(|scheme| scheme.scheme_name())
+            .collect();
+        for &name in COMPACT_EXCLUDED_SCHEMES {
+            assert!(
+                registered.contains(&name),
+                "expected `{name}` to remain registered in default Vortex session; got {registered:?}"
+            );
+        }
+
+        let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+        for i in 0..64usize {
+            let pod = format!("app-backend-worker-pool-{i:04}");
+            let instance = format!("10.24.0.{}:8080", i % 16);
+            builder
+                .push_series(
+                    &format!("http_server_requests_total_{:02}", i % 8),
+                    [
+                        ("cluster", "prod-eu-west-1"),
+                        ("job", "api-gateway"),
+                        ("namespace", "observability"),
+                        ("instance", instance.as_str()),
+                        ("pod", pod.as_str()),
+                    ],
+                    [Sample::new(1_760_000_000_000, i as f64)],
+                )
+                .unwrap();
+        }
+        let built = builder.finish().unwrap();
+        let bytes = write_batch_bytes(&session, &built.batch, CompressionPreset::Compact)
+            .await
+            .unwrap();
+        let file = open_vortex_buffer(&session, bytes).unwrap();
+        let all = file
+            .scan()
+            .unwrap()
+            .into_array_stream()
+            .unwrap()
+            .read_all()
+            .await
+            .unwrap();
+        let tree = all.display_tree().to_string();
+        for forbidden in ["vortex.fsst", "vortex.onpair"] {
+            assert!(
+                !tree.contains(forbidden),
+                "Compact output unexpectedly used `{forbidden}`:\n{tree}"
+            );
+        }
+        assert!(
+            tree.contains("vortex.zstd"),
+            "Compact output should compress strings/variant with Zstd:\n{tree}"
+        );
     }
 }

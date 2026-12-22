@@ -3253,6 +3253,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "vortex",
+ "vortex-compressor",
 ]
 
 [[package]]
