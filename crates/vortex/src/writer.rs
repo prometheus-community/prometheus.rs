@@ -340,9 +340,23 @@ mod tests {
     #[tokio::test]
     async fn compact_preset_excludes_fsst_and_onpair_and_preserves_editions() {
         use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
+        use vortex::array::session::ArraySessionExt;
         use vortex::array::stream::ArrayStreamExt;
 
         use crate::default_session;
+
+        async fn decode_tree(session: &VortexSession, bytes: ByteBuffer) -> String {
+            let file = open_vortex_buffer(session, bytes).unwrap();
+            let all = file
+                .scan()
+                .unwrap()
+                .into_array_stream()
+                .unwrap()
+                .read_all()
+                .await
+                .unwrap();
+            all.display_tree().to_string()
+        }
 
         let session = default_session();
         let registered: Vec<&str> = session
@@ -358,9 +372,13 @@ mod tests {
             );
         }
 
+        // Use unique, lexically repetitive `pod` values so dictionary encoding does not shadow the
+        // string-fragmentation schemes in the positive controls below.
         let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
-        for i in 0..64usize {
-            let pod = format!("app-backend-worker-pool-{i:04}");
+        for i in 0..256usize {
+            let pod = format!(
+                "app-backend-worker-pool-prod-eu-west-1-observability-gateway-shard-{i:04}"
+            );
             let instance = format!("10.24.0.{}:8080", i % 16);
             builder
                 .push_series(
@@ -377,19 +395,11 @@ mod tests {
                 .unwrap();
         }
         let built = builder.finish().unwrap();
+
         let bytes = write_batch_bytes(&session, &built.batch, CompressionPreset::Compact)
             .await
             .unwrap();
-        let file = open_vortex_buffer(&session, bytes).unwrap();
-        let all = file
-            .scan()
-            .unwrap()
-            .into_array_stream()
-            .unwrap()
-            .read_all()
-            .await
-            .unwrap();
-        let tree = all.display_tree().to_string();
+        let tree = decode_tree(&session, bytes).await;
         for forbidden in ["vortex.fsst", "vortex.onpair"] {
             assert!(
                 !tree.contains(forbidden),
@@ -400,5 +410,51 @@ mod tests {
             tree.contains("vortex.zstd"),
             "Compact output should compress strings/variant with Zstd:\n{tree}"
         );
+
+        // Positive controls: hide Zstd and the sibling scheme from the session's registered array
+        // allowlist so unfiltered `with_compact()` must pick each excluded scheme in turn, while
+        // `CompressionPreset::Compact` still omits it.
+        for (target, sibling) in [
+            ("vortex.fsst", "vortex.onpair"),
+            ("vortex.onpair", "vortex.fsst"),
+        ] {
+            let isolated = default_session();
+            isolated
+                .arrays()
+                .registry()
+                .retain(|id, _| id.as_str() != "vortex.zstd" && id.as_str() != sibling);
+
+            let control_strat = WriteStrategyBuilder::from_session(&isolated)
+                .with_btrblocks_builder(
+                    BtrBlocksCompressorBuilder::from_session(&isolated).with_compact(),
+                )
+                .build();
+            let arr: VxArrayRef = isolated
+                .arrow()
+                .from_arrow_record_batch(built.batch.clone(), built.batch.schema().as_ref())
+                .unwrap();
+            let mut control_buf = ByteBufferMut::empty();
+            isolated
+                .write_options()
+                .with_strategy(control_strat)
+                .write(&mut control_buf, arr.to_array_stream())
+                .await
+                .unwrap();
+            let control_tree = decode_tree(&isolated, control_buf.freeze()).await;
+            assert!(
+                control_tree.contains(target),
+                "positive control without exclude_schemes should select `{target}`:\n{control_tree}"
+            );
+
+            let compact_bytes =
+                write_batch_bytes(&isolated, &built.batch, CompressionPreset::Compact)
+                    .await
+                    .unwrap();
+            let compact_tree = decode_tree(&isolated, compact_bytes).await;
+            assert!(
+                !compact_tree.contains(target),
+                "Compact output unexpectedly used `{target}` when Zstd was absent:\n{compact_tree}"
+            );
+        }
     }
 }
