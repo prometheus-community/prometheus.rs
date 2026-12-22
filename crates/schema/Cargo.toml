@@ -14,12 +14,12 @@ categories = ["data-structures", "encoding"]
 arrow-array = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-schema = { workspace = true }
-parquet-variant = { workspace = true }
 thiserror = { workspace = true }
 xxhash-rust = { workspace = true }
 
 [dev-dependencies]
 benchfmt = { workspace = true }
+parquet-variant = { workspace = true }
 parquet-variant-compute = { workspace = true }
 
 [[bench]]
