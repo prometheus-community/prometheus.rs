@@ -21,8 +21,8 @@ prometheus-storage = { version = "0.1.0", path = "crates/storage" }
 prometheus-vortex = { version = "0.1.0", path = "crates/vortex" }
 # promql-rs is not on crates.io yet. Both crates must come from the same
 # revision so the `promql_parser` types in `SeriesSource::select` match.
-promql-engine = { git = "https://github.com/prometheus-community/promql-rs", rev = "8675a14beddcc333ae3dbd644875979ffd823dd2" }
-promql-parser = { git = "https://github.com/prometheus-community/promql-rs", rev = "8675a14beddcc333ae3dbd644875979ffd823dd2" }
+promql-engine = { git = "https://github.com/prometheus-community/promql-rs", rev = "22b9a2ed04fa392d4a80c31d32812abe76006c74" }
+promql-parser = { git = "https://github.com/prometheus-community/promql-rs", rev = "22b9a2ed04fa392d4a80c31d32812abe76006c74" }
 # Must match the DataFusion version promql-engine uses, or the store and
 # engine types differ at the `SeriesSource` seam.
 datafusion = { version = "56.0.0", default-features = false }
