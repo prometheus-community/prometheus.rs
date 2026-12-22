@@ -342,6 +342,7 @@ mod tests {
         use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
         use vortex::array::session::ArraySessionExt;
         use vortex::array::stream::ArrayStreamExt;
+        use vortex::editions::{EditionSessionExt, UNSTABLE};
 
         use crate::default_session;
 
@@ -456,5 +457,52 @@ mod tests {
                 "Compact output unexpectedly used `{target}` when Zstd was absent:\n{compact_tree}"
             );
         }
+
+        // Edition and `Scheme::refine` preservation: default `CORE_2026_08_3` forbids `UNSTABLE`
+        // `vortex.patches` arrays, while enabling `UNSTABLE` on the caller's session lets
+        // `from_session` + `refine` emit them under `CompressionPreset::Compact`.
+        let mut edition_builder = ChunkBatchBuilder::new(SchemaConfig::default());
+        for i in 0..256usize {
+            let instance = format!("10.24.0.{i}:8080");
+            let samples = (0..4usize).map(|j| {
+                let idx = i * 4 + j;
+                let val = if idx % 128 == 0 {
+                    std::f64::consts::PI
+                } else {
+                    (idx % 16) as f64 / 10.0
+                };
+                Sample::new(1_760_000_000_000 + (idx as i64) * 1_000, val)
+            });
+            edition_builder
+                .push_series(
+                    "http_request_duration_seconds",
+                    [("instance", instance.as_str())],
+                    samples,
+                )
+                .unwrap();
+        }
+        let edition_built = edition_builder.finish().unwrap();
+
+        let core_bytes =
+            write_batch_bytes(&session, &edition_built.batch, CompressionPreset::Compact)
+                .await
+                .unwrap();
+        let core_tree = decode_tree(&session, core_bytes).await;
+        assert!(
+            !core_tree.contains("vortex.patches"),
+            "default CORE session unexpectedly emitted UNSTABLE `vortex.patches`:\n{core_tree}"
+        );
+
+        let unstable = default_session();
+        unstable.enable_edition(UNSTABLE).unwrap();
+        let unstable_bytes =
+            write_batch_bytes(&unstable, &edition_built.batch, CompressionPreset::Compact)
+                .await
+                .unwrap();
+        let unstable_tree = decode_tree(&unstable, unstable_bytes).await;
+        assert!(
+            unstable_tree.contains("vortex.patches"),
+            "Compact preset should preserve caller-enabled UNSTABLE edition (`Scheme::refine` -> `vortex.patches`):\n{unstable_tree}"
+        );
     }
 }
