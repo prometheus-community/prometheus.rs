@@ -13,6 +13,12 @@
 
 //! Benchmarks for [`prometheus_vortex::merge_disjoint`] across disjoint metric shards.
 //!
+//! Covers three shapes to separate fixed per-block compressor scratch from per-byte scaling:
+//! - `small`: 4 shards, 2,000 series total, 20 samples/series (40,000 samples).
+//! - `l1_2h`: 4 shards, 2,000 series total, 480 samples/series (960,000 samples, 2h at 15s).
+//! - `multi_block`: 4 shards, 10,000 series total, 20 samples/series (200,000 samples, crossing
+//!   Vortex's 8,192-row default block size and `DictStrategy` probe window).
+//!
 //! Recommended CLI invocation:
 //! ```sh
 //! mise run bench -p prometheus-vortex --bench merge_disjoint -- -- -benchtime 500ms -count 6 | tee merge_disjoint.txt
@@ -34,10 +40,38 @@ use prometheus_vortex::{
 #[global_allocator]
 static ALLOC: ProcessAlloc = ProcessAlloc::new();
 
-const NUM_SHARDS: usize = 4;
-const METRICS_PER_SHARD: usize = 5;
-const SERIES_PER_METRIC: usize = 100;
-const SAMPLES_PER_SERIES: usize = 20;
+#[derive(Clone, Copy)]
+struct Shape {
+    name: &'static str,
+    num_shards: usize,
+    metrics_per_shard: usize,
+    series_per_metric: usize,
+    samples_per_series: usize,
+}
+
+const SHAPES: &[Shape] = &[
+    Shape {
+        name: "small",
+        num_shards: 4,
+        metrics_per_shard: 5,
+        series_per_metric: 100,
+        samples_per_series: 20,
+    },
+    Shape {
+        name: "l1_2h",
+        num_shards: 4,
+        metrics_per_shard: 5,
+        series_per_metric: 100,
+        samples_per_series: 480,
+    },
+    Shape {
+        name: "multi_block",
+        num_shards: 4,
+        metrics_per_shard: 25,
+        series_per_metric: 100,
+        samples_per_series: 20,
+    },
+];
 
 struct ShardFixture {
     shards: Vec<(ByteBuffer, SchemaRef)>,
@@ -49,17 +83,18 @@ async fn build_shards(
     session: &VortexSession,
     config: &SchemaConfig,
     preset: CompressionPreset,
+    shape: Shape,
 ) -> ShardFixture {
-    let mut shards = Vec::with_capacity(NUM_SHARDS);
+    let mut shards = Vec::with_capacity(shape.num_shards);
     let mut total_rows = 0usize;
     let mut input_bytes = 0u64;
 
-    for shard_idx in 0..NUM_SHARDS {
+    for shard_idx in 0..shape.num_shards {
         let mut builder = ChunkBatchBuilder::new(config.clone());
-        for m in 0..METRICS_PER_SHARD {
-            let metric_idx = shard_idx * METRICS_PER_SHARD + m;
+        for m in 0..shape.metrics_per_shard {
+            let metric_idx = shard_idx * shape.metrics_per_shard + m;
             let metric_name = format!("app_metric_{metric_idx:03}_total");
-            for s in 0..SERIES_PER_METRIC {
+            for s in 0..shape.series_per_metric {
                 let cluster = format!("cluster-{}", s % 2);
                 let job = format!("job-{}", m % 4);
                 let namespace = format!("ns-{}", s % 10);
@@ -78,7 +113,7 @@ async fn build_shards(
                     (extra_k1.as_str(), extra_v1.as_str()),
                     (extra_k2.as_str(), extra_v2.as_str()),
                 ];
-                let samples = (0..SAMPLES_PER_SERIES).map(|i| {
+                let samples = (0..shape.samples_per_series).map(|i| {
                     Sample::new(
                         1_760_000_000_000 + (i as i64) * 15_000,
                         ((metric_idx * 1_000 + s) as f64) + (i as f64) * 1.5,
@@ -128,34 +163,53 @@ fn main() {
         ),
     ];
 
-    for (labels_mode, config) in configs {
-        for preset in [CompressionPreset::Default, CompressionPreset::Compact] {
-            let config = config.clone();
-            let name = format!(
-                "MergeDisjoint/labels={labels_mode}/preset={}",
-                preset.as_str()
-            );
-            let rt_ref = &rt;
-            let sess_ref = &session;
-            let mut fixture: Option<ShardFixture> = None;
-            suite = suite.bench(name, move |b| {
-                // Build and cache shards lazily on first invocation so `--list` and filtered
-                // `-bench` runs skip unused cases without rebuilding across calibration passes or
-                // `-count` epochs.
-                let fixture = fixture.get_or_insert_with(|| {
-                    rt_ref.block_on(build_shards(sess_ref, &config, preset))
+    for &shape in SHAPES {
+        for (labels_mode, config) in &configs {
+            for preset in [CompressionPreset::Default, CompressionPreset::Compact] {
+                let config = config.clone();
+                let name = format!(
+                    "MergeDisjoint/shape={}/labels={labels_mode}/preset={}",
+                    shape.name,
+                    preset.as_str()
+                );
+                let bench_name = name.clone();
+                let rt_ref = &rt;
+                let sess_ref = &session;
+                let mut fixture: Option<ShardFixture> = None;
+                suite = suite.bench(name, move |b| {
+                    // Build and warm up shards lazily on first invocation so `--list` and filtered
+                    // `-bench` runs skip unused cases without rebuilding across calibration passes
+                    // or `-count` epochs.
+                    let fixture = fixture.get_or_insert_with(|| {
+                        let built = rt_ref.block_on(build_shards(sess_ref, &config, preset, shape));
+                        let shard_bytes: u64 =
+                            built.shards.iter().map(|(buf, _)| buf.len() as u64).sum();
+                        let total_samples = (built.expected_rows * shape.samples_per_series) as f64;
+                        let (warmup_out, warmup_rows) = rt_ref
+                            .block_on(merge_disjoint(sess_ref, &built.shards, preset))
+                            .expect("warmup merge disjoint");
+                        assert_eq!(warmup_rows, built.expected_rows);
+                        // Emit exact serialized shard and merged sizes to stderr so stdout stays
+                        // pure benchfmt for benchstat.
+                        eprintln!(
+                            "# {bench_name}: input={shard_bytes} B, output={} B ({:.4} bytes/sample)",
+                            warmup_out.len(),
+                            warmup_out.len() as f64 / total_samples
+                        );
+                        built
+                    });
+                    b.report_allocs();
+                    b.set_bytes(fixture.input_bytes);
+                    b.reset_timer();
+                    while b.keep_running() {
+                        let (out, rows) = rt_ref
+                            .block_on(merge_disjoint(sess_ref, &fixture.shards, preset))
+                            .expect("merge disjoint");
+                        assert_eq!(rows, fixture.expected_rows);
+                        black_box((out, rows));
+                    }
                 });
-                b.report_allocs();
-                b.set_bytes(fixture.input_bytes);
-                b.reset_timer();
-                while b.keep_running() {
-                    let (out, rows) = rt_ref
-                        .block_on(merge_disjoint(sess_ref, &fixture.shards, preset))
-                        .expect("merge disjoint");
-                    assert_eq!(rows, fixture.expected_rows);
-                    black_box((out, rows));
-                }
-            });
+            }
         }
     }
 
