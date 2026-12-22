@@ -190,6 +190,7 @@ async fn run_checkpoint_and_incremental_tail_suite(store: Arc<dyn ObjectStore>) 
         )])
         .await
         .unwrap();
+    assert_eq!(reader.refresh().await.unwrap(), 7);
     let files = reader
         .prune_files(&PruneQuery::new("prod", 0, 10_000))
         .await
@@ -250,6 +251,7 @@ async fn pruning_filters_by_tenant_time_metric_resolution_and_schema_version() {
     .await
     .unwrap();
 
+    assert_eq!(cat.refresh().await.unwrap(), 1);
     let hits = cat
         .prune_files(
             &PruneQuery::new("t1", 1_500, 2_500)
@@ -335,6 +337,7 @@ async fn run_compaction_cas_race_suite(store: Arc<dyn ObjectStore>) {
         other => panic!("expected exactly one winner and one Conflict, got {other:?}"),
     }
 
+    assert_eq!(seed.refresh().await.unwrap(), 3);
     let active = seed
         .prune_files(&PruneQuery::new("t1", 0, 10_000))
         .await
@@ -432,6 +435,7 @@ async fn retired_files_cannot_be_resurrected_or_reused_as_outputs() {
     cat.register_l0(vec![descriptor("a", "t1", 0, 1_000, 2_000, &["up"])])
         .await
         .unwrap();
+    assert_eq!(cat.refresh().await.unwrap(), 3);
     let active = cat
         .prune_files(&PruneQuery::new("t1", 0, 10_000))
         .await
@@ -507,6 +511,7 @@ async fn compaction_rejects_mixed_tenant_or_resolution() {
     }
 
     // All original inputs remain active.
+    assert_eq!(cat.refresh().await.unwrap(), 1);
     assert_eq!(cat.retired_files().await.unwrap().len(), 0);
 }
 
@@ -1201,4 +1206,113 @@ async fn compaction_retry_does_not_join_stale_in_flight_refresh() {
 
     assert_eq!(stale_refresh.await.unwrap().unwrap(), 1);
     assert_eq!(compact_task.await.unwrap().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn prune_and_retired_read_cached_snapshot_without_listing() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    writer
+        .register_l0(vec![descriptor("f1", "t1", 0, 100, 200, &["up"])])
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let reader =
+        ObjectStoreCatalog::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap();
+
+    // Before the first refresh, reads return the empty cached snapshot with zero listings.
+    assert!(
+        reader
+            .prune_files(&PruneQuery::new("t1", 0, 1_000))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(reader.retired_files().await.unwrap().is_empty());
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 0);
+
+    assert_eq!(reader.refresh().await.unwrap(), 1);
+    writer
+        .commit_compaction(CompactionCommit {
+            expected_active_inputs: vec!["f1".to_owned()],
+            new_outputs: vec![descriptor("l1", "t1", 1, 100, 200, &["up"])],
+            retired_at_ms: 5_000,
+        })
+        .await
+        .unwrap();
+
+    faulty.list_calls.store(0, Ordering::SeqCst);
+    for _ in 0..5 {
+        let active = reader
+            .prune_files(&PruneQuery::new("t1", 0, 1_000))
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].file_id, "f1");
+        assert!(reader.retired_files().await.unwrap().is_empty());
+    }
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 0);
+
+    assert_eq!(reader.refresh().await.unwrap(), 2);
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 1);
+    let active = reader
+        .prune_files(&PruneQuery::new("t1", 0, 1_000))
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].file_id, "l1");
+    assert_eq!(reader.retired_files().await.unwrap().len(), 1);
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn prune_files_does_not_block_during_in_flight_refresh() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    writer
+        .register_l0(vec![descriptor("f1", "t1", 0, 100, 200, &["up"])])
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let reader = Arc::new(
+        ObjectStoreCatalog::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap(),
+    );
+    assert_eq!(reader.refresh().await.unwrap(), 1);
+
+    writer
+        .register_l0(vec![descriptor("f2", "t1", 0, 200, 300, &["up"])])
+        .await
+        .unwrap();
+
+    let (gate, entered, release) = Gate::new();
+    faulty.faults.lock().unwrap().gate_list_once = Some(gate);
+
+    let refresh_task = {
+        let cat = Arc::clone(&reader);
+        tokio::spawn(async move { cat.refresh().await })
+    };
+    entered.notified().await;
+
+    let cached = tokio::time::timeout(
+        Duration::from_secs(1),
+        reader.prune_files(&PruneQuery::new("t1", 0, 1_000)),
+    )
+    .await
+    .expect("prune_files must not wait on in-flight refresh I/O")
+    .unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].file_id, "f1");
+
+    release.notify_one();
+    assert_eq!(refresh_task.await.unwrap().unwrap(), 2);
+
+    let updated = reader
+        .prune_files(&PruneQuery::new("t1", 0, 1_000))
+        .await
+        .unwrap();
+    assert_eq!(updated.len(), 2);
 }

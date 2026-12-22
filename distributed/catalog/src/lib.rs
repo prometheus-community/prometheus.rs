@@ -303,7 +303,10 @@ pub trait Catalog: Send + Sync {
     /// log sequence version.
     async fn register_l0(&self, files: Vec<FileDescriptor>) -> Result<u64>;
 
-    /// Returns active file descriptors overlapping `query` from the catalog's synced snapshot.
+    /// Returns active file descriptors overlapping `query` from the locally cached snapshot.
+    ///
+    /// Does not perform remote object-store I/O; call [`Self::refresh`] first (for example on a
+    /// background interval in `prom-querier`) when up-to-date state is required.
     async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<FileDescriptor>>;
 
     /// Atomically verifies `expected_active_inputs` are active, retires them with `retired_at_ms`,
@@ -312,7 +315,10 @@ pub trait Catalog: Send + Sync {
     /// [`CatalogError::InvalidInput`] if invariants are violated.
     async fn commit_compaction(&self, commit: CompactionCommit) -> Result<u64>;
 
-    /// Returns retired file tombstones from the synced snapshot for garbage collection.
+    /// Returns retired file tombstones from the locally cached snapshot for garbage collection.
+    ///
+    /// Does not perform remote object-store I/O; call [`Self::refresh`] first when up-to-date
+    /// state is required.
     async fn retired_files(&self) -> Result<Vec<RetiredFile>>;
 
     /// Refreshes the local snapshot to the latest committed version and returns that version.

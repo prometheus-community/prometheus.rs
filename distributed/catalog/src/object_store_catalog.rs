@@ -180,6 +180,10 @@ enum RefreshPolicy {
 ///
 /// Avoiding `PutMode::Update` (`If-Match`) lets the exact same implementation run on S3, GCS,
 /// Azure, `LocalFileSystem`, and `InMemory` stores.
+///
+/// Read methods ([`Catalog::prune_files`] and [`Catalog::retired_files`]) read the locally cached
+/// snapshot without performing object-store I/O, so callers such as `prom-querier` should invoke
+/// [`Catalog::refresh`] on startup and on a periodic interval.
 #[derive(Debug)]
 pub struct ObjectStoreCatalog {
     store: Arc<dyn ObjectStore>,
@@ -660,7 +664,7 @@ impl Catalog for ObjectStoreCatalog {
             return Ok(Vec::new());
         }
 
-        self.sync_snapshot().await?;
+        // Read from the cached snapshot without triggering remote I/O; callers refresh explicitly.
         let snap = Arc::clone(&*self.snapshot.read().await);
         let mut matched: Vec<FileDescriptor> = snap
             .active
@@ -842,7 +846,7 @@ impl Catalog for ObjectStoreCatalog {
     }
 
     async fn retired_files(&self) -> Result<Vec<RetiredFile>> {
-        self.sync_snapshot().await?;
+        // Read from the cached snapshot without triggering remote I/O; callers refresh explicitly.
         let snap = Arc::clone(&*self.snapshot.read().await);
         Ok(snap.retired.values().cloned().collect())
     }
