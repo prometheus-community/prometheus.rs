@@ -345,9 +345,12 @@ fn ingest_error_from_status(status: Status) -> IngestError {
             }
             IngestError::RateLimited(status.message().to_owned())
         }
-        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Aborted => {
-            IngestError::Unavailable(status.message().to_owned())
-        }
+        tonic::Code::Unavailable
+        | tonic::Code::DeadlineExceeded
+        | tonic::Code::Aborted
+        // Tonic uses these for its own transport failures and client-side timeouts.
+        | tonic::Code::Cancelled
+        | tonic::Code::Unknown => IngestError::Unavailable(status.message().to_owned()),
         tonic::Code::InvalidArgument => IngestError::InvalidRequest(status.message().to_owned()),
         tonic::Code::OutOfRange
         | tonic::Code::FailedPrecondition
@@ -1264,7 +1267,13 @@ mod tests {
             ingest_error_from_status(Status::resource_exhausted("busy")),
             IngestError::RateLimited(_)
         ));
-        for code in [Code::Unavailable, Code::DeadlineExceeded, Code::Aborted] {
+        for code in [
+            Code::Unavailable,
+            Code::DeadlineExceeded,
+            Code::Aborted,
+            Code::Cancelled,
+            Code::Unknown,
+        ] {
             assert!(
                 matches!(
                     ingest_error_from_status(Status::new(code, "retry")),
@@ -1294,8 +1303,6 @@ mod tests {
             Code::Unauthenticated,
             Code::Internal,
             Code::DataLoss,
-            Code::Unknown,
-            Code::Cancelled,
         ] {
             assert!(
                 matches!(
@@ -1352,12 +1359,17 @@ mod tests {
         err_server.abort();
     }
 
-    struct StaticAckFlightService {
-        acks: Vec<Vec<u8>>,
+    enum MockDoPut {
+        StaticAcks(Vec<Vec<u8>>),
+        NeverReturn,
+    }
+
+    struct MockFlightService {
+        do_put: MockDoPut,
     }
 
     #[tonic::async_trait]
-    impl FlightService for StaticAckFlightService {
+    impl FlightService for MockFlightService {
         type HandshakeStream = BoxedStream<HandshakeResponse>;
         type ListFlightsStream = BoxedStream<FlightInfo>;
         type DoGetStream = BoxedStream<FlightData>;
@@ -1403,25 +1415,30 @@ mod tests {
             &self,
             request: Request<Streaming<FlightData>>,
         ) -> Result<Response<Self::DoPutStream>, Status> {
-            let incoming = request.into_inner();
-            let acks = std::collections::VecDeque::from(self.acks.clone());
-            let out: Self::DoPutStream = Box::pin(futures_util::stream::unfold(
-                (incoming, acks, false),
-                |(mut incoming, mut pending, mut drained)| async move {
-                    if !drained {
-                        while matches!(incoming.next().await, Some(Ok(_))) {}
-                        drained = true;
-                    }
-                    let next = pending.pop_front()?;
-                    Some((
-                        Ok(PutResult {
-                            app_metadata: next.into(),
-                        }),
-                        (incoming, pending, drained),
-                    ))
-                },
-            ));
-            Ok(Response::new(out))
+            match &self.do_put {
+                MockDoPut::NeverReturn => std::future::pending().await,
+                MockDoPut::StaticAcks(acks) => {
+                    let incoming = request.into_inner();
+                    let acks = std::collections::VecDeque::from(acks.clone());
+                    let out: Self::DoPutStream = Box::pin(futures_util::stream::unfold(
+                        (incoming, acks, false),
+                        |(mut incoming, mut pending, mut drained)| async move {
+                            if !drained {
+                                while matches!(incoming.next().await, Some(Ok(_))) {}
+                                drained = true;
+                            }
+                            let next = pending.pop_front()?;
+                            Some((
+                                Ok(PutResult {
+                                    app_metadata: next.into(),
+                                }),
+                                (incoming, pending, drained),
+                            ))
+                        },
+                    ));
+                    Ok(Response::new(out))
+                }
+            }
         }
         async fn do_exchange(
             &self,
@@ -1462,7 +1479,9 @@ mod tests {
             let incoming = tokio_stream_from_listener(listener);
             let server = tokio::spawn(async move {
                 let _ = Server::builder()
-                    .add_service(FlightServiceServer::new(StaticAckFlightService { acks }))
+                    .add_service(FlightServiceServer::new(MockFlightService {
+                        do_put: MockDoPut::StaticAcks(acks),
+                    }))
                     .serve_with_incoming(incoming)
                     .await;
             });
@@ -1533,5 +1552,100 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, IngestError::Unavailable(_)), "got {err:?}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_canonical_batch_maps_header_timeout_and_dropped_socket_to_unavailable() {
+        let cfg = SchemaConfig::default();
+        let batch = sample_canonical_batch(&cfg, 1);
+
+        // Case 1: server whose `do_put` never sends response headers triggers tonic's client-side
+        // request timeout (`Code::Cancelled` / "Timeout expired"). Pin a shorter `Endpoint`
+        // timeout than the outer `tokio::time::timeout` so tonic's timeout fires deterministically.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream_from_listener(listener);
+        let server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(FlightServiceServer::new(MockFlightService {
+                    do_put: MockDoPut::NeverReturn,
+                }))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .timeout(Duration::from_millis(50))
+            .connect()
+            .await
+            .unwrap();
+        let mut client = FlightServiceClient::new(channel);
+        let err = send_canonical_batch_with_timeout(
+            &mut client,
+            "tenant-a",
+            &batch,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, IngestError::Unavailable(msg) if !msg.contains("canonical Flight send timed out")),
+            "expected tonic Cancelled timeout to map to Unavailable, got {err:?}"
+        );
+        server.abort();
+
+        // Case 2: peer that accepts the HTTP/2 connection and drops the TCP socket mid-request
+        // triggers tonic's transport error (`Code::Unknown` / "transport error").
+        let drop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap();
+        let drop_peer = tokio::spawn(async move {
+            let (stream, _) = drop_listener.accept().await.unwrap();
+            // Send an empty HTTP/2 server SETTINGS frame so the client completes the handshake
+            // and writes the `do_put` request before we drop the socket.
+            let server_settings: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+            let mut written = 0;
+            while written < server_settings.len() {
+                stream.writable().await.unwrap();
+                match stream.try_write(&server_settings[written..]) {
+                    Ok(n) => written += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) => return,
+                }
+            }
+            let mut total_read = 0usize;
+            let mut buf = [0u8; 512];
+            while total_read <= 256 {
+                stream.readable().await.unwrap();
+                match stream.try_read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => total_read += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) => break,
+                }
+            }
+            drop(stream);
+        });
+        let mut drop_client = connect_canonical_client(format!("http://{drop_addr}"))
+            .await
+            .unwrap();
+        let err = send_canonical_batch_with_timeout(
+            &mut drop_client,
+            "tenant-a",
+            &batch,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                IngestError::Unavailable(msg)
+                    if !msg.is_empty()
+                        && !msg.contains("canonical Flight send timed out")
+                        && !msg.contains("without an acknowledgment")
+            ),
+            "expected dropped-socket transport error to map to Unavailable, got {err:?}"
+        );
+        drop_peer.await.unwrap();
     }
 }
