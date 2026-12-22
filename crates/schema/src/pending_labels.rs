@@ -131,6 +131,15 @@ impl PendingLabels {
         self.series.len() - 1
     }
 
+    /// Removes all stored series while retaining allocated buffer capacities.
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+        self.labels.clear();
+        self.hot.clear();
+        self.series.clear();
+        self.scratch.clear();
+    }
+
     /// Returns the metric name of `series`.
     pub(crate) fn name(&self, series: usize) -> &str {
         let (start, end) = self.series[series].name;
