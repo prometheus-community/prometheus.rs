@@ -17,19 +17,168 @@
 //! `shred_variant`, but hot labels never round-trip through the binary Variant encoding.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arrow_array::builder::{StringViewBuilder, make_view};
 use arrow_array::{ArrayRef, BinaryViewArray, StructArray};
 use arrow_buffer::{Buffer, NullBuffer, NullBufferBuilder, ScalarBuffer};
-use arrow_schema::{ArrowError, DataType, Field, Fields};
-use parquet_variant::{
-    ObjectBuilder, ParentState, ReadOnlyMetadataBuilder, ValueBuilder, VariantMetadata,
-    WritableMetadataBuilder,
-};
+use arrow_schema::{DataType, Field, Fields};
 
 use crate::pending_labels::LabelSet;
 use crate::{Error, Result};
+
+/// Parquet Variant binary encoding specification version.
+const VARIANT_SPEC_VERSION: u8 = 1;
+const VARIANT_BASIC_PRIMITIVE: u8 = 0;
+const VARIANT_BASIC_SHORT_STRING: u8 = 1;
+const VARIANT_BASIC_OBJECT: u8 = 2;
+const VARIANT_PRIMITIVE_STRING: u8 = 16;
+/// Maximum byte length stored in a Variant 1-byte short-string header (6-bit length).
+const MAX_SHORT_STRING_BYTES: usize = 0x3F;
+
+#[inline]
+const fn packed_int_size(max_value: usize) -> usize {
+    match max_value {
+        0..=0xFF => 1,
+        0x100..=0xFFFF => 2,
+        0x1_0000..=0xFF_FFFF => 3,
+        _ => 4,
+    }
+}
+
+#[inline]
+fn push_packed_int(dst: &mut Vec<u8>, value: usize, width: usize) {
+    dst.extend_from_slice(&value.to_le_bytes()[..width]);
+}
+
+#[inline]
+const fn encoded_string_len(value: &str) -> usize {
+    if value.len() <= MAX_SHORT_STRING_BYTES {
+        1 + value.len()
+    } else {
+        1 + 4 + value.len()
+    }
+}
+
+#[inline]
+fn push_variant_string(dst: &mut Vec<u8>, value: &str) {
+    if value.len() <= MAX_SHORT_STRING_BYTES {
+        dst.push(((value.len() as u8) << 2) | VARIANT_BASIC_SHORT_STRING);
+    } else {
+        dst.push((VARIANT_PRIMITIVE_STRING << 2) | VARIANT_BASIC_PRIMITIVE);
+        dst.extend_from_slice(&(value.len() as u32).to_le_bytes());
+    }
+    dst.extend_from_slice(value.as_bytes());
+}
+
+/// Appends one Parquet Variant v1 metadata dictionary for strictly sorted unique `names`.
+fn write_metadata_dict<'a>(
+    dst: &mut Vec<u8>,
+    names: impl ExactSizeIterator<Item = &'a str> + Clone,
+) -> Result<()> {
+    let nkeys = names.len();
+    let total_bytes = names
+        .clone()
+        .fold(0usize, |acc, name| acc.saturating_add(name.len()));
+    let offset_size = packed_int_size(total_bytes.max(nkeys));
+    // Layout: 1 header byte, `nkeys`, `nkeys + 1` offsets, then concatenated UTF-8 bytes.
+    let dict_len = 1usize
+        .saturating_add(nkeys.saturating_add(2).saturating_mul(offset_size))
+        .saturating_add(total_bytes);
+    check_view_buffer_len(
+        "label name dictionaries",
+        dst.len().saturating_add(dict_len),
+    )?;
+    dst.reserve(dict_len);
+
+    // Match `parquet-variant`'s `WritableMetadataBuilder` by leaving empty dictionaries unsorted.
+    let is_sorted = u8::from(nkeys > 0);
+    dst.push(VARIANT_SPEC_VERSION | (is_sorted << 4) | (((offset_size - 1) as u8) << 6));
+    push_packed_int(dst, nkeys, offset_size);
+
+    let mut offset = 0usize;
+    for name in names.clone() {
+        push_packed_int(dst, offset, offset_size);
+        offset += name.len();
+    }
+    push_packed_int(dst, offset, offset_size);
+    for name in names {
+        dst.extend_from_slice(name.as_bytes());
+    }
+    Ok(())
+}
+
+/// Appends one Parquet Variant v1 object for string `fields` already sorted by dictionary ID.
+///
+/// Writing the header directly avoids the per-row `IndexMap`, sort, and `Vec::splice` shift done by
+/// `parquet_variant::ObjectBuilder`.
+fn write_residual_object(dst: &mut Vec<u8>, fields: &[(usize, &str)]) -> Result<()> {
+    let num_fields = fields.len();
+    // `fields` comes from `LabelSet::residual` in strictly ascending key order, matching the sorted
+    // dictionary field IDs written by `write_metadata_dict`.
+    let max_id = fields.last().map_or(0, |&(id, _)| id);
+    let data_size = fields.iter().fold(0usize, |acc, &(_, value)| {
+        acc.saturating_add(encoded_string_len(value))
+    });
+    let id_size = packed_int_size(max_id);
+    let offset_size = packed_int_size(data_size);
+    let is_large = num_fields > u8::MAX as usize;
+    let count_size = if is_large { 4 } else { 1 };
+    let header_size = 1usize
+        .saturating_add(count_size)
+        .saturating_add(num_fields.saturating_mul(id_size))
+        .saturating_add(num_fields.saturating_add(1).saturating_mul(offset_size));
+    let total_len = header_size.saturating_add(data_size);
+    check_view_buffer_len(
+        "labels that are not shredded",
+        dst.len().saturating_add(total_len),
+    )?;
+    dst.reserve(total_len);
+
+    let header = (u8::from(is_large) << 6)
+        | (((id_size - 1) as u8) << 4)
+        | (((offset_size - 1) as u8) << 2)
+        | VARIANT_BASIC_OBJECT;
+    dst.push(header);
+    push_packed_int(dst, num_fields, count_size);
+    for &(id, _) in fields {
+        push_packed_int(dst, id, id_size);
+    }
+    let mut offset = 0usize;
+    for &(_, value) in fields {
+        push_packed_int(dst, offset, offset_size);
+        offset += encoded_string_len(value);
+    }
+    push_packed_int(dst, offset, offset_size);
+    for &(_, value) in fields {
+        push_variant_string(dst, value);
+    }
+    Ok(())
+}
+
+/// Deduplicates label-name dictionaries by key sequence without cloning keys into a `Vec`.
+#[derive(Clone, Copy)]
+struct NamesKey<'a>(LabelSet<'a>);
+
+impl PartialEq for NamesKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_names(other.0)
+    }
+}
+
+impl Eq for NamesKey<'_> {}
+
+impl Hash for NamesKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let names = self.0.names();
+        state.write_usize(names.len());
+        for name in names {
+            name.hash(state);
+        }
+    }
+}
 
 /// Builds the array for `field`, which must come from `labels_variant_field` with the hot labels the
 /// `rows` were stored with.
@@ -42,7 +191,7 @@ pub(crate) fn build_labels_column(field: &Field, rows: &[LabelSet<'_>]) -> Resul
     let metadata = MetadataColumn::build(rows)?;
     let mut columns = vec![
         Arc::new(metadata.to_array()?) as ArrayRef,
-        Arc::new(build_residual_values(&metadata, rows)?) as ArrayRef,
+        Arc::new(build_residual_values(rows)?) as ArrayRef,
     ];
     if let Some((_, typed_field)) = fields.find("typed_value") {
         let DataType::Struct(hot_fields) = typed_field.data_type() else {
@@ -72,11 +221,10 @@ struct MetadataColumn {
 
 impl MetadataColumn {
     fn build(rows: &[LabelSet<'_>]) -> Result<Self> {
-        let mut writer = WritableMetadataBuilder::default();
+        let mut bytes = Vec::new();
         let mut ends = Vec::new();
         let mut row_dicts: Vec<usize> = Vec::with_capacity(rows.len());
-        let mut dict_by_names: HashMap<Vec<&str>, usize> = HashMap::new();
-        let mut names: Vec<&str> = Vec::new();
+        let mut dict_by_names: HashMap<NamesKey<'_>, usize> = HashMap::new();
 
         for (i, row) in rows.iter().enumerate() {
             // Sorted rows mostly repeat the label names of the row above, so skip hashing then.
@@ -84,25 +232,18 @@ impl MetadataColumn {
                 row_dicts.push(row_dicts[i - 1]);
                 continue;
             }
-            names.clear();
-            names.extend(row.names());
-            let dict = match dict_by_names.get(names.as_slice()) {
-                Some(&dict) => dict,
-                None => {
-                    for name in &names {
-                        writer.upsert_field_name(name);
-                    }
-                    let end = writer.finish();
-                    check_view_buffer_len("label name dictionaries", end)?;
-                    ends.push(end);
-                    dict_by_names.insert(names.clone(), ends.len() - 1);
-                    ends.len() - 1
+            let dict = match dict_by_names.entry(NamesKey(*row)) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    write_metadata_dict(&mut bytes, row.names())?;
+                    ends.push(bytes.len());
+                    *entry.insert(ends.len() - 1)
                 }
             };
             row_dicts.push(dict);
         }
 
-        let bytes = Buffer::from_vec(writer.into_inner());
+        let bytes = Buffer::from_vec(bytes);
         Ok(Self {
             bytes,
             ends,
@@ -156,41 +297,25 @@ fn check_view_buffer_len(what: &str, len: usize) -> Result<()> {
 /// Encodes labels that are not shredded as one Variant object per row.
 ///
 /// When shredding, rows without such labels are null.
-fn build_residual_values(
-    metadata: &MetadataColumn,
-    rows: &[LabelSet<'_>],
-) -> Result<BinaryViewArray> {
-    let dicts = metadata
-        .dicts()
-        .map(|(_, bytes)| VariantMetadata::try_new(bytes))
-        .collect::<std::result::Result<Vec<_>, ArrowError>>()?;
-
-    // `VariantValueArrayBuilder` panics when its buffer outgrows the view offsets and does not expose
-    // the buffer length, so track the row boundaries here and return an error instead.
-    let mut values = ValueBuilder::new();
+fn build_residual_values(rows: &[LabelSet<'_>]) -> Result<BinaryViewArray> {
+    let mut values = Vec::new();
     let mut ends = Vec::with_capacity(rows.len());
     let mut nulls = NullBufferBuilder::new(rows.len());
-    for (row, &dict) in rows.iter().zip(&metadata.row_dicts) {
+    let mut fields: Vec<(usize, &str)> = Vec::new();
+    for row in rows {
         if row.is_shredded() && row.all_hot() {
-            ends.push(values.offset());
+            ends.push(values.len());
             nulls.append_null();
             continue;
         }
-        let dict = &dicts[dict];
-        let mut names = ReadOnlyMetadataBuilder::new(dict);
-        let mut object = ObjectBuilder::new(ParentState::variant(&mut values, &mut names), false);
-        // The dictionary holds exactly this row's label names in order. Passing its own strings
-        // lets the builder resolve field IDs without hashing.
-        for (i, value) in row.residual() {
-            object.try_insert(&dict[i], value)?;
-        }
-        object.finish();
-        check_view_buffer_len("labels that are not shredded", values.offset())?;
-        ends.push(values.offset());
+        fields.clear();
+        fields.extend(row.residual());
+        write_residual_object(&mut values, &fields)?;
+        ends.push(values.len());
         nulls.append_non_null();
     }
 
-    let bytes = Buffer::from_vec(values.into_inner());
+    let bytes = Buffer::from_vec(values);
     let mut start = 0;
     let views: ScalarBuffer<u128> = ends
         .into_iter()
@@ -372,5 +497,50 @@ mod tests {
         assert_eq!(num_buffers(&[inline.clone(), long]), [0, 1]);
         let long_name = labels(&[("a_long_label_name", "x")]);
         assert_eq!(num_buffers(&[inline, long_name]), [1, 0]);
+    }
+
+    #[test]
+    fn matches_encode_then_shred_across_width_boundaries() {
+        let s63 = "a".repeat(63);
+        let s64 = "b".repeat(64);
+        // 255-byte vs 256-byte total encoded string payload triggers 1-byte -> 2-byte offsets.
+        let s250 = "c".repeat(250);
+        let s251 = "d".repeat(251);
+        // > 65,535-byte string triggers 3-byte offsets in both metadata and residual objects.
+        let s70k = "e".repeat(70_000);
+        let k255 = "k".repeat(255);
+        let k256 = "m".repeat(256);
+
+        let sets = [
+            labels(&[("v", &s63)]),
+            labels(&[("v", &s64)]),
+            labels(&[("v", &s250)]),
+            labels(&[("v", &s251)]),
+            labels(&[("v", &s70k)]),
+            labels(&[(&k255, "1")]),
+            labels(&[(&k256, "2")]),
+        ];
+        let hot = ["job".to_owned()];
+        assert_eq!(
+            build(&hot, &sets).as_struct(),
+            &encode_then_shred(&hot, &sets)
+        );
+        assert_eq!(
+            build(&[], &sets).as_struct(),
+            &encode_then_shred(&[], &sets)
+        );
+
+        // 256 hot labels plus one residual label at sorted ID 256: `is_large == false`, `id_size == 2`.
+        let many_hot: Vec<String> = (0..256).map(|i| format!("h_{i:03}")).collect();
+        let mut high_id_row: Labels = many_hot
+            .iter()
+            .map(|k| (k.clone(), "1".to_owned()))
+            .collect();
+        high_id_row.push(("zzz_residual".to_owned(), "ok".to_owned()));
+        let high_id_sets = [high_id_row];
+        assert_eq!(
+            build(&many_hot, &high_id_sets).as_struct(),
+            &encode_then_shred(&many_hot, &high_id_sets)
+        );
     }
 }
