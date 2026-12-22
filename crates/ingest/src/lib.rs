@@ -38,7 +38,8 @@ pub use otap::{
 #[cfg(feature = "flight")]
 pub use otap_flight::{
     OTAP_FLUSH_APP_METADATA, OTAP_PAYLOAD_TYPE_METADATA_KEY, OtapBatchSink, OtapFlightService,
-    decode_otap_flight_data, encode_otap_flight_data,
+    OtapFlightStreamDecoder, OtapFlightStreamEncoder, decode_otap_flight_data,
+    encode_otap_flight_data,
 };
 pub use prometheus_schema::{FileMeta, PromBatch, SchemaConfig};
 pub use rw2::{

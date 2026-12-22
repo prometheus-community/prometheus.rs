@@ -18,11 +18,12 @@
 //! schema metadata to identify each [`OtapPayloadType`], and [`OTAP_FLUSH_APP_METADATA`] to delimit
 //! multi-batch flushes on one stream) rather than `otel-arrow`'s protobuf `BatchArrowRecords` RPC.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch};
 use arrow_flight::flight_descriptor::DescriptorType;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::{
@@ -32,6 +33,7 @@ use arrow_flight::{
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use arrow_schema::Schema;
 use futures_util::{Stream, StreamExt};
+use tonic::codec::CompressionEncoding;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::IngestError;
@@ -53,45 +55,126 @@ pub trait OtapBatchSink: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>>;
 }
 
-/// Encodes all non-empty tables of an [`OtapMetricBatch`] into Arrow Flight `FlightData` messages.
+fn payload_descriptor(kind: OtapPayloadType) -> FlightDescriptor {
+    FlightDescriptor {
+        r#type: DescriptorType::Cmd as i32,
+        cmd: kind.as_i32().to_string().into_bytes().into(),
+        path: Vec::new(),
+    }
+}
+
+struct EncodedTableState {
+    schema: Arc<Schema>,
+    dict_tracker: DictionaryTracker,
+}
+
+/// Stateful per-stream encoder emitting `Schema` and `DictionaryBatch` frames once per table and
+/// only `RecordBatch` frames on subsequent batches while schemas and dictionaries remain unchanged.
 ///
-/// Each table starts with an IPC schema `FlightData` carrying a `FlightDescriptor::cmd` set to its
-/// decimal [`OtapPayloadType`] discriminant followed by its dictionary and record-batch IPC frames.
-pub fn encode_otap_flight_data(otap: &OtapMetricBatch) -> Result<Vec<FlightData>, IngestError> {
-    let write_options = IpcWriteOptions::default();
-    let generator = IpcDataGenerator::default();
-    let mut out = Vec::new();
+/// Replacement `DictionaryBatch` frames (non-delta) are emitted when dictionary values change, and
+/// a fresh `Schema` resets a table's tracker when its schema changes. Every frame carries
+/// `FlightDescriptor::cmd` set to its decimal [`OtapPayloadType`] discriminant when routing a table
+/// without an immediately preceding `Schema`.
+#[derive(Default)]
+pub struct OtapFlightStreamEncoder {
+    write_options: IpcWriteOptions,
+    generator: IpcDataGenerator,
+    tables: HashMap<OtapPayloadType, EncodedTableState>,
+}
 
-    for (kind, batch) in otap.iter_tables() {
-        if batch.num_rows() == 0 {
-            continue;
-        }
-
-        let mut dict_tracker = DictionaryTracker::new(false);
-        let schema_ipc = generator.schema_to_bytes_with_dictionary_tracker(
-            batch.schema().as_ref(),
-            &mut dict_tracker,
-            &write_options,
-        );
-        let mut schema_flight = FlightData::from(schema_ipc);
-        schema_flight.flight_descriptor = Some(FlightDescriptor {
-            r#type: DescriptorType::Cmd as i32,
-            cmd: kind.as_i32().to_string().into_bytes().into(),
-            path: Vec::new(),
-        });
-        out.push(schema_flight);
-
-        let mut write_context = IpcWriteContext::default();
-        let (encoded_dicts, encoded_batch) = generator
-            .encode(batch, &mut dict_tracker, &write_options, &mut write_context)
-            .map_err(|e| IngestError::Schema(e.into()))?;
-        for dict in encoded_dicts {
-            out.push(FlightData::from(dict));
-        }
-        out.push(FlightData::from(encoded_batch));
+impl OtapFlightStreamEncoder {
+    /// Creates an empty stateful encoder with no cached schemas or dictionaries.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    Ok(out)
+    /// Encodes all non-empty tables of `otap` into `FlightData` messages on this stream.
+    pub fn encode(&mut self, otap: &OtapMetricBatch) -> Result<Vec<FlightData>, IngestError> {
+        let mut out = Vec::new();
+        for (kind, batch) in otap.iter_tables() {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let schema_changed = self
+                .tables
+                .get(&kind)
+                .is_none_or(|st| st.schema.as_ref() != batch.schema().as_ref());
+            let entry = if schema_changed {
+                let mut dict_tracker = DictionaryTracker::new(false);
+                let schema_ipc = self.generator.schema_to_bytes_with_dictionary_tracker(
+                    batch.schema().as_ref(),
+                    &mut dict_tracker,
+                    &self.write_options,
+                );
+                let mut schema_flight = FlightData::from(schema_ipc);
+                schema_flight.flight_descriptor = Some(payload_descriptor(kind));
+                out.push(schema_flight);
+                self.tables.insert(
+                    kind,
+                    EncodedTableState {
+                        schema: batch.schema(),
+                        dict_tracker,
+                    },
+                );
+                self.tables.get_mut(&kind).expect("just inserted")
+            } else {
+                self.tables.get_mut(&kind).expect("checked present")
+            };
+
+            let mut write_context = IpcWriteContext::default();
+            let (encoded_dicts, encoded_batch) = self
+                .generator
+                .encode(
+                    batch,
+                    &mut entry.dict_tracker,
+                    &self.write_options,
+                    &mut write_context,
+                )
+                .map_err(|e| IngestError::Schema(e.into()))?;
+            let mut need_descriptor = !schema_changed;
+            for dict in encoded_dicts {
+                let mut frame = FlightData::from(dict);
+                if need_descriptor {
+                    frame.flight_descriptor = Some(payload_descriptor(kind));
+                    need_descriptor = false;
+                }
+                out.push(frame);
+            }
+            let mut batch_frame = FlightData::from(encoded_batch);
+            if need_descriptor {
+                batch_frame.flight_descriptor = Some(payload_descriptor(kind));
+            }
+            out.push(batch_frame);
+        }
+        Ok(out)
+    }
+}
+
+/// Encodes all non-empty tables of an [`OtapMetricBatch`] into stateless Arrow Flight `FlightData`
+/// messages (one `Schema` plus any dictionaries and `RecordBatch` per table).
+pub fn encode_otap_flight_data(otap: &OtapMetricBatch) -> Result<Vec<FlightData>, IngestError> {
+    OtapFlightStreamEncoder::new().encode(otap)
+}
+
+fn parse_descriptor_cmd(
+    descriptor: Option<&FlightDescriptor>,
+) -> Result<Option<OtapPayloadType>, IngestError> {
+    let Some(desc) = descriptor.filter(|d| !d.cmd.is_empty()) else {
+        return Ok(None);
+    };
+    let raw = std::str::from_utf8(&desc.cmd).map_err(|e| {
+        IngestError::InvalidRequest(format!("invalid UTF-8 in FlightDescriptor.cmd: {e}"))
+    })?;
+    let code: i32 = raw.trim().parse().map_err(|e| {
+        IngestError::InvalidRequest(format!(
+            "invalid OTAP payload type in FlightDescriptor.cmd {raw:?}: {e}"
+        ))
+    })?;
+    let kind = OtapPayloadType::from_i32(code).ok_or_else(|| {
+        IngestError::InvalidRequest(format!("unsupported OTAP payload type {code}"))
+    })?;
+    Ok(Some(kind))
 }
 
 /// Parses an [`OtapPayloadType`] from a `FlightDescriptor::cmd` or Arrow `Schema` metadata.
@@ -99,20 +182,8 @@ fn resolve_payload_type(
     descriptor: Option<&FlightDescriptor>,
     schema: &Schema,
 ) -> Result<OtapPayloadType, IngestError> {
-    if let Some(desc) = descriptor
-        && !desc.cmd.is_empty()
-    {
-        let raw = std::str::from_utf8(&desc.cmd).map_err(|e| {
-            IngestError::InvalidRequest(format!("invalid UTF-8 in FlightDescriptor.cmd: {e}"))
-        })?;
-        let code: i32 = raw.trim().parse().map_err(|e| {
-            IngestError::InvalidRequest(format!(
-                "invalid OTAP payload type in FlightDescriptor.cmd {raw:?}: {e}"
-            ))
-        })?;
-        return OtapPayloadType::from_i32(code).ok_or_else(|| {
-            IngestError::InvalidRequest(format!("unsupported OTAP payload type {code}"))
-        });
+    if let Some(kind) = parse_descriptor_cmd(descriptor)? {
+        return Ok(kind);
     }
 
     if let Some(raw) = schema.metadata().get(OTAP_PAYLOAD_TYPE_METADATA_KEY) {
@@ -145,22 +216,28 @@ impl<S: OtapBatchSink> OtapFlightService<S> {
         Self { config, sink }
     }
 
-    /// Wraps this service into a tonic [`FlightServiceServer`] with decoding message limits
-    /// aligned to [`OtapConfig::max_batch_bytes`].
+    /// Wraps this service into a tonic [`FlightServiceServer`] with Zstd transport compression and
+    /// decoding message limits aligned to [`OtapConfig::max_batch_bytes`].
     #[must_use]
     pub fn into_server(self) -> FlightServiceServer<Self> {
         let max_msg_bytes = self.config.max_batch_bytes();
-        FlightServiceServer::new(self).max_decoding_message_size(max_msg_bytes)
+        // tonic enforces `max_decoding_message_size` on decompressed bytes, bounding Zstd bombs.
+        FlightServiceServer::new(self)
+            .max_decoding_message_size(max_msg_bytes)
+            .accept_compressed(CompressionEncoding::Zstd)
+            .send_compressed(CompressionEncoding::Zstd)
     }
 }
 
 type BoxedStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
-/// Decodes one `FlightData` message sequence for a single table (schema + optional dicts + batch).
+/// Cached per-table Arrow IPC schema and dictionaries retained across flushes on one stream.
 struct ActiveTableDecoder {
     payload_type: OtapPayloadType,
     schema: Arc<Schema>,
-    dictionaries_by_id: std::collections::HashMap<i64, arrow_array::ArrayRef>,
+    dictionaries_by_id: HashMap<i64, ArrayRef>,
+    dict_bytes: usize,
+    seen_dicts_in_batch: HashSet<i64>,
 }
 
 impl ActiveTableDecoder {
@@ -173,7 +250,9 @@ impl ActiveTableDecoder {
         Ok(Self {
             payload_type,
             schema,
-            dictionaries_by_id: std::collections::HashMap::new(),
+            dictionaries_by_id: HashMap::new(),
+            dict_bytes: 0,
+            seen_dicts_in_batch: HashSet::new(),
         })
     }
 
@@ -181,6 +260,7 @@ impl ActiveTableDecoder {
         &mut self,
         msg: &FlightData,
         buffered_bytes: &mut usize,
+        cached_dict_bytes: &mut usize,
         max_batch_bytes: usize,
     ) -> Result<Option<RecordBatch>, IngestError> {
         let message = arrow_ipc::root_as_message(&msg.data_header[..])
@@ -202,12 +282,16 @@ impl ActiveTableDecoder {
                     ));
                 }
                 let dict_id = dict_batch.id();
-                if self.dictionaries_by_id.contains_key(&dict_id) {
+                if !self.seen_dicts_in_batch.insert(dict_id) {
                     return Err(IngestError::InvalidRequest(format!(
                         "duplicate IPC dictionary id {dict_id} for table {:?}",
                         self.payload_type
                     )));
                 }
+                let prev_bytes = self
+                    .dictionaries_by_id
+                    .get(&dict_id)
+                    .map_or(0, |a| a.get_array_memory_size());
                 arrow_ipc::reader::read_dictionary(
                     &body,
                     dict_batch,
@@ -218,13 +302,21 @@ impl ActiveTableDecoder {
                 .map_err(|e| {
                     IngestError::InvalidRequest(format!("invalid IPC dictionary batch: {e}"))
                 })?;
-                if let Some(arr) = self.dictionaries_by_id.get(&dict_id) {
-                    *buffered_bytes = buffered_bytes.saturating_add(arr.get_array_memory_size());
-                    if *buffered_bytes > max_batch_bytes {
-                        return Err(IngestError::PayloadTooLarge {
-                            limit: max_batch_bytes,
-                        });
-                    }
+                let new_bytes = self
+                    .dictionaries_by_id
+                    .get(&dict_id)
+                    .map_or(0, |a| a.get_array_memory_size());
+                self.dict_bytes = self
+                    .dict_bytes
+                    .saturating_sub(prev_bytes)
+                    .saturating_add(new_bytes);
+                *cached_dict_bytes = cached_dict_bytes
+                    .saturating_sub(prev_bytes)
+                    .saturating_add(new_bytes);
+                if cached_dict_bytes.saturating_add(*buffered_bytes) > max_batch_bytes {
+                    return Err(IngestError::PayloadTooLarge {
+                        limit: max_batch_bytes,
+                    });
                 }
                 Ok(None)
             }
@@ -249,7 +341,7 @@ impl ActiveTableDecoder {
                     IngestError::InvalidRequest(format!("invalid IPC record batch: {e}"))
                 })?;
                 *buffered_bytes = buffered_bytes.saturating_add(batch.get_array_memory_size());
-                if *buffered_bytes > max_batch_bytes {
+                if cached_dict_bytes.saturating_add(*buffered_bytes) > max_batch_bytes {
                     return Err(IngestError::PayloadTooLarge {
                         limit: max_batch_bytes,
                     });
@@ -263,32 +355,45 @@ impl ActiveTableDecoder {
     }
 }
 
-/// Bounded assembler accumulating Arrow Flight IPC frames into one [`OtapMetricBatch`].
-struct FlightBatchAssembler {
-    active: Option<ActiveTableDecoder>,
+/// Stateful, bounded decoder accumulating Arrow Flight IPC frames into [`OtapMetricBatch`]es while
+/// retaining each table's Arrow schema and dictionaries across flushes on the same stream.
+pub struct OtapFlightStreamDecoder {
+    decoders: HashMap<OtapPayloadType, ActiveTableDecoder>,
+    active_type: Option<OtapPayloadType>,
     pending_batch: OtapMetricBatch,
     buffered_bytes: usize,
+    cached_dict_bytes: usize,
     max_batch_bytes: usize,
 }
 
-impl FlightBatchAssembler {
-    fn new(max_batch_bytes: usize) -> Self {
-        Self {
-            active: None,
+impl OtapFlightStreamDecoder {
+    /// Creates a stateful decoder enforcing `max_batch_bytes` across cached dictionaries plus
+    /// buffered bytes in the active batch.
+    pub fn new(max_batch_bytes: usize) -> Result<Self, IngestError> {
+        if max_batch_bytes == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_batch_bytes must be greater than zero".to_owned(),
+            ));
+        }
+        Ok(Self {
+            decoders: HashMap::new(),
+            active_type: None,
             pending_batch: OtapMetricBatch::default(),
             buffered_bytes: 0,
+            cached_dict_bytes: 0,
             max_batch_bytes,
-        }
+        })
     }
 
-    fn push_frame(&mut self, msg: &FlightData) -> Result<(), IngestError> {
+    /// Feeds one `FlightData` frame into the stream decoder.
+    pub fn push_frame(&mut self, msg: &FlightData) -> Result<(), IngestError> {
         let frame_bytes = msg
             .data_header
             .len()
             .saturating_add(msg.data_body.len())
             .saturating_add(msg.app_metadata.len());
         self.buffered_bytes = self.buffered_bytes.saturating_add(frame_bytes);
-        if self.buffered_bytes > self.max_batch_bytes {
+        if self.cached_dict_bytes.saturating_add(self.buffered_bytes) > self.max_batch_bytes {
             return Err(IngestError::PayloadTooLarge {
                 limit: self.max_batch_bytes,
             });
@@ -306,58 +411,78 @@ impl FlightBatchAssembler {
 
         if is_schema_flight_message(msg)? {
             let dec = ActiveTableDecoder::from_schema_msg(msg)?;
-            if self.pending_batch.has_table(dec.payload_type) {
+            let kind = dec.payload_type;
+            if self.pending_batch.has_table(kind) {
                 return Err(IngestError::InvalidRequest(format!(
-                    "duplicate OTAP table {:?} received before flush",
-                    dec.payload_type
+                    "duplicate OTAP table {kind:?} received before flush"
                 )));
             }
-            self.active = Some(dec);
+            if let Some(old) = self.decoders.insert(kind, dec) {
+                self.cached_dict_bytes = self.cached_dict_bytes.saturating_sub(old.dict_bytes);
+            }
+            self.active_type = Some(kind);
             return Ok(());
         }
 
-        let dec = self.active.as_mut().ok_or_else(|| {
-            IngestError::InvalidRequest(
-                "received Flight data frame before schema header".to_owned(),
-            )
+        let target_type = match parse_descriptor_cmd(msg.flight_descriptor.as_ref())? {
+            Some(kind) => {
+                self.active_type = Some(kind);
+                kind
+            }
+            None => self.active_type.ok_or_else(|| {
+                IngestError::InvalidRequest(
+                    "received Flight data frame before schema header".to_owned(),
+                )
+            })?,
+        };
+        let dec = self.decoders.get_mut(&target_type).ok_or_else(|| {
+            IngestError::InvalidRequest(format!(
+                "received Flight data frame for {target_type:?} before schema header"
+            ))
         })?;
-        if let Some(batch) =
-            dec.decode_message(msg, &mut self.buffered_bytes, self.max_batch_bytes)?
-        {
-            if self.pending_batch.has_table(dec.payload_type) {
+        if let Some(batch) = dec.decode_message(
+            msg,
+            &mut self.buffered_bytes,
+            &mut self.cached_dict_bytes,
+            self.max_batch_bytes,
+        )? {
+            if self.pending_batch.has_table(target_type) {
                 return Err(IngestError::InvalidRequest(format!(
-                    "duplicate OTAP table {:?} received before flush",
-                    dec.payload_type
+                    "duplicate OTAP table {target_type:?} received before flush"
                 )));
             }
-            self.pending_batch.set_table(dec.payload_type, batch);
+            self.pending_batch.set_table(target_type, batch);
         }
         Ok(())
     }
 
-    fn take_batch(&mut self) -> OtapMetricBatch {
-        self.active = None;
+    /// Drains all pending tables for the current flush while retaining cached schemas and
+    /// dictionaries for subsequent batches on the stream.
+    pub fn take_batch(&mut self) -> OtapMetricBatch {
+        self.active_type = None;
         self.buffered_bytes = 0;
+        for dec in self.decoders.values_mut() {
+            dec.seen_dicts_in_batch.clear();
+        }
         std::mem::take(&mut self.pending_batch)
+    }
+
+    /// Convenience helper decoding a complete batch's frames and draining the resulting batch.
+    pub fn decode_batch(&mut self, frames: &[FlightData]) -> Result<OtapMetricBatch, IngestError> {
+        for frame in frames {
+            self.push_frame(frame)?;
+        }
+        Ok(self.take_batch())
     }
 }
 
-/// Decodes a single batch of Arrow Flight `FlightData` frames (as emitted by
+/// Decodes a single stateless batch of Arrow Flight `FlightData` frames (as emitted by
 /// [`encode_otap_flight_data`]) into an [`OtapMetricBatch`], enforcing `max_batch_bytes`.
 pub fn decode_otap_flight_data(
     frames: &[FlightData],
     max_batch_bytes: usize,
 ) -> Result<OtapMetricBatch, IngestError> {
-    if max_batch_bytes == 0 {
-        return Err(IngestError::InvalidConfig(
-            "max_batch_bytes must be greater than zero".to_owned(),
-        ));
-    }
-    let mut assembler = FlightBatchAssembler::new(max_batch_bytes);
-    for frame in frames {
-        assembler.push_frame(frame)?;
-    }
-    Ok(assembler.take_batch())
+    OtapFlightStreamDecoder::new(max_batch_bytes)?.decode_batch(frames)
 }
 
 fn is_schema_flight_message(msg: &FlightData) -> Result<bool, IngestError> {
@@ -427,15 +552,19 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
     ) -> Result<Response<Self::DoPutStream>, Status> {
         struct DoPutState<S> {
             stream: Streaming<FlightData>,
-            assembler: FlightBatchAssembler,
+            assembler: OtapFlightStreamDecoder,
             normalizer: OtapNormalizer,
             sink: Arc<S>,
             done: bool,
         }
 
+        let assembler = match OtapFlightStreamDecoder::new(self.config.max_batch_bytes()) {
+            Ok(a) => a,
+            Err(e) => return Err(e.grpc_status()),
+        };
         let state = DoPutState {
             stream: request.into_inner(),
-            assembler: FlightBatchAssembler::new(self.config.max_batch_bytes()),
+            assembler,
             normalizer: OtapNormalizer::new(self.config.clone()),
             sink: Arc::clone(&self.sink),
             done: false,
@@ -1162,6 +1291,87 @@ mod tests {
             client.list_actions(Empty {}).await.unwrap_err().code(),
             Code::Unimplemented
         );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn flight_do_put_supports_stateful_dictionary_reuse_replacement_and_zstd() {
+        let sink = Arc::new(CollectingSink {
+            batches: Mutex::new(Vec::new()),
+        });
+        let (client, server_task) =
+            spawn_flight_server(OtapConfig::default(), Arc::clone(&sink)).await;
+        let mut client = client
+            .send_compressed(CompressionEncoding::Zstd)
+            .accept_compressed(CompressionEncoding::Zstd);
+
+        let (tx, rx) = test_channel();
+        let mut acks = client.do_put(rx).await.unwrap().into_inner();
+        let mut encoder = OtapFlightStreamEncoder::new();
+
+        // Batch 1: emits Schema + DictionaryBatch + RecordBatch frames.
+        let batch1 = dict_otap_batch_with_resource("tenant-a");
+        let mut frames1 = encoder.encode(&batch1).unwrap();
+        frames1.last_mut().unwrap().app_metadata = OTAP_FLUSH_APP_METADATA.to_vec().into();
+        for f in frames1 {
+            tx.send(f);
+        }
+        let ack1 = acks.message().await.unwrap().unwrap();
+        assert_eq!(ack1.app_metadata.as_ref(), 1u64.to_le_bytes());
+
+        // Batch 2: identical schema and dictionaries -> RecordBatch frames only.
+        let mut frames2 = encoder.encode(&batch1).unwrap();
+        assert!(
+            frames2.iter().all(|f| {
+                arrow_ipc::root_as_message(&f.data_header)
+                    .unwrap()
+                    .header_type()
+                    == arrow_ipc::MessageHeader::RecordBatch
+            }),
+            "expected RecordBatch-only frames on steady-state batch, got {} frames",
+            frames2.len()
+        );
+        frames2.last_mut().unwrap().app_metadata = OTAP_FLUSH_APP_METADATA.to_vec().into();
+        for f in frames2 {
+            tx.send(f);
+        }
+        let ack2 = acks.message().await.unwrap().unwrap();
+        assert_eq!(ack2.app_metadata.as_ref(), 1u64.to_le_bytes());
+
+        // Batch 3: changed dictionary value -> replacement DictionaryBatch updates label value.
+        let batch3 = dict_otap_batch_with_resource("tenant-b");
+        let mut frames3 = encoder.encode(&batch3).unwrap();
+        frames3.last_mut().unwrap().app_metadata = OTAP_FLUSH_APP_METADATA.to_vec().into();
+        for f in frames3 {
+            tx.send(f);
+        }
+        let ack3 = acks.message().await.unwrap().unwrap();
+        assert_eq!(ack3.app_metadata.as_ref(), 1u64.to_le_bytes());
+        tx.close();
+        assert!(acks.message().await.unwrap().is_none());
+
+        let batches = sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].batch, batches[1].batch);
+        assert_ne!(batches[1].batch, batches[2].batch);
+        let mut expected_b3 = OtapNormalizer::new(OtapConfig::default());
+        assert_eq!(
+            batches[2].batch,
+            expected_b3.normalize(&batch3).unwrap().batch
+        );
+
+        // Cached dictionaries count against max_batch_bytes on subsequent batches.
+        let mut dec = OtapFlightStreamDecoder::new(1024 * 1024).unwrap();
+        let full = encode_otap_flight_data(&batch1).unwrap();
+        dec.decode_batch(&full).unwrap();
+        let cached = dec.cached_dict_bytes;
+        assert!(cached > 0);
+        let mut tight = OtapFlightStreamDecoder::new(cached).unwrap();
+        assert!(matches!(
+            tight.decode_batch(&full),
+            Err(IngestError::PayloadTooLarge { .. })
+        ));
 
         server_task.abort();
     }
