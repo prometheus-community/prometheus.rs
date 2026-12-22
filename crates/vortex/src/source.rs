@@ -52,6 +52,8 @@ use vortex::expr::{Expression, and, eq, get_item, gt_eq, lit, lt_eq, root, selec
 use vortex::extension::datetime::{TimeUnit, Timestamp, TimestampOptions};
 use vortex::file::{Footer, OpenOptionsSessionExt, VortexFile};
 use vortex::functions::variant_get::VariantPath as VxVariantPath;
+use vortex::io::VortexReadAt;
+use vortex::layout::segments::SegmentCache;
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
 
@@ -59,10 +61,21 @@ use crate::default_session;
 use crate::reader::{ChunkArrowExporter, validate_file_layout};
 
 /// Storage backing for one `.vortex` file registered in [`LocalVortexSource`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum FileBacking {
     Path(PathBuf),
     Buffer(ByteBuffer),
+    ReadAt(Arc<dyn VortexReadAt>),
+}
+
+impl fmt::Debug for FileBacking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(p) => f.debug_tuple("Path").field(p).finish(),
+            Self::Buffer(b) => f.debug_tuple("Buffer").field(b).finish(),
+            Self::ReadAt(r) => f.debug_tuple("ReadAt").field(&r.uri()).finish(),
+        }
+    }
 }
 
 /// One `.vortex` file paired with its [`FileMeta`] and validated Arrow [`SchemaRef`].
@@ -75,6 +88,8 @@ pub struct VortexFileEntry {
     /// Lazily cached Vortex footer (runtime-agnostic so clones and `Engine::blocking()` reuse
     /// parsed footers across runtimes without extra tail I/O).
     cached_footer: Arc<OnceLock<Footer>>,
+    /// Optional Vortex segment cache consulted before reading segments from `backing`.
+    segment_cache: Option<Arc<dyn SegmentCache>>,
 }
 
 impl fmt::Debug for VortexFileEntry {
@@ -84,6 +99,7 @@ impl fmt::Debug for VortexFileEntry {
             .field("meta", &self.meta)
             .field("hot_labels", &self.hot_labels)
             .field("footer_cached", &self.cached_footer.get().is_some())
+            .field("segment_cache", &self.segment_cache.is_some())
             .finish()
     }
 }
@@ -102,6 +118,7 @@ impl VortexFileEntry {
             schema,
             hot_labels,
             cached_footer: Arc::new(OnceLock::new()),
+            segment_cache: None,
         })
     }
 
@@ -118,7 +135,37 @@ impl VortexFileEntry {
             schema,
             hot_labels,
             cached_footer: Arc::new(OnceLock::new()),
+            segment_cache: None,
         })
+    }
+
+    /// Registers a `.vortex` file read through any Vortex [`VortexReadAt`], such as
+    /// `T4ReadAt` over a `t4` block cache (feature `t4`).
+    ///
+    /// Opened handles are cached per Tokio runtime, as for [`Self::from_path`], because a reader
+    /// may bind I/O to the runtime that first polled it.
+    pub fn from_read_at(
+        reader: Arc<dyn VortexReadAt>,
+        meta: FileMeta,
+        schema: SchemaRef,
+    ) -> crate::Result<Self> {
+        let hot_labels = validate_entry(&meta, schema.as_ref())?;
+        Ok(Self {
+            backing: FileBacking::ReadAt(reader),
+            meta,
+            schema,
+            hot_labels,
+            cached_footer: Arc::new(OnceLock::new()),
+            segment_cache: None,
+        })
+    }
+
+    /// Serves segment reads through `cache` before the backing reader.
+    ///
+    /// Ignored for [`Self::from_buffer`] entries, which slice their in-memory buffer directly.
+    pub fn with_segment_cache(mut self, cache: Arc<dyn SegmentCache>) -> Self {
+        self.segment_cache = Some(cache);
+        self
     }
 
     /// Returns the file's [`FileMeta`].
@@ -169,7 +216,7 @@ impl CachedFile {
     fn for_backing(backing: &FileBacking) -> Self {
         match backing {
             FileBacking::Buffer(_) => Self::Buffer(OnceLock::new()),
-            FileBacking::Path(_) => Self::Path(RwLock::new(None)),
+            FileBacking::Path(_) | FileBacking::ReadAt(_) => Self::Path(RwLock::new(None)),
         }
     }
 }
@@ -640,9 +687,15 @@ async fn open_entry(
         // segments before the footer is cached for this immutable entry.
         opts = opts.include_metadata();
     }
+    if let Some(cache) = &entry.segment_cache
+        && !matches!(entry.backing, FileBacking::Buffer(_))
+    {
+        opts = opts.with_segment_cache(Arc::clone(cache));
+    }
     let file = match &entry.backing {
         FileBacking::Path(p) => opts.open_path(p).await?,
         FileBacking::Buffer(b) => opts.open_buffer(b.clone())?,
+        FileBacking::ReadAt(r) => opts.open(Arc::clone(r)).await?,
     };
     if cached_footer.is_none() {
         validate_file_layout(&file, entry.schema.as_ref(), &entry.hot_labels)?;

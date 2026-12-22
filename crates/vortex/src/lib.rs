@@ -20,11 +20,17 @@
 mod reader;
 #[cfg(feature = "promql")]
 mod source;
+#[cfg(feature = "t4")]
+mod t4_cache;
 mod writer;
 
 pub use reader::{open_vortex_buffer, open_vortex_file, read_all_batches};
 #[cfg(feature = "promql")]
 pub use source::{LocalVortexSource, VortexFileEntry};
+#[cfg(feature = "t4")]
+pub use t4_cache::{
+    DEFAULT_T4_CONCURRENCY, RemoteCache, RemoteFile, RemoteStorage, T4ReadAt, open_vortex_t4,
+};
 pub use vortex::buffer::ByteBuffer;
 pub use vortex::error::VortexError;
 pub use vortex::file::VortexFile;

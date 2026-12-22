@@ -23,6 +23,9 @@ promql = [
     "dep:promql-engine",
     "dep:promql-parser",
 ]
+# Experimental `T4ReadAt` adapter over the `t4` block cache (https://github.com/spiraldb/t4),
+# without its `object_store` wrapper or Linux `io_uring` backend.
+t4 = ["dep:t4"]
 
 [dependencies]
 arrow-array = { workspace = true }
@@ -36,12 +39,16 @@ parquet-variant-compute = { workspace = true, optional = true }
 prometheus-schema = { workspace = true }
 promql-engine = { workspace = true, optional = true }
 promql-parser = { workspace = true, optional = true }
+t4 = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt"] }
 vortex = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 benchfmt = { workspace = true }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 parquet-variant = { workspace = true }
 parquet-variant-compute = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
@@ -49,6 +56,11 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 [[bench]]
 name = "vortex"
 harness = false
+
+[[bench]]
+name = "t4"
+harness = false
+required-features = ["promql", "t4"]
 
 [lints]
 workspace = true

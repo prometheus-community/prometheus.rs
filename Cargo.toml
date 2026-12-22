@@ -40,6 +40,10 @@ arrow-select = "60.2.0"
 benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", tag = "v0.1.0" }
 parquet-variant = "60.2.0"
 parquet-variant-compute = "60.2.0"
+# Experimental read-through block cache, opt-in via `prometheus-vortex/t4`. Pinned to git because
+# `RemoteCache`/`RemoteStorage` (no `object_store`) are unreleased; crates.io 0.3.2 only ships
+# the `object_store` wrapper. Default features off drops `object_store` and Linux `io_uring`.
+t4 = { git = "https://github.com/spiraldb/t4", rev = "3e8989e063cd8c079ea32b7e7058a384cefa5723", default-features = false }
 thiserror = "2.0"
 # Temporary pin to merged https://github.com/vortex-data/vortex/pull/13606 until released on crates.io,
 # which gates `custom-labels` (libclang/bindgen), `smol`, `url`, and `moka` behind features.
