@@ -15,11 +15,12 @@
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::stream::BoxStream;
+use futures_util::stream::{self, BoxStream};
 use futures_util::{StreamExt, future};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
@@ -33,6 +34,7 @@ use prometheus_catalog::{
     ObjectStoreCatalogConfig, PruneQuery, Resolution,
 };
 use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
+use tokio::sync::Notify;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -508,6 +510,27 @@ async fn compaction_rejects_mixed_tenant_or_resolution() {
     assert_eq!(cat.retired_files().await.unwrap().len(), 0);
 }
 
+#[derive(Debug)]
+struct Gate {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl Gate {
+    fn new() -> (Self, Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        (
+            Self {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+            entered,
+            release,
+        )
+    }
+}
+
 #[derive(Default, Debug)]
 struct Faults {
     /// When true, `PutMode::Create` writes to `.commit.json` persist to `inner` and then return
@@ -519,6 +542,13 @@ struct Faults {
     hidden_list_calls: Option<usize>,
     /// Optional path prefix for which `put_opts` fails with a generic store error.
     fail_put_prefix: Option<String>,
+    /// One-shot gate pausing the next `list` / `list_with_offset` before listing the inner store.
+    gate_list_once: Option<Gate>,
+    /// One-shot gate capturing the inner listing first and pausing before yielding it, simulating
+    /// a listing that raced ahead of a newer commit.
+    capture_then_gate_list_once: Option<Gate>,
+    /// One-shot gate pausing the next `put_opts` for an exact object path before writing.
+    gate_put_path_once: Option<(String, Gate)>,
 }
 
 #[derive(Debug)]
@@ -526,6 +556,7 @@ struct FaultStore {
     inner: Arc<dyn ObjectStore>,
     faults: Mutex<Faults>,
     commit_get_calls: AtomicU64,
+    list_calls: AtomicUsize,
 }
 
 impl FaultStore {
@@ -534,7 +565,67 @@ impl FaultStore {
             inner,
             faults: Mutex::new(faults),
             commit_get_calls: AtomicU64::new(0),
+            list_calls: AtomicUsize::new(0),
         }
+    }
+
+    fn take_list_gates(&self) -> (Option<Gate>, Option<Gate>) {
+        let mut f = self.faults.lock().unwrap();
+        (
+            f.gate_list_once.take(),
+            f.capture_then_gate_list_once.take(),
+        )
+    }
+
+    fn take_put_gate(&self, path: &ObjectPath) -> Option<Gate> {
+        let mut f = self.faults.lock().unwrap();
+        let matches = f
+            .gate_put_path_once
+            .as_ref()
+            .is_some_and(|(p, _)| p.as_str() == path.as_ref());
+        if matches {
+            f.gate_put_path_once.take().map(|(_, g)| g)
+        } else {
+            None
+        }
+    }
+
+    fn wrap_list(
+        &self,
+        inner_stream: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        let hidden = self.take_hidden_path();
+        let (before_gate, capture_gate) = self.take_list_gates();
+        let filtered = inner_stream
+            .filter(move |item| {
+                let keep = match (item, &hidden) {
+                    (Ok(meta), Some(h)) => meta.location.as_ref() != h.as_str(),
+                    _ => true,
+                };
+                future::ready(keep)
+            })
+            .boxed();
+        if let Some(gate) = capture_gate {
+            return stream::once(async move {
+                let items: Vec<_> = filtered.collect().await;
+                gate.entered.notify_one();
+                gate.release.notified().await;
+                stream::iter(items)
+            })
+            .flatten()
+            .boxed();
+        }
+        if let Some(gate) = before_gate {
+            return stream::once(async move {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+                filtered
+            })
+            .flatten()
+            .boxed();
+        }
+        filtered
     }
 
     fn take_hidden_path(&self) -> Option<String> {
@@ -565,6 +656,10 @@ impl ObjectStore for FaultStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if let Some(gate) = self.take_put_gate(location) {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
         let (fail_put, fake_exists) = {
             let f = self.faults.lock().unwrap();
             let fail = f
@@ -628,17 +723,7 @@ impl ObjectStore for FaultStore {
         &self,
         prefix: Option<&ObjectPath>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let hidden = self.take_hidden_path();
-        self.inner
-            .list(prefix)
-            .filter(move |item| {
-                let keep = match (item, &hidden) {
-                    (Ok(meta), Some(h)) => meta.location.as_ref() != h.as_str(),
-                    _ => true,
-                };
-                future::ready(keep)
-            })
-            .boxed()
+        self.wrap_list(self.inner.list(prefix))
     }
 
     fn list_with_offset(
@@ -646,17 +731,7 @@ impl ObjectStore for FaultStore {
         prefix: Option<&ObjectPath>,
         offset: &ObjectPath,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let hidden = self.take_hidden_path();
-        self.inner
-            .list_with_offset(prefix, offset)
-            .filter(move |item| {
-                let keep = match (item, &hidden) {
-                    (Ok(meta), Some(h)) => meta.location.as_ref() != h.as_str(),
-                    _ => true,
-                };
-                future::ready(keep)
-            })
-            .boxed()
+        self.wrap_list(self.inner.list_with_offset(prefix, offset))
     }
 
     async fn list_with_delimiter(
@@ -970,4 +1045,160 @@ async fn register_l0_skips_checkpoints_and_compaction_checkpoints_on_version_del
             .is_ok()
     );
     assert_eq!(ingester_store.commit_get_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn concurrent_refreshes_coalesce_into_one_listing() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    writer
+        .register_l0(vec![descriptor("f1", "t1", 0, 100, 200, &["up"])])
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let reader = Arc::new(
+        ObjectStoreCatalog::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap(),
+    );
+    assert_eq!(reader.refresh().await.unwrap(), 1);
+
+    writer
+        .register_l0(vec![descriptor("f2", "t1", 0, 200, 300, &["up"])])
+        .await
+        .unwrap();
+
+    let (gate, entered, release) = Gate::new();
+    faulty.faults.lock().unwrap().gate_list_once = Some(gate);
+    faulty.list_calls.store(0, Ordering::SeqCst);
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let cat = Arc::clone(&reader);
+        handles.push(tokio::spawn(async move { cat.refresh().await }));
+    }
+
+    entered.notified().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 1);
+
+    release.notify_one();
+    for h in handles {
+        assert_eq!(h.await.unwrap().unwrap(), 2);
+    }
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancelled_refresh_releases_leadership_for_waiter() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    writer
+        .register_l0(vec![descriptor("f1", "t1", 0, 100, 200, &["up"])])
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let reader = Arc::new(
+        ObjectStoreCatalog::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap(),
+    );
+    assert_eq!(reader.refresh().await.unwrap(), 1);
+
+    writer
+        .register_l0(vec![descriptor("f2", "t1", 0, 200, 300, &["up"])])
+        .await
+        .unwrap();
+
+    let (gate, entered, _release) = Gate::new();
+    faulty.faults.lock().unwrap().gate_list_once = Some(gate);
+
+    let r1 = {
+        let cat = Arc::clone(&reader);
+        tokio::spawn(async move { cat.refresh().await })
+    };
+    entered.notified().await;
+
+    let r2 = {
+        let cat = Arc::clone(&reader);
+        tokio::spawn(async move { cat.refresh().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    r1.abort();
+    assert_eq!(r2.await.unwrap().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn compaction_retry_does_not_join_stale_in_flight_refresh() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let external = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    external
+        .register_l0(vec![
+            descriptor("a", "t1", 0, 100, 200, &["up"]),
+            descriptor("b", "t1", 0, 200, 300, &["up"]),
+            descriptor("c", "t1", 0, 300, 400, &["cpu"]),
+            descriptor("d", "t1", 0, 400, 500, &["cpu"]),
+        ])
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    // Allow only 2 attempts (initial try + 1 retry) so reusing the stale in-flight refresh would
+    // hit AlreadyExists on version 2 again and fail with RetriesExhausted.
+    let mut cfg = fast_config(10);
+    cfg.max_commit_retries = 2;
+    let catalog = Arc::new(
+        ObjectStoreCatalog::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, cfg).unwrap(),
+    );
+    assert_eq!(catalog.refresh().await.unwrap(), 1);
+
+    let (put_gate, put_entered, put_release) = Gate::new();
+    faulty.faults.lock().unwrap().gate_put_path_once = Some((
+        "v1/catalog/commits/00000000000000000002.commit.json".to_owned(),
+        put_gate,
+    ));
+
+    let compact_task = {
+        let cat = Arc::clone(&catalog);
+        tokio::spawn(async move {
+            cat.commit_compaction(CompactionCommit {
+                expected_active_inputs: vec!["a".to_owned(), "b".to_owned()],
+                new_outputs: vec![descriptor("l1-ab", "t1", 1, 100, 300, &["up"])],
+                retired_at_ms: 5_000,
+            })
+            .await
+        })
+    };
+    put_entered.notified().await;
+
+    // Start a refresh that lists stale version 1 and pauses before returning.
+    let (list_gate, list_entered, list_release) = Gate::new();
+    faulty.faults.lock().unwrap().capture_then_gate_list_once = Some(list_gate);
+    let stale_refresh = {
+        let cat = Arc::clone(&catalog);
+        tokio::spawn(async move { cat.refresh().await })
+    };
+    list_entered.notified().await;
+
+    // Land a disjoint compaction at version 2 after the stale refresh already listed version 1.
+    assert_eq!(
+        external
+            .commit_compaction(CompactionCommit {
+                expected_active_inputs: vec!["c".to_owned(), "d".to_owned()],
+                new_outputs: vec![descriptor("l1-cd", "t1", 1, 300, 500, &["cpu"])],
+                retired_at_ms: 5_000,
+            })
+            .await
+            .unwrap(),
+        2
+    );
+
+    // Let commit_compaction observe AlreadyExists on version 2 and wait behind the stale refresh.
+    put_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    list_release.notify_one();
+
+    assert_eq!(stale_refresh.await.unwrap().unwrap(), 1);
+    assert_eq!(compact_task.await.unwrap().unwrap(), 3);
 }

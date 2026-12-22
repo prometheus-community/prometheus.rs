@@ -24,7 +24,7 @@ use futures_util::TryStreamExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     Catalog, CatalogError, CompactionCommit, FileDescriptor, PruneQuery, Resolution, Result,
@@ -157,6 +157,23 @@ struct LastCheckpoint {
     version: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct RefreshState {
+    /// Incremented whenever a new snapshot sync starts executing object-store I/O.
+    started_seq: u64,
+    /// Set to the sync's `started_seq` once it completes successfully.
+    completed_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RefreshPolicy {
+    /// Reuse any refresh that succeeds after this call began, including one already in flight.
+    Coalesce,
+    /// Require a snapshot at or beyond `min_version`, or a refresh that started after this call
+    /// began, so compaction retries do not reuse a listing started before a conflicting commit.
+    Fresh { min_version: u64 },
+}
+
 /// Embedded [`Catalog`] persisted directly on `object_store` via `PutMode::Create` numbered commits
 /// (`00000000000000000001.commit.json`, ...), periodic JSON checkpoints, and `list_with_offset`
 /// incremental tailing.
@@ -168,8 +185,14 @@ pub struct ObjectStoreCatalog {
     store: Arc<dyn ObjectStore>,
     prefix: String,
     config: ObjectStoreCatalogConfig,
-    /// Cached in-memory snapshot synced on reads and compaction commits.
-    snapshot: RwLock<CatalogSnapshot>,
+    /// Cached in-memory snapshot wrapped in `Arc` so reads release the lock immediately and sync
+    /// I/O runs without holding the write lock.
+    snapshot: RwLock<Arc<CatalogSnapshot>>,
+    /// Serializes remote snapshot sync I/O so concurrent callers coalesce on one refresh and
+    /// cancelled callers automatically release leadership.
+    refresh_mu: Mutex<()>,
+    /// Tracks refresh generations across `refresh_mu` waiters (never held across `.await`).
+    refresh_state: std::sync::Mutex<RefreshState>,
     /// Highest commit version known to blind-append writers (`register_l0`), avoiding full replay.
     latest_known_version: RwLock<u64>,
     /// Highest checkpoint version observed in storage or written by this instance.
@@ -187,7 +210,9 @@ impl ObjectStoreCatalog {
             store,
             prefix,
             config,
-            snapshot: RwLock::new(CatalogSnapshot::default()),
+            snapshot: RwLock::new(Arc::new(CatalogSnapshot::default())),
+            refresh_mu: Mutex::new(()),
+            refresh_state: std::sync::Mutex::new(RefreshState::default()),
             latest_known_version: RwLock::new(0),
             last_checkpoint_version: AtomicU64::new(0),
             checkpoint_failures: AtomicU64::new(0),
@@ -332,26 +357,87 @@ impl ObjectStoreCatalog {
         Ok(pending)
     }
 
-    /// Synchronizes the cached snapshot up to the latest commit in object storage by loading the
-    /// latest checkpoint (when cold or when a gap is covered by a newer checkpoint) and tailing
-    /// contiguous commits via `list_with_offset`.
+    fn read_refresh_state(&self) -> RefreshState {
+        *self
+            .refresh_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     async fn sync_snapshot(&self) -> Result<u64> {
-        let mut snap = self.snapshot.write().await;
+        self.sync_snapshot_with(RefreshPolicy::Coalesce).await
+    }
+
+    async fn sync_snapshot_fresh(&self, min_version: u64) -> Result<u64> {
+        self.sync_snapshot_with(RefreshPolicy::Fresh { min_version })
+            .await
+    }
+
+    /// Synchronizes the cached snapshot while coalescing concurrent callers behind `refresh_mu`
+    /// and running all object-store I/O outside `snapshot`.
+    async fn sync_snapshot_with(&self, policy: RefreshPolicy) -> Result<u64> {
+        let observed = self.read_refresh_state();
+        let _guard = self.refresh_mu.lock().await;
+
+        let current_version = self.snapshot.read().await.version;
+        let after = self.read_refresh_state();
+        let satisfied = match policy {
+            RefreshPolicy::Coalesce => after.completed_seq > observed.completed_seq,
+            RefreshPolicy::Fresh { min_version } => {
+                current_version >= min_version || after.completed_seq > observed.started_seq
+            }
+        };
+        if satisfied {
+            return Ok(current_version);
+        }
+
+        let my_seq = {
+            let mut st = self
+                .refresh_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.started_seq += 1;
+            st.started_seq
+        };
+
+        // Only advance `completed_seq` on success so failed or cancelled callers let the next
+        // waiter retry instead of inheriting an outdated snapshot.
+        let version = self.run_snapshot_sync().await?;
+        {
+            let mut st = self
+                .refresh_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.completed_seq = my_seq;
+        }
+        Ok(version)
+    }
+
+    /// Loads the latest checkpoint (when cold or when a gap is covered by a newer checkpoint) and
+    /// tails contiguous commits via `list_with_offset` without holding `snapshot`.
+    async fn run_snapshot_sync(&self) -> Result<u64> {
+        let base = Arc::clone(&*self.snapshot.read().await);
+        // Lazily clone `base` only when a checkpoint or new commit is fetched so no-op refreshes
+        // avoid copying the snapshot and never acquire the write lock.
+        let mut working: Option<CatalogSnapshot> = None;
+        let cur_version = |working: &Option<CatalogSnapshot>| {
+            working.as_ref().map_or(base.version, |s| s.version)
+        };
 
         // On cold start (version 0), jump straight to the latest checkpoint if one exists so
         // readers never replay from commit 1.
-        if snap.version == 0
+        if base.version == 0
             && let Some(loaded) = self.load_checkpoint_at_least(1).await?
         {
-            *snap = loaded;
+            working = Some(loaded);
         }
 
         let mut retried_gap_at: Option<u64> = None;
         loop {
-            let pending = self.list_commits_after(snap.version).await?;
+            let pending = self.list_commits_after(cur_version(&working)).await?;
             let mut gap: Option<(u64, u64)> = None;
             for (version, path) in pending {
-                let expected = snap.version.checked_add(1).ok_or_else(|| {
+                let expected = cur_version(&working).checked_add(1).ok_or_else(|| {
                     CatalogError::InvalidInput("catalog sequence version overflowed u64".to_owned())
                 })?;
                 if version != expected {
@@ -365,7 +451,9 @@ impl ObjectStoreCatalog {
                         entry.version
                     )));
                 }
-                snap.apply(entry)?;
+                working
+                    .get_or_insert_with(|| (*base).clone())
+                    .apply(entry)?;
             }
 
             let Some((expected, found)) = gap else {
@@ -380,15 +468,24 @@ impl ObjectStoreCatalog {
             // If the gap persists, jump forward when a newer checkpoint covers `expected` (for
             // example after older commits were pruned while this reader lagged behind).
             if let Some(loaded) = self.load_checkpoint_at_least(expected).await? {
-                *snap = loaded;
+                working = Some(loaded);
                 retried_gap_at = None;
                 continue;
             }
             return Err(CatalogError::MissingCommit { expected, found });
         }
 
-        let version = snap.version;
-        drop(snap);
+        let version = if let Some(updated) = working {
+            let mut snap = self.snapshot.write().await;
+            // Only swap forward so a concurrent `commit_compaction` that already applied a newer
+            // version locally is never overwritten.
+            if updated.version > snap.version {
+                *snap = Arc::new(updated);
+            }
+            snap.version
+        } else {
+            self.snapshot.read().await.version
+        };
 
         self.advance_latest_known_version(version).await;
         Ok(version)
@@ -422,14 +519,15 @@ impl ObjectStoreCatalog {
 
     /// Writes a compacted checkpoint at the current synced version and updates `_last_checkpoint`.
     pub async fn write_checkpoint(&self) -> Result<u64> {
-        let version = self.sync_snapshot().await?;
+        self.sync_snapshot().await?;
+        // Read `version` and payload from the same snapshot `Arc` outside the read lock so the
+        // checkpoint filename always matches its serialized body.
+        let snap = Arc::clone(&*self.snapshot.read().await);
+        let version = snap.version;
         if version == 0 {
             return Ok(0);
         }
-        let payload = {
-            let snap = self.snapshot.read().await;
-            serde_json::to_vec(&*snap)?
-        };
+        let payload = serde_json::to_vec(&*snap)?;
         let cp_path = self.checkpoint_path(version);
         // Ignore AlreadyExists if another writer wrote the exact same immutable version checkpoint.
         match self
@@ -563,7 +661,7 @@ impl Catalog for ObjectStoreCatalog {
         }
 
         self.sync_snapshot().await?;
-        let snap = self.snapshot.read().await;
+        let snap = Arc::clone(&*self.snapshot.read().await);
         let mut matched: Vec<FileDescriptor> = snap
             .active
             .values()
@@ -634,10 +732,15 @@ impl Catalog for ObjectStoreCatalog {
 
         let commit_id = next_commit_id();
         let mut last_err = String::new();
+        let mut retry_min_version: Option<u64> = None;
         for attempt in 0..self.config.max_commit_retries {
-            let current_version = self.sync_snapshot().await?;
+            match retry_min_version {
+                Some(min_version) => self.sync_snapshot_fresh(min_version).await?,
+                None => self.sync_snapshot().await?,
+            };
+            let snap = Arc::clone(&*self.snapshot.read().await);
+            let current_version = snap.version;
             let (retire_entries, missing_or_retired, invalid_reason) = {
-                let snap = self.snapshot.read().await;
                 let mut missing = Vec::new();
                 let mut retire = Vec::with_capacity(commit.expected_active_inputs.len());
                 let mut scope: Option<(&str, Resolution)> = None;
@@ -719,7 +822,7 @@ impl Catalog for ObjectStoreCatalog {
                 {
                     let mut snap = self.snapshot.write().await;
                     if snap.version + 1 == next_version {
-                        snap.apply(entry)?;
+                        Arc::make_mut(&mut *snap).apply(entry)?;
                     }
                 }
                 self.advance_latest_known_version(next_version).await;
@@ -727,6 +830,8 @@ impl Catalog for ObjectStoreCatalog {
                 return Ok(next_version);
             }
             last_err = format!("commit version {next_version} already exists");
+            self.advance_latest_known_version(next_version).await;
+            retry_min_version = Some(next_version);
             self.backoff(attempt).await;
         }
 
@@ -738,7 +843,7 @@ impl Catalog for ObjectStoreCatalog {
 
     async fn retired_files(&self) -> Result<Vec<RetiredFile>> {
         self.sync_snapshot().await?;
-        let snap = self.snapshot.read().await;
+        let snap = Arc::clone(&*self.snapshot.read().await);
         Ok(snap.retired.values().cloned().collect())
     }
 
