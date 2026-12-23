@@ -35,11 +35,11 @@ use arrow_array::{
     UInt8Array, UInt16Array, UInt32Array,
 };
 use arrow_schema::{DataType, Field, TimeUnit};
-use prometheus_schema::{COL_NAME, ChunkBatchBuilder, STALE_NAN, Sample};
+use prometheus_schema::{COL_NAME, ChunkBatchBuilder, PromBatch, STALE_NAN, Sample};
 
 use crate::decompress::DEFAULT_MAX_BODY_BYTES;
 use crate::error::IngestError;
-use crate::schema::{IngestBatch, IngestConfig, IngestStats};
+use crate::schema::{IngestConfig, IngestStats};
 
 /// Default maximum scalar data points accepted in a single OTAP batch.
 pub const DEFAULT_MAX_OTAP_SAMPLES_PER_BATCH: usize = 1_000_000;
@@ -2182,7 +2182,7 @@ impl<'a> DpAttrLookup<'a> {
 /// Reusable OTAP-to-Arrow normalizer.
 ///
 /// Joins `UnivariateMetrics`, `NumberDataPoints`, `NumberDpAttrs`, `ResourceAttrs`, and
-/// `ScopeAttrs` directly into canonical `chunk_hot_variant_v1` `IngestBatch` Arrow batches
+/// `ScopeAttrs` directly into canonical `chunk_hot_variant_v1` [`PromBatch`] Arrow batches
 /// without protobuf decoding, recycling bounded internal scratch buffers across calls.
 pub struct OtapNormalizer {
     config: OtapConfig,
@@ -2243,14 +2243,20 @@ impl OtapNormalizer {
         }
     }
 
-    /// Normalizes an [`OtapMetricBatch`] directly into a canonical [`IngestBatch`].
-    pub fn normalize(&mut self, otap: &OtapMetricBatch) -> Result<IngestBatch, IngestError> {
+    /// Normalizes an [`OtapMetricBatch`] directly into a canonical [`PromBatch`] and [`IngestStats`].
+    pub fn normalize(
+        &mut self,
+        otap: &OtapMetricBatch,
+    ) -> Result<(PromBatch, IngestStats), IngestError> {
         let result = self.normalize_inner(otap);
         self.reset_scratch();
         result
     }
 
-    fn normalize_inner(&mut self, otap: &OtapMetricBatch) -> Result<IngestBatch, IngestError> {
+    fn normalize_inner(
+        &mut self,
+        otap: &OtapMetricBatch,
+    ) -> Result<(PromBatch, IngestStats), IngestError> {
         let skipped_histograms = otap
             .histogram_data_points
             .as_ref()
@@ -2275,17 +2281,16 @@ impl OtapNormalizer {
         let empty_result = |skipped_histograms: u64,
                             skipped_exemplars: u64,
                             cfg: &IngestConfig|
-         -> Result<IngestBatch, IngestError> {
+         -> Result<(PromBatch, IngestStats), IngestError> {
             let built = ChunkBatchBuilder::new(cfg.schema().clone()).finish()?;
-            Ok(IngestBatch {
-                batch: built.batch,
-                meta: built.meta,
-                stats: IngestStats {
+            Ok((
+                built,
+                IngestStats {
                     skipped_histograms,
                     skipped_exemplars,
                     ..IngestStats::default()
                 },
-            })
+            ))
         };
 
         let dp_batch = otap
@@ -2722,11 +2727,7 @@ impl OtapNormalizer {
         // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
         // identical timestamps within a coalesced series run (matching Rw2Decoder).
         stats.written_samples = built.meta.sample_count;
-        Ok(IngestBatch {
-            batch: built.batch,
-            meta: built.meta,
-            stats,
-        })
+        Ok((built, stats))
     }
 }
 
@@ -2960,9 +2961,9 @@ mod tests {
             .with_promote_resource_attributes(["cloud.region", "host.cpus"])
             .unwrap();
         let mut norm = OtapNormalizer::new(cfg);
-        let out = norm.normalize(&otap).unwrap();
+        let (out, stats) = norm.normalize(&otap).unwrap();
 
-        assert_eq!(out.stats.written_samples, 3);
+        assert_eq!(stats.written_samples, 3);
         assert_eq!(out.batch.num_rows(), 3);
         let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
 
@@ -3081,14 +3082,14 @@ mod tests {
                 .with_table(OtapPayloadType::NumberDpAttrs, build_attrs(attrs_meta));
 
             let mut norm = OtapNormalizer::default();
-            let out = norm.normalize(&otap).unwrap();
+            let (out, stats) = norm.normalize(&otap).unwrap();
             let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
 
             // dp 10 and dp 12 belong to m_a with identical attrs ("job"="api", "code"="200"),
             // so they coalesce into a single 2-sample chunk row; dp 15 is m_b ("job"="web").
             assert_eq!(out.batch.num_rows(), 2);
-            assert_eq!(out.stats.series, 2);
-            assert_eq!(out.stats.written_samples, 3);
+            assert_eq!(stats.series, 2);
+            assert_eq!(stats.written_samples, 3);
             assert_eq!(
                 decode_labels(&out.batch, &hot_labels, 0),
                 BTreeMap::from([
@@ -3131,10 +3132,10 @@ mod tests {
             .with_table(OtapPayloadType::NumberDataPoints, dp);
 
         let mut norm = OtapNormalizer::default();
-        let out = norm.normalize(&otap).unwrap();
+        let (out, stats) = norm.normalize(&otap).unwrap();
         assert_eq!(out.batch.num_rows(), 1);
-        assert_eq!(out.stats.series, 1);
-        assert_eq!(out.stats.written_samples, 2);
+        assert_eq!(stats.series, 1);
+        assert_eq!(stats.written_samples, 2);
         assert_eq!(out.meta.sample_count, 2);
     }
 
@@ -3759,7 +3760,7 @@ mod tests {
             .unwrap()
             .with_promote_scope_metadata(true);
         let mut norm = OtapNormalizer::new(cfg);
-        let out = norm.normalize(&otap).unwrap();
+        let (out, _) = norm.normalize(&otap).unwrap();
         let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
         let labels = decode_labels(&out.batch, &hot_labels, 0);
 
@@ -3788,7 +3789,7 @@ mod tests {
         // With `translate_service_to_job_instance(false)`, dp `job` is preserved.
         let cfg_no_svc = OtapConfig::default().with_translate_service_to_job_instance(false);
         let mut norm_no_svc = OtapNormalizer::new(cfg_no_svc);
-        let out2 = norm_no_svc.normalize(&otap).unwrap();
+        let (out2, _) = norm_no_svc.normalize(&otap).unwrap();
         let labels2 = decode_labels(&out2.batch, &hot_labels, 0);
         assert_eq!(labels2.get("job").map(String::as_str), Some("dp-job"));
         assert!(!labels2.contains_key("instance"));
@@ -3924,7 +3925,7 @@ mod tests {
             )
             .unwrap();
         let mut norm = OtapNormalizer::new(cfg);
-        let out = norm
+        let (out, _) = norm
             .normalize(
                 &OtapMetricBatch::default()
                     .with_table(OtapPayloadType::UnivariateMetrics, metrics)
@@ -3968,9 +3969,9 @@ mod tests {
         let mut norm = OtapNormalizer::default();
         let empty = OtapMetricBatch::default();
         assert!(empty.is_empty());
-        let empty_out = norm.normalize(&empty).unwrap();
+        let (empty_out, empty_stats) = norm.normalize(&empty).unwrap();
         assert_eq!(empty_out.batch.num_rows(), 0);
-        assert_eq!(empty_out.stats.written_samples, 0);
+        assert_eq!(empty_stats.written_samples, 0);
 
         // Sparse metric ID (> MAX_DENSE_METRIC_ID), nullable metric ID, nullable dp ID,
         // out-of-order dp IDs (exercises Indexed binary search), Absent timestamp, negative ts,
@@ -4045,9 +4046,9 @@ mod tests {
             .with_table(OtapPayloadType::NumberDpExemplars, exemplars);
         assert!(!otap.is_empty());
 
-        let out = norm.normalize(&otap).unwrap();
-        assert_eq!(out.stats.written_samples, 3);
-        assert_eq!(out.stats.skipped_exemplars, 2);
+        let (out, stats) = norm.normalize(&otap).unwrap();
+        assert_eq!(stats.written_samples, 3);
+        assert_eq!(stats.skipped_exemplars, 2);
         assert_eq!(out.batch.num_rows(), 3);
 
         // Default config preserves `replica` labels, and `NO_RECORDED_VALUE` overrides `99.0`.
@@ -4110,8 +4111,8 @@ mod tests {
                 simple_dp(&dp_ids, &dp_pids, &dp_ts, &dp_vals),
             )
             .with_table(OtapPayloadType::NumberDpAttrs, dp_attrs);
-        let out = norm.normalize(&spike).unwrap();
-        assert_eq!(out.stats.written_samples, n as u64);
+        let (_, spike_stats) = norm.normalize(&spike).unwrap();
+        assert_eq!(spike_stats.written_samples, n as u64);
 
         assert!(norm.dp_attr_index.is_empty());
         assert!(norm.dp_attr_index.capacity() <= MAX_RETAINED_ATTR_INDEX);
@@ -4139,7 +4140,7 @@ mod tests {
                 OtapPayloadType::NumberDataPoints,
                 simple_dp(&[0], &[0], &[5_000_000], &[42.0]),
             );
-        let reused = norm.normalize(&good).unwrap();
-        assert_eq!(reused.stats.written_samples, 1);
+        let (_, reused_stats) = norm.normalize(&good).unwrap();
+        assert_eq!(reused_stats.written_samples, 1);
     }
 }

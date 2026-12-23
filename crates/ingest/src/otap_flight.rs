@@ -33,12 +33,13 @@ use arrow_flight::{
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use arrow_schema::Schema;
 use futures_util::{Stream, StreamExt};
+use prometheus_schema::PromBatch;
 use tonic::codec::CompressionEncoding;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::IngestError;
 use crate::otap::{OtapConfig, OtapMetricBatch, OtapNormalizer, OtapPayloadType};
-use crate::schema::IngestBatch;
+use crate::schema::IngestStats;
 
 /// Schema metadata key identifying the [`OtapPayloadType`] discriminant on a `FlightData` schema.
 pub const OTAP_PAYLOAD_TYPE_METADATA_KEY: &str = "otap.payload_type";
@@ -46,12 +47,13 @@ pub const OTAP_PAYLOAD_TYPE_METADATA_KEY: &str = "otap.payload_type";
 /// `FlightData.app_metadata` marker requesting immediate normalization and flush of buffered tables.
 pub const OTAP_FLUSH_APP_METADATA: &[u8] = b"flush";
 
-/// Caller-supplied async sink receiving normalized canonical [`IngestBatch`]es from Arrow Flight.
+/// Caller-supplied async sink receiving normalized canonical [`PromBatch`]es from Arrow Flight.
 pub trait OtapBatchSink: Send + Sync + 'static {
-    /// Handles a normalized canonical [`IngestBatch`].
+    /// Handles a normalized canonical [`PromBatch`] and its [`IngestStats`].
     fn ingest(
         &self,
-        batch: IngestBatch,
+        batch: PromBatch,
+        stats: IngestStats,
     ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>>;
 }
 
@@ -202,7 +204,7 @@ fn resolve_payload_type(
     )))
 }
 
-/// Arrow Flight `do_put` receiver normalizing incoming OTAP tables into canonical [`IngestBatch`]es
+/// Arrow Flight `do_put` receiver normalizing incoming OTAP tables into canonical [`PromBatch`]es
 /// and forwarding them to `S`.
 pub struct OtapFlightService<S> {
     config: OtapConfig,
@@ -598,16 +600,16 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
                                 // attribute-only tables can never leak into the next batch.
                                 let batch_to_flush = st.assembler.take_batch();
                                 if !batch_to_flush.is_empty() {
-                                    let normalized = match st.normalizer.normalize(&batch_to_flush)
-                                    {
-                                        Ok(n) => n,
-                                        Err(e) => {
-                                            st.done = true;
-                                            return Some((Err(e.grpc_status()), st));
-                                        }
-                                    };
-                                    let written = normalized.stats.written_samples;
-                                    if let Err(e) = st.sink.ingest(normalized).await {
+                                    let (normalized, stats) =
+                                        match st.normalizer.normalize(&batch_to_flush) {
+                                            Ok(n) => n,
+                                            Err(e) => {
+                                                st.done = true;
+                                                return Some((Err(e.grpc_status()), st));
+                                            }
+                                        };
+                                    let written = stats.written_samples;
+                                    if let Err(e) = st.sink.ingest(normalized, stats).await {
                                         st.done = true;
                                         return Some((Err(e.grpc_status()), st));
                                     }
@@ -626,12 +628,13 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
                             if batch_to_flush.is_empty() {
                                 return None;
                             }
-                            let normalized = match st.normalizer.normalize(&batch_to_flush) {
+                            let (normalized, stats) = match st.normalizer.normalize(&batch_to_flush)
+                            {
                                 Ok(n) => n,
                                 Err(e) => return Some((Err(e.grpc_status()), st)),
                             };
-                            let written = normalized.stats.written_samples;
-                            if let Err(e) = st.sink.ingest(normalized).await {
+                            let written = stats.written_samples;
+                            if let Err(e) = st.sink.ingest(normalized, stats).await {
                                 return Some((Err(e.grpc_status()), st));
                             }
                             return Some((
@@ -686,15 +689,16 @@ mod tests {
     use super::*;
 
     struct CollectingSink {
-        batches: Mutex<Vec<IngestBatch>>,
+        batches: Mutex<Vec<(PromBatch, IngestStats)>>,
     }
 
     impl OtapBatchSink for CollectingSink {
         fn ingest(
             &self,
-            batch: IngestBatch,
+            batch: PromBatch,
+            stats: IngestStats,
         ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>> {
-            self.batches.lock().unwrap().push(batch);
+            self.batches.lock().unwrap().push((batch, stats));
             Box::pin(async { Ok(()) })
         }
     }
@@ -813,8 +817,8 @@ mod tests {
 
         let received = sink.batches.lock().unwrap();
         assert_eq!(received.len(), 1);
-        assert_eq!(received[0].batch.num_rows(), 1);
-        assert_eq!(received[0].stats.written_samples, 1);
+        assert_eq!(received[0].0.batch.num_rows(), 1);
+        assert_eq!(received[0].1.written_samples, 1);
 
         server_task.abort();
     }
@@ -1078,17 +1082,17 @@ mod tests {
         tx.close();
         assert!(acks.message().await.unwrap().is_none());
 
-        let expected1 = OtapNormalizer::default().normalize(&batch1).unwrap();
-        let expected2 = OtapNormalizer::default().normalize(&batch2).unwrap();
+        let (expected1, _) = OtapNormalizer::default().normalize(&batch1).unwrap();
+        let (expected2, _) = OtapNormalizer::default().normalize(&batch2).unwrap();
         let received = sink.batches.lock().unwrap();
         assert_eq!(received.len(), 2);
-        assert_eq!(received[0].batch, expected1.batch);
-        assert_eq!(received[1].batch, expected2.batch);
+        assert_eq!(received[0].0.batch, expected1.batch);
+        assert_eq!(received[1].0.batch, expected2.batch);
 
         // Verify direct `decode_otap_flight_data` round-trip too.
         let encoded = encode_otap_flight_data(&batch1).unwrap();
         let decoded = decode_otap_flight_data(&encoded, 1024 * 1024).unwrap();
-        let renormalized = OtapNormalizer::default().normalize(&decoded).unwrap();
+        let (renormalized, _) = OtapNormalizer::default().normalize(&decoded).unwrap();
         assert_eq!(renormalized.batch, expected1.batch);
 
         server_task.abort();
@@ -1101,7 +1105,8 @@ mod tests {
     impl OtapBatchSink for FailingSink {
         fn ingest(
             &self,
-            _batch: IngestBatch,
+            _batch: PromBatch,
+            _stats: IngestStats,
         ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>> {
             let err = match self.err_kind {
                 "invalid" => IngestError::InvalidRequest("rejected by sink".into()),
@@ -1353,12 +1358,12 @@ mod tests {
 
         let batches = sink.batches.lock().unwrap();
         assert_eq!(batches.len(), 3);
-        assert_eq!(batches[0].batch, batches[1].batch);
-        assert_ne!(batches[1].batch, batches[2].batch);
+        assert_eq!(batches[0].0.batch, batches[1].0.batch);
+        assert_ne!(batches[1].0.batch, batches[2].0.batch);
         let mut expected_b3 = OtapNormalizer::new(OtapConfig::default());
         assert_eq!(
-            batches[2].batch,
-            expected_b3.normalize(&batch3).unwrap().batch
+            batches[2].0.batch,
+            expected_b3.normalize(&batch3).unwrap().0.batch
         );
 
         // Cached dictionaries count against max_batch_bytes on subsequent batches.

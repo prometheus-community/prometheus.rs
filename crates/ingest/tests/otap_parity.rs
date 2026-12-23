@@ -32,8 +32,8 @@ use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
 use prometheus_ingest::{
-    DATA_POINT_FLAG_NO_RECORDED_VALUE, IngestBatch, IngestConfig, OtapConfig, OtapMetricBatch,
-    OtapNormalizer, OtapPayloadType, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder,
+    DATA_POINT_FLAG_NO_RECORDED_VALUE, IngestConfig, OtapConfig, OtapMetricBatch, OtapNormalizer,
+    OtapPayloadType, PromBatch, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder,
 };
 use prometheus_schema::{is_stale_nan, validate_schema};
 
@@ -47,7 +47,7 @@ struct CanonicalRow {
     labels: BTreeMap<String, String>,
 }
 
-fn extract_rows_and_verify_shredding(out: &IngestBatch) -> Vec<CanonicalRow> {
+fn extract_rows_and_verify_shredding(out: &PromBatch) -> Vec<CanonicalRow> {
     let batch = &out.batch;
     let hot_labels = validate_schema(batch.schema().as_ref()).unwrap();
     let names = batch.column(0).as_string_view();
@@ -411,7 +411,7 @@ fn otap_matches_go_rw2_fixture_row_for_row() {
         .unwrap();
 
     let mut rw2 = Rw2Decoder::new(Rw2Config::default().with_ingest(ingest_cfg.clone()));
-    let rw2_out = rw2
+    let (rw2_out, rw2_stats) = rw2
         .decode_http(RW2_CONTENT_TYPE, ["snappy"], &snappy_bytes)
         .unwrap();
     let rw2_rows = extract_rows_and_verify_shredding(&rw2_out);
@@ -425,23 +425,14 @@ fn otap_matches_go_rw2_fixture_row_for_row() {
         FixtureEncoding::QuasiDeltaDefaultMeta,
         FixtureEncoding::ResourcePromoted,
     ] {
-        let otap_out = otap
+        let (otap_out, otap_stats) = otap
             .normalize(&build_otap_matching_go_rw2_fixture(enc))
             .unwrap();
 
-        assert_eq!(
-            otap_out.stats.written_samples,
-            rw2_out.stats.written_samples
-        );
-        assert_eq!(
-            otap_out.stats.skipped_histograms,
-            rw2_out.stats.skipped_histograms
-        );
-        assert_eq!(
-            otap_out.stats.skipped_exemplars,
-            rw2_out.stats.skipped_exemplars
-        );
-        assert_eq!(otap_out.stats.series, 3);
+        assert_eq!(otap_stats.written_samples, rw2_stats.written_samples);
+        assert_eq!(otap_stats.skipped_histograms, rw2_stats.skipped_histograms);
+        assert_eq!(otap_stats.skipped_exemplars, rw2_stats.skipped_exemplars);
+        assert_eq!(otap_stats.series, 3);
         assert_eq!(otap_out.batch.num_rows(), rw2_out.batch.num_rows());
         assert_eq!(otap_out.meta, rw2_out.meta);
         assert_eq!(otap_out.batch, rw2_out.batch);
@@ -471,12 +462,12 @@ fn otap_matches_rw2_with_default_config_preserving_replicas() {
 
     // Default IngestConfig strips no replica labels, so ha-a and ha-b keep distinct series_ids.
     let mut rw2 = Rw2Decoder::default();
-    let rw2_out = rw2
+    let (rw2_out, _) = rw2
         .decode_http(RW2_CONTENT_TYPE, ["snappy"], &snappy_bytes)
         .unwrap();
 
     let mut otap = OtapNormalizer::default();
-    let otap_out = otap
+    let (otap_out, _) = otap
         .normalize(&build_otap_matching_go_rw2_fixture(FixtureEncoding::Plain))
         .unwrap();
 
@@ -502,7 +493,7 @@ fn otap_flight_ipc_roundtrip_matches_go_rw2_fixture() {
         .unwrap();
 
     let mut rw2 = Rw2Decoder::new(Rw2Config::default().with_ingest(ingest_cfg.clone()));
-    let rw2_out = rw2
+    let (rw2_out, rw2_stats) = rw2
         .decode_http(RW2_CONTENT_TYPE, ["snappy"], &snappy_bytes)
         .unwrap();
 
@@ -511,20 +502,11 @@ fn otap_flight_ipc_roundtrip_matches_go_rw2_fixture() {
     let decoded = decode_otap_flight_data(&frames, DEFAULT_MAX_BODY_BYTES).unwrap();
 
     let mut otap = OtapNormalizer::new(OtapConfig::default().with_ingest(ingest_cfg).unwrap());
-    let otap_out = otap.normalize(&decoded).unwrap();
+    let (otap_out, otap_stats) = otap.normalize(&decoded).unwrap();
 
     assert_eq!(otap_out.meta, rw2_out.meta);
     assert_eq!(otap_out.batch, rw2_out.batch);
-    assert_eq!(
-        otap_out.stats.written_samples,
-        rw2_out.stats.written_samples
-    );
-    assert_eq!(
-        otap_out.stats.skipped_histograms,
-        rw2_out.stats.skipped_histograms
-    );
-    assert_eq!(
-        otap_out.stats.skipped_exemplars,
-        rw2_out.stats.skipped_exemplars
-    );
+    assert_eq!(otap_stats.written_samples, rw2_stats.written_samples);
+    assert_eq!(otap_stats.skipped_histograms, rw2_stats.skipped_histograms);
+    assert_eq!(otap_stats.skipped_exemplars, rw2_stats.skipped_exemplars);
 }

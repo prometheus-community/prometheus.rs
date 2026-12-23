@@ -676,8 +676,8 @@ fn main() {
         // Verify baseline RW 2.0 decode during setup.
         let expected_batch = {
             let mut dec = Rw2Decoder::new(ds.rw2_cfg.clone());
-            let out = dec.decode_compressed(Compression::Zstd, &rw2_zstd).unwrap();
-            assert_eq!(out.stats.written_samples, ds.total_samples);
+            let (out, stats) = dec.decode_compressed(Compression::Zstd, &rw2_zstd).unwrap();
+            assert_eq!(stats.written_samples, ds.total_samples);
             out.batch
         };
         #[cfg(not(feature = "flight"))]
@@ -758,7 +758,7 @@ fn main() {
                         otap_bench::unpack_flight_frames(raw, &mut frames);
                         let decoded =
                             prometheus_ingest::decode_otap_flight_data(&frames, max_bytes).unwrap();
-                        assert_eq!(normalizer.normalize(&decoded).unwrap().batch, exp);
+                        assert_eq!(normalizer.normalize(&decoded).unwrap().0.batch, exp);
 
                         b.set_bytes(raw_rw2_len);
                         b.report_allocs();
@@ -803,7 +803,7 @@ fn main() {
                         );
                         otap_bench::unpack_flight_frames(raw, &mut frames);
                         let decoded = stream.decode_batch(&frames).unwrap();
-                        assert_eq!(normalizer.normalize(&decoded).unwrap().batch, exp);
+                        assert_eq!(normalizer.normalize(&decoded).unwrap().0.batch, exp);
 
                         b.set_bytes(raw_rw2_len);
                         b.report_allocs();
@@ -857,10 +857,10 @@ fn main() {
                 format!("Ingest/op=decode/{suffix}/protocol=rw2_zstd"),
                 move |b| {
                     let mut decoder = Rw2Decoder::new(cfg.clone());
-                    let warm = decoder
+                    let (warm, warm_stats) = decoder
                         .decode_compressed(Compression::Zstd, black_box(&rw2_zstd))
                         .unwrap();
-                    assert_eq!(warm.stats.written_samples, total);
+                    assert_eq!(warm_stats.written_samples, total);
                     black_box(warm);
 
                     b.set_bytes(raw_rw2_len);
