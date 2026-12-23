@@ -44,6 +44,20 @@ const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `PayloadTooLarge` responses (disambiguating 413 from `RateLimited` 429 on `ResourceExhausted`).
 const GRPC_PAYLOAD_LIMIT_HEADER: &str = "x-prometheus-max-batch-bytes";
 
+/// Maximum split-and-retry rounds when adapting to a peer with a smaller batch byte limit.
+const MAX_LIMIT_ADAPT_RETRIES: usize = 16;
+
+/// Learned per-peer batch size limit.
+#[derive(Debug, Clone, Copy)]
+enum PeerBatchLimit {
+    /// Exact limit reported by the peer via `x-prometheus-max-batch-bytes`; rejects oversized
+    /// single rows upfront without an extra RPC.
+    Hard(usize),
+    /// Soft split target inferred after tonic `OutOfRange`; splits multi-row batches without
+    /// rejecting single rows locally before probing the peer.
+    SoftTarget(usize),
+}
+
 /// Validates a plaintext `http://` Arrow Flight `prom-ingester` endpoint URI.
 ///
 /// Rejects malformed URIs, missing schemes (such as `127.0.0.1:9095`), empty hosts, and `https://`
@@ -101,6 +115,7 @@ pub struct FlightForwarder {
     timeout: Duration,
     max_batch_bytes: usize,
     channels: RwLock<HashMap<String, Channel>>,
+    peer_limits: RwLock<HashMap<String, PeerBatchLimit>>,
 }
 
 impl Default for FlightForwarder {
@@ -117,12 +132,14 @@ impl FlightForwarder {
             timeout,
             max_batch_bytes: DEFAULT_MAX_CANONICAL_BATCH_BYTES,
             channels: RwLock::new(HashMap::new()),
+            peer_limits: RwLock::new(HashMap::new()),
         }
     }
 
     /// Sets the maximum encoded canonical Flight batch size sent to a peer before splitting.
     ///
-    /// Defaults to [`DEFAULT_MAX_CANONICAL_BATCH_BYTES`] (32 MiB).
+    /// Defaults to [`DEFAULT_MAX_CANONICAL_BATCH_BYTES`] (32 MiB). If a peer rejects a batch with
+    /// a lower limit, the forwarder also adapts and caches that peer's smaller limit automatically.
     pub fn with_max_batch_bytes(mut self, max_bytes: usize) -> Result<Self, IngestError> {
         if max_bytes == 0 {
             return Err(IngestError::InvalidConfig(
@@ -131,6 +148,56 @@ impl FlightForwarder {
         }
         self.max_batch_bytes = max_bytes;
         Ok(self)
+    }
+
+    fn effective_limits(&self, endpoint: &str) -> (usize, usize) {
+        let learned = self
+            .peer_limits
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(endpoint)
+            .copied();
+        match learned {
+            Some(PeerBatchLimit::Hard(limit)) => {
+                let capped = limit.min(self.max_batch_bytes);
+                (capped, capped)
+            }
+            Some(PeerBatchLimit::SoftTarget(target)) => {
+                (target.min(self.max_batch_bytes), self.max_batch_bytes)
+            }
+            None => (self.max_batch_bytes, self.max_batch_bytes),
+        }
+    }
+
+    fn record_peer_limit(&self, endpoint: &str, new_limit: PeerBatchLimit) {
+        let mut map = self
+            .peer_limits
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        match (map.get(endpoint).copied(), new_limit) {
+            (_, PeerBatchLimit::Hard(limit)) if limit > 0 && limit < self.max_batch_bytes => {
+                let merged = match map.get(endpoint).copied() {
+                    Some(PeerBatchLimit::Hard(prev)) => prev.min(limit),
+                    _ => limit,
+                };
+                map.insert(endpoint.to_owned(), PeerBatchLimit::Hard(merged));
+            }
+            (Some(PeerBatchLimit::Hard(_)), PeerBatchLimit::SoftTarget(_)) => {}
+            (Some(PeerBatchLimit::SoftTarget(prev)), PeerBatchLimit::SoftTarget(target))
+                if target > 0 && target < self.max_batch_bytes =>
+            {
+                map.insert(
+                    endpoint.to_owned(),
+                    PeerBatchLimit::SoftTarget(prev.min(target)),
+                );
+            }
+            (None, PeerBatchLimit::SoftTarget(target))
+                if target > 0 && target < self.max_batch_bytes =>
+            {
+                map.insert(endpoint.to_owned(), PeerBatchLimit::SoftTarget(target));
+            }
+            _ => {}
+        }
     }
 
     fn channel(&self, endpoint: &str) -> Result<Channel, IngestError> {
@@ -173,32 +240,135 @@ impl ShardForwarder for FlightForwarder {
         batch: RecordBatch,
     ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + 'a>> {
         Box::pin(async move {
-            let frames = encode_bounded_flight_chunks(tenant_id, &batch, self.max_batch_bytes)?;
             let channel = self.channel(&peer.endpoint)?;
             let mut client = FlightServiceClient::new(channel);
-            // `Endpoint::timeout` only bounds waiting for initial response headers, whereas
-            // `CanonicalFlightService::do_put` returns headers immediately and runs ingestion while
-            // the client drains the ack stream. Wrap the whole call to bound stuck ingesters.
-            match tokio::time::timeout(
-                self.timeout,
-                send_flight_frames(
-                    &mut client,
-                    tenant_id,
-                    frames,
-                    self.max_batch_bytes,
-                    self.timeout,
-                ),
-            )
-            .await
-            {
-                Ok(inner) => inner,
-                Err(_) => Err(IngestError::Unavailable(format!(
-                    "forwarding to ingester {} ({}) timed out after {:?}",
-                    peer.id, peer.endpoint, self.timeout
-                ))),
+            let deadline = tokio::time::Instant::now() + self.timeout;
+            let (mut target_limit, mut hard_limit) = self.effective_limits(&peer.endpoint);
+            let mut shrunk_from_out_of_range = false;
+            let mut offset = 0usize;
+            let mut total_written = 0u64;
+
+            for attempt in 0..=MAX_LIMIT_ADAPT_RETRIES {
+                let remaining = if offset == 0 {
+                    batch.clone()
+                } else {
+                    // Compact the sliced tail so already-acknowledged rows' buffers are dropped.
+                    compact_record_batch(&batch.slice(offset, batch.num_rows() - offset))?
+                };
+                let encoded =
+                    encode_bounded_flight_chunks(tenant_id, &remaining, target_limit, hard_limit)?;
+                let remaining_timeout =
+                    deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining_timeout.is_zero() {
+                    return Err(IngestError::Unavailable(format!(
+                        "forwarding to ingester {} ({}) timed out after {:?}",
+                        peer.id, peer.endpoint, self.timeout
+                    )));
+                }
+
+                // `Endpoint::timeout` only bounds waiting for initial response headers, whereas
+                // `CanonicalFlightService::do_put` returns headers immediately and runs ingestion
+                // while the client drains the ack stream. Wrap the whole call under one shared
+                // deadline across any adaptive re-splits.
+                let send_res = tokio::time::timeout(
+                    remaining_timeout,
+                    send_flight_frames(
+                        &mut client,
+                        tenant_id,
+                        encoded.frames,
+                        hard_limit,
+                        remaining_timeout,
+                    ),
+                )
+                .await;
+
+                match send_res {
+                    Err(_) => {
+                        return Err(IngestError::Unavailable(format!(
+                            "forwarding to ingester {} ({}) timed out after {:?}",
+                            peer.id, peer.endpoint, self.timeout
+                        )));
+                    }
+                    Ok(Ok(written)) => {
+                        if shrunk_from_out_of_range {
+                            self.record_peer_limit(
+                                &peer.endpoint,
+                                PeerBatchLimit::SoftTarget(target_limit),
+                            );
+                        }
+                        return Ok(total_written.saturating_add(written));
+                    }
+                    Ok(Err(SendError::Other(err))) => return Err(err),
+                    Ok(Err(SendError::PeerLimit {
+                        limit,
+                        acked_chunks,
+                        written_samples,
+                    })) => {
+                        self.record_peer_limit(&peer.endpoint, PeerBatchLimit::Hard(limit));
+                        let acked_rows: usize = encoded
+                            .chunks
+                            .iter()
+                            .take(acked_chunks)
+                            .map(|c| c.row_len)
+                            .sum();
+                        let remaining_rows = remaining.num_rows().saturating_sub(acked_rows);
+                        if attempt == MAX_LIMIT_ADAPT_RETRIES
+                            || limit == 0
+                            || limit >= hard_limit
+                            || remaining_rows <= 1
+                        {
+                            return Err(IngestError::PayloadTooLarge { limit });
+                        }
+                        total_written = total_written.saturating_add(written_samples);
+                        offset = offset.saturating_add(acked_rows);
+                        hard_limit = limit;
+                        target_limit = target_limit.min(limit);
+                        shrunk_from_out_of_range = false;
+                    }
+                    Ok(Err(SendError::FrameTooLarge {
+                        acked_chunks,
+                        written_samples,
+                    })) => {
+                        let acked_rows: usize = encoded
+                            .chunks
+                            .iter()
+                            .take(acked_chunks)
+                            .map(|c| c.row_len)
+                            .sum();
+                        let remaining_rows = remaining.num_rows().saturating_sub(acked_rows);
+                        let failed_chunk = encoded.chunks.get(acked_chunks);
+                        let failed_chunk_rows = failed_chunk.map_or(0, |c| c.row_len);
+                        let failed_chunk_bytes = failed_chunk.map_or(target_limit, |c| c.max_bytes);
+                        let next_target =
+                            (failed_chunk_bytes / 2).min(target_limit.saturating_sub(1));
+                        if attempt == MAX_LIMIT_ADAPT_RETRIES
+                            || remaining_rows <= 1
+                            || failed_chunk_rows <= 1
+                            || next_target == 0
+                        {
+                            return Err(IngestError::PayloadTooLarge { limit: hard_limit });
+                        }
+                        total_written = total_written.saturating_add(written_samples);
+                        offset = offset.saturating_add(acked_rows);
+                        target_limit = next_target;
+                        shrunk_from_out_of_range = true;
+                    }
+                }
             }
+
+            Err(IngestError::PayloadTooLarge { limit: hard_limit })
         })
     }
+}
+
+struct EncodedChunkMeta {
+    row_len: usize,
+    max_bytes: usize,
+}
+
+struct EncodedFlightChunks {
+    frames: Vec<FlightData>,
+    chunks: Vec<EncodedChunkMeta>,
 }
 
 fn flight_data_wire_upper_bound(msg: &FlightData) -> usize {
@@ -213,64 +383,126 @@ fn flight_data_wire_upper_bound(msg: &FlightData) -> usize {
         .saturating_add(24)
 }
 
-fn frames_fit_limit(frames: &[FlightData], max_batch_bytes: usize) -> bool {
+fn chunk_size_bytes(frames: &[FlightData]) -> usize {
     let ipc_total = frames.iter().fold(0usize, |acc, f| {
         acc.saturating_add(f.data_header.len())
             .saturating_add(f.data_body.len())
     });
-    ipc_total <= max_batch_bytes
-        && frames
-            .iter()
-            .all(|f| flight_data_wire_upper_bound(f) <= max_batch_bytes)
+    let max_wire = frames
+        .iter()
+        .map(flight_data_wire_upper_bound)
+        .max()
+        .unwrap_or(0);
+    ipc_total.max(max_wire)
 }
 
 fn encode_bounded_flight_chunks(
     tenant_id: &str,
     batch: &RecordBatch,
-    max_batch_bytes: usize,
-) -> Result<Vec<FlightData>, IngestError> {
-    let initial = encode_canonical_flight_data(tenant_id, batch)?;
-    if frames_fit_limit(&initial, max_batch_bytes) {
-        return Ok(initial);
-    }
-
+    target_limit: usize,
+    hard_limit: usize,
+) -> Result<EncodedFlightChunks, IngestError> {
     let total_rows = batch.num_rows();
-    if total_rows <= 1 {
-        return Err(IngestError::PayloadTooLarge {
-            limit: max_batch_bytes,
+    let initial = encode_canonical_flight_data(tenant_id, batch)?;
+    let initial_bytes = chunk_size_bytes(&initial);
+    if initial_bytes <= target_limit {
+        return Ok(EncodedFlightChunks {
+            frames: initial,
+            chunks: vec![EncodedChunkMeta {
+                row_len: total_rows,
+                max_bytes: initial_bytes,
+            }],
         });
     }
 
-    // Split and validate every piece before transmitting so an unsplittable single row fails
-    // cleanly with 413 without partially writing earlier rows.
-    let mut out = Vec::new();
+    if total_rows <= 1 {
+        if initial_bytes <= hard_limit {
+            return Ok(EncodedFlightChunks {
+                frames: initial,
+                chunks: vec![EncodedChunkMeta {
+                    row_len: total_rows,
+                    max_bytes: initial_bytes,
+                }],
+            });
+        }
+        return Err(IngestError::PayloadTooLarge { limit: hard_limit });
+    }
+
+    // Split and validate every piece before transmitting so an unsplittable single row exceeding
+    // `hard_limit` fails cleanly with 413 without partially writing earlier rows.
+    let mut frames_out = Vec::new();
+    let mut chunks_out = Vec::new();
     let mid = total_rows / 2;
     let mut stack = vec![(mid, total_rows - mid), (0, mid)];
     while let Some((start, len)) = stack.pop() {
         let compacted = compact_record_batch(&batch.slice(start, len))?;
         let frames = encode_canonical_flight_data(tenant_id, &compacted)?;
-        if frames_fit_limit(&frames, max_batch_bytes) {
-            out.extend(frames);
-        } else if len <= 1 {
-            return Err(IngestError::PayloadTooLarge {
-                limit: max_batch_bytes,
+        let size_bytes = chunk_size_bytes(&frames);
+        if size_bytes <= target_limit || (len <= 1 && size_bytes <= hard_limit) {
+            frames_out.extend(frames);
+            chunks_out.push(EncodedChunkMeta {
+                row_len: len,
+                max_bytes: size_bytes,
             });
+        } else if len <= 1 {
+            return Err(IngestError::PayloadTooLarge { limit: hard_limit });
         } else {
             let half = len / 2;
             stack.push((start + half, len - half));
             stack.push((start, half));
         }
     }
-    Ok(out)
+    Ok(EncodedFlightChunks {
+        frames: frames_out,
+        chunks: chunks_out,
+    })
+}
+
+enum SendError {
+    PeerLimit {
+        limit: usize,
+        acked_chunks: usize,
+        written_samples: u64,
+    },
+    FrameTooLarge {
+        acked_chunks: usize,
+        written_samples: u64,
+    },
+    Other(IngestError),
+}
+
+fn classify_send_status(
+    status: Status,
+    hard_limit: usize,
+    acked_chunks: usize,
+    written_samples: u64,
+) -> SendError {
+    match status.code() {
+        Code::ResourceExhausted => {
+            if let Some(limit) = parse_payload_limit_header(&status) {
+                return SendError::PeerLimit {
+                    limit,
+                    acked_chunks,
+                    written_samples,
+                };
+            }
+            SendError::Other(IngestError::RateLimited(status.message().to_owned()))
+        }
+        Code::OutOfRange => SendError::FrameTooLarge {
+            acked_chunks,
+            written_samples,
+        },
+        _ => SendError::Other(map_flight_status(status, hard_limit)),
+    }
 }
 
 async fn send_flight_frames(
     client: &mut FlightServiceClient<Channel>,
     tenant_id: &str,
     frames: Vec<FlightData>,
-    max_batch_bytes: usize,
+    hard_limit: usize,
     timeout: Duration,
-) -> Result<u64, IngestError> {
+) -> Result<u64, SendError> {
     let mut request = Request::new(futures_util::stream::iter(frames));
     if let Ok(val) = tenant_id.parse() {
         request.metadata_mut().insert(TENANT_HEADER, val);
@@ -280,14 +512,16 @@ async fn send_flight_frames(
     let response = client
         .do_put(request)
         .await
-        .map_err(|s| map_flight_status(s, max_batch_bytes))?;
+        .map_err(|s| classify_send_status(s, hard_limit, 0, 0))?;
     let mut acks = response.into_inner();
+    let mut acked_chunks = 0usize;
     let mut total_written = 0u64;
     while let Some(ack) = acks
         .message()
         .await
-        .map_err(|s| map_flight_status(s, max_batch_bytes))?
+        .map_err(|s| classify_send_status(s, hard_limit, acked_chunks, total_written))?
     {
+        acked_chunks = acked_chunks.saturating_add(1);
         if ack.app_metadata.len() == 8 {
             let bytes: [u8; 8] = ack.app_metadata.as_ref().try_into().expect("checked len 8");
             total_written = total_written.saturating_add(u64::from_le_bytes(bytes));
@@ -296,16 +530,19 @@ async fn send_flight_frames(
     Ok(total_written)
 }
 
+fn parse_payload_limit_header(status: &Status) -> Option<usize> {
+    status
+        .metadata()
+        .get(GRPC_PAYLOAD_LIMIT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&limit| limit > 0)
+}
+
 fn map_flight_status(status: Status, max_batch_bytes: usize) -> IngestError {
     match status.code() {
         Code::ResourceExhausted => {
-            if let Some(limit) = status
-                .metadata()
-                .get(GRPC_PAYLOAD_LIMIT_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&limit| limit > 0)
-            {
+            if let Some(limit) = parse_payload_limit_header(&status) {
                 return IngestError::PayloadTooLarge { limit };
             }
             IngestError::RateLimited(status.message().to_owned())

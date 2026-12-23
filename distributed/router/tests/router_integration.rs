@@ -1230,3 +1230,134 @@ async fn forwarder_reconnects_automatically_after_ingester_restart() {
 
     handle2.abort();
 }
+
+#[tokio::test]
+async fn forwarder_adapts_to_lower_ingester_max_batch_bytes_without_router_config() {
+    let limit = 64 * 1024;
+    let (p0, ing0, h0) = spawn_mock_ingester_with_max_bytes("ingester-0", limit).await;
+
+    // Router uses the 32 MiB default (matching `prom-router` binary) against a 64 KiB ingester.
+    let router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![
+        p0.clone(),
+    ]))));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+
+    // 1. Near-limit batch (~96 KiB, between 64 KiB and tonic's 128 KiB decode cap) triggers
+    //    `ResourceExhausted` + `x-prometheus-max-batch-bytes: 65536`; router caches the limit and
+    //    re-splits so the write succeeds with 204.
+    let big_job = "a".repeat(8 * 1024);
+    let insts_12: Vec<String> = (0..12).map(|i| format!("10.0.0.{i}:8080")).collect();
+    let series_12: Vec<Rw2Series<'_>> = insts_12
+        .iter()
+        .map(|inst| {
+            (
+                "adapt_metric",
+                big_job.as_str(),
+                inst.as_str(),
+                &[(1_000i64, 1.0)][..],
+            )
+        })
+        .collect();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&series_12)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(ing0.total_samples(), 12);
+    assert!(ing0.batch_count() >= 2);
+
+    // 2. Subsequent larger batch (~200 KiB) reuses the cached 64 KiB peer limit upfront.
+    let insts_25: Vec<String> = (0..25).map(|i| format!("10.0.1.{i}:8080")).collect();
+    let series_25: Vec<Rw2Series<'_>> = insts_25
+        .iter()
+        .map(|inst| {
+            (
+                "adapt_metric_cached",
+                big_job.as_str(),
+                inst.as_str(),
+                &[(2_000i64, 2.0)][..],
+            )
+        })
+        .collect();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&series_25)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(ing0.total_samples(), 37);
+
+    // 3. Unsplittable single row (> 64 KiB) still fails cleanly with 413.
+    let huge_job = "b".repeat(70 * 1024);
+    let resp = app
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&[(
+                    "too_big_single",
+                    huge_job.as_str(),
+                    "pod-0",
+                    &[(3_000, 1.0)],
+                )])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(ing0.total_samples(), 37);
+
+    // 4. Cold default router sending a ~280 KiB batch (exceeding tonic's 128 KiB
+    //    max_decoding_message_size -> `OutOfRange`) halves, converges to the peer limit, and
+    //    stores every sample exactly once.
+    ing0.clear();
+    let cold_router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![p0]))));
+    let cold_app = http_router(Arc::new(HttpState::new(cold_router, Rw2Config::default())));
+    let insts_35: Vec<String> = (0..35).map(|i| format!("10.0.2.{i}:8080")).collect();
+    let series_35: Vec<Rw2Series<'_>> = insts_35
+        .iter()
+        .map(|inst| {
+            (
+                "adapt_metric_oor",
+                big_job.as_str(),
+                inst.as_str(),
+                &[(4_000i64, 4.0)][..],
+            )
+        })
+        .collect();
+    let resp = cold_app
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&series_35)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        resp.headers()
+            .get(HEADER_WRITTEN_SAMPLES)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "35"
+    );
+    assert_eq!(ing0.total_samples(), 35);
+
+    h0.abort();
+}
