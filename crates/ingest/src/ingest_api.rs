@@ -573,17 +573,26 @@ fn resolve_tenant(
     descriptor: Option<&FlightDescriptor>,
     header_tenant: Option<&str>,
 ) -> Result<String, IngestError> {
-    let default_tenant = || header_tenant.unwrap_or(DEFAULT_TENANT_ID).to_owned();
-    let Some(desc) = descriptor else {
-        return Ok(default_tenant());
-    };
-    if desc.path.is_empty() {
-        return Ok(default_tenant());
+    let desc = descriptor.ok_or_else(|| {
+        IngestError::InvalidRequest(format!(
+            "Schema frame missing FlightDescriptor with path[0]={INGEST_API_PATH:?}"
+        ))
+    })?;
+    if desc.r#type != DescriptorType::Path as i32 || !desc.cmd.is_empty() {
+        return Err(IngestError::InvalidRequest(format!(
+            "IngestAPI FlightDescriptor must be PATH with path[0]={INGEST_API_PATH:?}"
+        )));
     }
-    if desc.path[0] != INGEST_API_PATH {
+    if desc.path.first().map(String::as_str) != Some(INGEST_API_PATH) {
         return Err(IngestError::InvalidRequest(format!(
             "unexpected FlightDescriptor.path[0] {:?}, expected {INGEST_API_PATH:?}",
-            desc.path[0]
+            desc.path.first()
+        )));
+    }
+    if desc.path.len() > 2 {
+        return Err(IngestError::InvalidRequest(format!(
+            "FlightDescriptor.path must have 1 or 2 segments, got {}",
+            desc.path.len()
         )));
     }
     if let Some(tenant) = desc.path.get(1) {
@@ -603,7 +612,7 @@ fn resolve_tenant(
         }
         return Ok(tenant.clone());
     }
-    Ok(default_tenant())
+    Ok(header_tenant.unwrap_or(DEFAULT_TENANT_ID).to_owned())
 }
 
 /// Tonic [`FlightService`] implementation of Prometheus `IngestAPI`, accepting
@@ -992,6 +1001,25 @@ mod tests {
             Err(IngestError::InvalidRequest(_))
         ));
 
+        // Missing or non-PATH (`CMD`) descriptor rejected.
+        let mut missing_desc = frames.clone();
+        missing_desc[0].flight_descriptor = None;
+        assert!(matches!(
+            decode_ingest_flight_data(&missing_desc, DEFAULT_MAX_INGEST_BATCH_BYTES),
+            Err(IngestError::InvalidRequest(_))
+        ));
+
+        let mut cmd_desc = frames.clone();
+        cmd_desc[0].flight_descriptor = Some(FlightDescriptor {
+            r#type: DescriptorType::Cmd as i32,
+            cmd: b"prometheus.ingest.v2".to_vec().into(),
+            path: Vec::new(),
+        });
+        assert!(matches!(
+            decode_ingest_flight_data(&cmd_desc, DEFAULT_MAX_INGEST_BATCH_BYTES),
+            Err(IngestError::InvalidRequest(_))
+        ));
+
         // Non-canonical schema from a peer maps to InvalidRequest (400 / InvalidArgument), not 500.
         let non_canonical = Schema::new(vec![arrow_schema::Field::new(
             "not_a_metric",
@@ -999,13 +1027,18 @@ mod tests {
             false,
         )]);
         let mut dict_tracker = DictionaryTracker::new(false);
-        let bad_schema_frame = FlightData::from(
+        let mut bad_schema_frame = FlightData::from(
             IpcDataGenerator::default().schema_to_bytes_with_dictionary_tracker(
                 &non_canonical,
                 &mut dict_tracker,
                 &IpcWriteOptions::default(),
             ),
         );
+        bad_schema_frame.flight_descriptor = Some(FlightDescriptor {
+            r#type: DescriptorType::Path as i32,
+            cmd: Vec::new().into(),
+            path: vec![INGEST_API_PATH.to_owned(), "team-1".to_owned()],
+        });
         let err = decode_ingest_flight_data(&[bad_schema_frame], DEFAULT_MAX_INGEST_BATCH_BYTES)
             .unwrap_err();
         assert!(matches!(err, IngestError::InvalidRequest(_)), "got {err:?}");
@@ -1140,14 +1173,25 @@ mod tests {
 
     #[test]
     fn resolve_tenant_rejects_header_and_descriptor_mismatch() {
+        let path_only = FlightDescriptor {
+            r#type: DescriptorType::Path as i32,
+            cmd: Vec::new().into(),
+            path: vec![INGEST_API_PATH.to_owned()],
+        };
         let desc = |tenant: &str| FlightDescriptor {
             r#type: DescriptorType::Path as i32,
             cmd: Vec::new().into(),
             path: vec![INGEST_API_PATH.to_owned(), tenant.to_owned()],
         };
 
-        assert_eq!(resolve_tenant(None, None).unwrap(), DEFAULT_TENANT_ID);
-        assert_eq!(resolve_tenant(None, Some("tenant-a")).unwrap(), "tenant-a");
+        assert_eq!(
+            resolve_tenant(Some(&path_only), None).unwrap(),
+            DEFAULT_TENANT_ID
+        );
+        assert_eq!(
+            resolve_tenant(Some(&path_only), Some("tenant-a")).unwrap(),
+            "tenant-a"
+        );
         assert_eq!(
             resolve_tenant(Some(&desc("tenant-b")), None).unwrap(),
             "tenant-b"
@@ -1156,6 +1200,45 @@ mod tests {
             resolve_tenant(Some(&desc("tenant-a")), Some("tenant-a")).unwrap(),
             "tenant-a"
         );
+        assert!(matches!(
+            resolve_tenant(None, None),
+            Err(IngestError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            resolve_tenant(None, Some("tenant-a")),
+            Err(IngestError::InvalidRequest(_))
+        ));
+        let cmd_desc = FlightDescriptor {
+            r#type: DescriptorType::Cmd as i32,
+            cmd: b"prometheus.ingest.v2".to_vec().into(),
+            path: Vec::new(),
+        };
+        assert!(matches!(
+            resolve_tenant(Some(&cmd_desc), None),
+            Err(IngestError::InvalidRequest(_))
+        ));
+        let empty_path = FlightDescriptor {
+            r#type: DescriptorType::Path as i32,
+            cmd: Vec::new().into(),
+            path: Vec::new(),
+        };
+        assert!(matches!(
+            resolve_tenant(Some(&empty_path), None),
+            Err(IngestError::InvalidRequest(_))
+        ));
+        let extra_segments = FlightDescriptor {
+            r#type: DescriptorType::Path as i32,
+            cmd: Vec::new().into(),
+            path: vec![
+                INGEST_API_PATH.to_owned(),
+                "tenant-a".to_owned(),
+                "extra".to_owned(),
+            ],
+        };
+        assert!(matches!(
+            resolve_tenant(Some(&extra_segments), None),
+            Err(IngestError::InvalidRequest(_))
+        ));
         assert!(matches!(
             resolve_tenant(Some(&desc("tenant-b")), Some("tenant-a")),
             Err(IngestError::InvalidRequest(_))
