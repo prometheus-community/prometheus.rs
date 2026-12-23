@@ -33,6 +33,8 @@ async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 # UTC RFC 3339 parsing only; no clock or time-zone lookup.
 chrono = { version = "0.4.41", default-features = false, features = ["std"] }
+# Command-line flags of the binaries. Plain help and errors only, without color or terminal detection.
+clap = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 form_urlencoded = "1.2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }

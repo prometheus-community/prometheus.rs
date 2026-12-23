@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
+clap.workspace = true
 prometheus-ingest.workspace = true
 prometheus-schema.workspace = true
 prometheus-storage.workspace = true

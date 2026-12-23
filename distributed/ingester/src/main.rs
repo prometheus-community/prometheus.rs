@@ -13,64 +13,29 @@
 
 //! `prom-ingester`: accepts Remote Write 2.0 and cuts samples into local `.vortex` parts.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser};
 use prometheus_ingester::http::{self, AppState};
 use prometheus_ingester::{Ingester, IngesterConfig, run_ingester_cut};
 
-const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0:9090";
-const DEFAULT_DATA_DIR: &str = "data/";
 /// How long shutdown waits for in-flight requests before the last cut. Leaves room for the cut
 /// within Kubernetes' default 30s termination grace period.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
-const USAGE: &str = "\
-usage: prom-ingester [flags]
-
-Accepts Prometheus Remote Write 2.0 on POST /api/v1/write and cuts the
-samples into local .vortex parts under --storage.path.
-
-flags:
-  --web.listen-address=<host:port>      address to listen on (default 0.0.0.0:9090)
-  --storage.path=<dir>                  directory for local parts (default data/)
-  --ingester.part-interval=<duration>   how often samples are cut into a part (default 10s)
-  --ingester.max-local-bytes=<bytes>    reject writes with 429 once parts take this much (default 10GiB)
-  --ingester.max-memory-bytes=<bytes>   memory for samples and series of all tenants (default 1GiB);
-                                        one tenant gets up to half of it for samples and
-                                        a quarter for series
-  --ingester.default-tenant=<id>        tenant of writes without X-Scope-OrgID (default anonymous)
-  --ingester.replica-label=<name>       HA replica label to drop, so that the samples of all
-                                        replicas of a series are deduplicated; repeatable
-  -h, --help                            show this help
-
-Durations take a ms, s, m, or h suffix. Byte sizes take an optional KiB,
-MiB, or GiB suffix.
-";
-
 fn main() -> ExitCode {
-    let flags = match Flags::parse(std::env::args().skip(1)) {
-        Ok(Some(flags)) => flags,
-        Ok(None) => {
-            print!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        Err(e) => {
-            eprint!("error: {e}\n\n{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
+    // Exits with status 2 on invalid flags, and 0 after `--help` or `--version`.
+    let flags = Flags::parse();
     let config = match flags.config() {
         Ok(config) => config,
-        Err(e) => {
-            eprint!("error: {e}\n\n{USAGE}");
-            return ExitCode::from(2);
-        }
+        Err(e) => Flags::command().error(ErrorKind::ValueValidation, e).exit(),
     };
     if let Err(e) = config.validate() {
-        eprint!("error: {e}\n\n{USAGE}");
-        return ExitCode::from(2);
+        Flags::command().error(ErrorKind::ValueValidation, e).exit();
     }
 
     let runtime = match tokio::runtime::Runtime::new() {
@@ -178,71 +143,66 @@ async fn shutdown_signal() {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Accepts Prometheus Remote Write 2.0 on POST /api/v1/write and cuts the samples into local
+/// .vortex parts under --storage.path.
+// The defaults must match `IngesterConfig::new`, which the `defaults` test checks.
+#[derive(Debug, Clone, PartialEq, Parser)]
+#[command(
+    name = "prom-ingester",
+    version,
+    after_help = "Durations take a ms, s, m, or h suffix. Byte sizes take an optional KiB, MiB, \
+                  or GiB suffix."
+)]
 struct Flags {
+    /// Address to listen on.
+    #[arg(
+        long = "web.listen-address",
+        value_name = "host:port",
+        default_value = "0.0.0.0:9090"
+    )]
     listen_address: String,
-    data_dir: String,
+    /// Directory for local parts.
+    #[arg(long = "storage.path", value_name = "dir", default_value = "data/")]
+    data_dir: PathBuf,
+    /// How often samples are cut into a part.
+    #[arg(
+        long = "ingester.part-interval",
+        value_name = "duration",
+        default_value = "10s",
+        value_parser = parse_duration
+    )]
     part_interval: Duration,
+    /// Reject writes with 429 once local parts take this much.
+    #[arg(
+        long = "ingester.max-local-bytes",
+        value_name = "bytes",
+        default_value = "10GiB",
+        value_parser = parse_bytes
+    )]
     max_local_bytes: u64,
+    /// Memory for samples and series of all tenants. One tenant gets up to half of it for samples
+    /// and a quarter for series.
+    #[arg(
+        long = "ingester.max-memory-bytes",
+        value_name = "bytes",
+        default_value = "1GiB",
+        value_parser = parse_memory_bytes
+    )]
     max_memory_bytes: usize,
+    /// Tenant of writes without X-Scope-OrgID.
+    #[arg(
+        long = "ingester.default-tenant",
+        value_name = "id",
+        default_value = "anonymous"
+    )]
     default_tenant_id: String,
+    /// HA replica label to drop, so that the samples of all replicas of a series are
+    /// deduplicated. Repeatable.
+    #[arg(long = "ingester.replica-label", value_name = "name")]
     replica_labels: Vec<String>,
 }
 
-impl Default for Flags {
-    fn default() -> Self {
-        let config = IngesterConfig::new(DEFAULT_DATA_DIR);
-        Self {
-            listen_address: DEFAULT_LISTEN_ADDRESS.to_owned(),
-            data_dir: DEFAULT_DATA_DIR.to_owned(),
-            part_interval: config.part_interval,
-            max_local_bytes: config.max_local_bytes,
-            max_memory_bytes: config.limits.max_total_bytes,
-            default_tenant_id: config.default_tenant_id,
-            replica_labels: Vec::new(),
-        }
-    }
-}
-
 impl Flags {
-    /// Parses `--name=value` and `--name value` flags, or returns `None` when help was asked for.
-    fn parse(args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
-        let mut flags = Self::default();
-        let mut args = args;
-        while let Some(arg) = args.next() {
-            if arg == "-h" || arg == "--help" {
-                return Ok(None);
-            }
-            let (name, value) = match arg.split_once('=') {
-                Some((name, value)) => (name.to_owned(), value.to_owned()),
-                None => {
-                    let value = args.next().ok_or_else(|| format!("{arg} needs a value"))?;
-                    (arg, value)
-                }
-            };
-            let invalid = |e: String| format!("invalid value {value:?} for {name}: {e}");
-            match name.as_str() {
-                "--web.listen-address" => flags.listen_address = value,
-                "--storage.path" => flags.data_dir = value,
-                "--ingester.part-interval" => {
-                    flags.part_interval = parse_duration(&value).map_err(invalid)?;
-                }
-                "--ingester.max-local-bytes" => {
-                    flags.max_local_bytes = parse_bytes(&value).map_err(invalid)?;
-                }
-                "--ingester.max-memory-bytes" => {
-                    let bytes = parse_bytes(&value).map_err(invalid)?;
-                    flags.max_memory_bytes =
-                        usize::try_from(bytes).map_err(|_| invalid("too large".to_owned()))?;
-                }
-                "--ingester.default-tenant" => flags.default_tenant_id = value,
-                "--ingester.replica-label" => flags.replica_labels.push(value),
-                _ => return Err(format!("unknown flag {name:?}")),
-            }
-        }
-        Ok(Some(flags))
-    }
-
     fn config(&self) -> Result<IngesterConfig, String> {
         let mut config = IngesterConfig::new(&self.data_dir);
         let ingest = config
@@ -298,6 +258,10 @@ fn parse_bytes(value: &str) -> Result<u64, String> {
         .ok_or_else(|| "too large".to_owned())
 }
 
+fn parse_memory_bytes(value: &str) -> Result<usize, String> {
+    usize::try_from(parse_bytes(value)?).map_err(|_| "too large".to_owned())
+}
+
 /// Splits `value` into its leading digits and the rest.
 fn split_number(value: &str) -> (&str, &str) {
     let end = value
@@ -310,13 +274,40 @@ fn split_number(value: &str) -> (&str, &str) {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Option<Flags>, String> {
-        Flags::parse(args.iter().map(|s| (*s).to_owned()))
+    fn parse(args: &[&str]) -> Result<Flags, clap::Error> {
+        Flags::try_parse_from(std::iter::once("prom-ingester").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn command() {
+        Flags::command().debug_assert();
+    }
+
+    #[test]
+    fn defaults() {
+        let flags = parse(&[]).unwrap();
+        let config = flags.config().unwrap();
+        let want = IngesterConfig::new("data/");
+        assert_eq!(flags.listen_address, "0.0.0.0:9090");
+        assert_eq!(config.data_dir, want.data_dir);
+        assert_eq!(config.part_interval, want.part_interval);
+        assert_eq!(config.max_local_bytes, want.max_local_bytes);
+        assert_eq!(config.limits.max_total_bytes, want.limits.max_total_bytes);
+        assert_eq!(
+            config.limits.per_tenant.max_sample_bytes,
+            want.limits.per_tenant.max_sample_bytes
+        );
+        assert_eq!(
+            config.limits.per_tenant.max_series_bytes,
+            want.limits.per_tenant.max_series_bytes
+        );
+        assert_eq!(config.default_tenant_id, want.default_tenant_id);
+        assert!(config.rw2.ingest().replica_labels().is_empty());
+        config.validate().unwrap();
     }
 
     #[test]
     fn flags() {
-        assert_eq!(parse(&[]), Ok(Some(Flags::default())));
         let flags = parse(&[
             "--web.listen-address=127.0.0.1:9095",
             "--storage.path",
@@ -329,13 +320,12 @@ mod tests {
             "--ingester.replica-label",
             "__replica__",
         ])
-        .unwrap()
         .unwrap();
         assert_eq!(
             flags,
             Flags {
                 listen_address: "127.0.0.1:9095".to_owned(),
-                data_dir: "/var/lib/ingester".to_owned(),
+                data_dir: PathBuf::from("/var/lib/ingester"),
                 part_interval: Duration::from_millis(500),
                 max_local_bytes: 2 << 30,
                 max_memory_bytes: 256 << 20,
@@ -354,14 +344,32 @@ mod tests {
         );
         assert_eq!(config.default_tenant_id, "team-a");
 
-        assert_eq!(parse(&["--help"]), Ok(None));
         // `job` is a hot label, so it cannot also be dropped.
-        let job = parse(&["--ingester.replica-label=job"]).unwrap().unwrap();
+        let job = parse(&["--ingester.replica-label=job"]).unwrap();
         assert!(job.config().is_err());
-        assert!(parse(&["--web.listen-address"]).is_err());
-        assert!(parse(&["--storage.tsdb.path=x"]).is_err());
-        assert!(parse(&["--ingester.part-interval=10"]).is_err());
-        assert!(parse(&["--ingester.max-local-bytes=1TB"]).is_err());
+    }
+
+    #[test]
+    fn invalid_flags() {
+        for (args, kind) in [
+            (&["--help"][..], ErrorKind::DisplayHelp),
+            (&["-h"], ErrorKind::DisplayHelp),
+            (&["--version"], ErrorKind::DisplayVersion),
+            (&["--web.listen-address"], ErrorKind::InvalidValue),
+            (&["--storage.tsdb.path=x"], ErrorKind::UnknownArgument),
+            (&["--ingester.part-interval=10"], ErrorKind::ValueValidation),
+            (
+                &["--ingester.max-local-bytes=1TB"],
+                ErrorKind::ValueValidation,
+            ),
+            (&["data/"], ErrorKind::UnknownArgument),
+            (
+                &["--storage.path=a", "--storage.path=b"],
+                ErrorKind::ArgumentConflict,
+            ),
+        ] {
+            assert_eq!(parse(args).unwrap_err().kind(), kind, "{args:?}");
+        }
     }
 
     #[test]
