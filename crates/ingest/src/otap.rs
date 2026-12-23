@@ -174,7 +174,7 @@ pub struct OtapMetricBatch {
     pub histogram_data_points: Option<RecordBatch>,
     /// Exponential histogram data points (counted as skipped histograms in float-only MVP).
     pub exp_histogram_data_points: Option<RecordBatch>,
-    /// Summary data points (ignored in float-only MVP).
+    /// Summary data points (counted as skipped summaries in float-only MVP).
     pub summary_data_points: Option<RecordBatch>,
     /// Summary data-point attributes (ignored in float-only MVP).
     pub summary_dp_attrs: Option<RecordBatch>,
@@ -2265,6 +2265,10 @@ impl OtapNormalizer {
                 .exp_histogram_data_points
                 .as_ref()
                 .map_or(0, |b| b.num_rows() as u64);
+        let skipped_summaries = otap
+            .summary_data_points
+            .as_ref()
+            .map_or(0, |b| b.num_rows() as u64);
         let skipped_exemplars = otap
             .number_dp_exemplars
             .as_ref()
@@ -2279,6 +2283,7 @@ impl OtapNormalizer {
                 .map_or(0, |b| b.num_rows() as u64);
 
         let empty_result = |skipped_histograms: u64,
+                            skipped_summaries: u64,
                             skipped_exemplars: u64,
                             cfg: &IngestConfig|
          -> Result<(PromBatch, IngestStats), IngestError> {
@@ -2287,6 +2292,7 @@ impl OtapNormalizer {
                 built,
                 IngestStats {
                     skipped_histograms,
+                    skipped_summaries,
                     skipped_exemplars,
                     ..IngestStats::default()
                 },
@@ -2303,20 +2309,30 @@ impl OtapNormalizer {
             .filter(|b| b.num_rows() > 0);
 
         let Some(metrics_batch) = metrics_batch else {
-            if dp_batch.is_some() || skipped_histograms > 0 {
+            if dp_batch.is_some() || skipped_histograms > 0 || skipped_summaries > 0 {
                 return Err(IngestError::InvalidRequest(
                     "data points present without UnivariateMetrics".to_owned(),
                 ));
             }
-            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
+            return empty_result(
+                skipped_histograms,
+                skipped_summaries,
+                skipped_exemplars,
+                &self.config.ingest,
+            );
         };
 
-        // 1. Always validate and index UnivariateMetrics by `id`, including on histogram-only
+        // 1. Always validate and index UnivariateMetrics by `id`, including on histogram/summary-only
         //    batches (matching Rw2Decoder validation of histogram-only series).
         let metrics_by_id = MetricTable::from_batch(metrics_batch)?;
 
         let Some(dp_batch) = dp_batch else {
-            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
+            return empty_result(
+                skipped_histograms,
+                skipped_summaries,
+                skipped_exemplars,
+                &self.config.ingest,
+            );
         };
 
         // 2. Index small metadata attribute tables (`ResourceAttrs` and `ScopeAttrs`).
@@ -2432,6 +2448,7 @@ impl OtapNormalizer {
         let mut builder = ChunkBatchBuilder::new(self.config.ingest.schema().clone());
         let mut stats = IngestStats {
             skipped_histograms,
+            skipped_summaries,
             skipped_exemplars,
             ..IngestStats::default()
         };
@@ -3318,7 +3335,7 @@ mod tests {
             ),
         );
 
-        // 2. HistogramDataPoints without UnivariateMetrics.
+        // 2. HistogramDataPoints or SummaryDataPoints without UnivariateMetrics.
         let hist = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
                 Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
@@ -3328,7 +3345,12 @@ mod tests {
         .unwrap();
         assert_400(
             "histogram without metrics",
-            OtapMetricBatch::default().with_table(OtapPayloadType::HistogramDataPoints, hist),
+            OtapMetricBatch::default()
+                .with_table(OtapPayloadType::HistogramDataPoints, hist.clone()),
+        );
+        assert_400(
+            "summary without metrics",
+            OtapMetricBatch::default().with_table(OtapPayloadType::SummaryDataPoints, hist),
         );
 
         // 3. UnivariateMetrics missing `id` or `name`, null/empty name, duplicate id.
@@ -4038,7 +4060,27 @@ mod tests {
         let (out, stats) = norm.normalize(&otap).unwrap();
         assert_eq!(stats.written_samples, 3);
         assert_eq!(stats.skipped_exemplars, 2);
+        assert_eq!(stats.skipped_summaries, 0);
         assert_eq!(out.batch.num_rows(), 3);
+
+        // Summary-only batch reports skipped_summaries instead of all-zero stats.
+        let summaries = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+            ])),
+            vec![Arc::new(UInt16Array::from(vec![0u16, 0]))],
+        )
+        .unwrap();
+        let summary_only = OtapMetricBatch::default()
+            .with_table(
+                OtapPayloadType::UnivariateMetrics,
+                simple_metrics(&["rpc_summary"]),
+            )
+            .with_table(OtapPayloadType::SummaryDataPoints, summaries);
+        let (sum_out, sum_stats) = norm.normalize(&summary_only).unwrap();
+        assert_eq!(sum_out.batch.num_rows(), 0);
+        assert_eq!(sum_stats.written_samples, 0);
+        assert_eq!(sum_stats.skipped_summaries, 2);
 
         // Default config preserves `replica` labels, and `NO_RECORDED_VALUE` overrides `99.0`.
         let samples = out.batch.column(5).as_list::<i32>();
