@@ -193,9 +193,10 @@ impl CatalogSnapshot {
             self.retired.insert(retired.file_id.clone(), retired);
         }
         for file in entry.add {
-            // File IDs are immutable and unique; skip late adds of already-retired files so a
-            // blind-append `RegisterL0` retry cannot resurrect a tombstoned file.
-            if self.retired.contains_key(&file.file_id) {
+            // File IDs are immutable and unique; keep the first active descriptor and skip late
+            // adds of already-retired files so a blind-append `RegisterL0` retry cannot overwrite
+            // an active file or resurrect a tombstoned one.
+            if self.retired.contains_key(&file.file_id) || self.active.contains_key(&file.file_id) {
                 continue;
             }
             self.active.insert(file.file_id.clone(), file);
@@ -689,6 +690,12 @@ impl ObjectStoreCatalogWriter {
         let mut seen_ids = HashSet::with_capacity(files.len());
         for f in &files {
             f.validate()?;
+            if f.level != 0 {
+                return Err(CatalogError::InvalidInput(format!(
+                    "register_l0 file `{}` must have level 0, got {}",
+                    f.file_id, f.level
+                )));
+            }
             if !seen_ids.insert(f.file_id.as_str()) {
                 return Err(CatalogError::InvalidInput(format!(
                     "duplicate file_id `{}` in register_l0 request",

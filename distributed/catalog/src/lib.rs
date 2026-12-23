@@ -315,7 +315,7 @@ pub struct CompactionCommit {
 /// Mutation submitted to [`CatalogWriter::commit`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitRequest {
-    /// Appends one or more newly uploaded L0 `.vortex` file descriptors.
+    /// Appends one or more newly uploaded L0 `.vortex` file descriptors (all must have `level == 0`).
     RegisterL0(Vec<FileDescriptor>),
     /// Atomically verifies `expected_active_inputs` are active, retires them with `retired_at_ms`,
     /// and activates `new_outputs`. All inputs and outputs must share one tenant and resolution.

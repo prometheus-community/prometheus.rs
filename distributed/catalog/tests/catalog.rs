@@ -238,7 +238,7 @@ async fn pruning_filters_by_tenant_time_metric_resolution_and_schema_version() {
     );
     from_meta.size_bytes = 512;
 
-    let mut rollup = descriptor("rollup-1", "t1", 1, 1_000, 5_000, &["up"]);
+    let mut rollup = descriptor("rollup-1", "t1", 0, 1_000, 5_000, &["up"]);
     rollup.resolution = Resolution::FiveMin;
 
     let mut v2_file = descriptor("v2-1", "t1", 0, 1_000, 2_000, &["up"]);
@@ -484,6 +484,66 @@ async fn retired_files_cannot_be_resurrected_or_reused_as_outputs() {
         matches!(err, CatalogError::InvalidInput(_)),
         "expected InvalidInput, got {err:?}"
     );
+}
+
+#[tokio::test]
+async fn register_l0_rejects_nonzero_level_and_preserves_existing_active_descriptor() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), fast_config(10)).unwrap();
+    let reader = ObjectStoreCatalogReader::new(store, fast_config(10)).unwrap();
+
+    // Non-zero compaction levels are rejected by `RegisterL0`.
+    let err = writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "bad-level",
+            "t1",
+            7,
+            1_000,
+            2_000,
+            &["up"],
+        )]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CatalogError::InvalidInput(_)),
+        "expected InvalidInput for non-zero level, got {err:?}"
+    );
+
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "a",
+            "t1",
+            0,
+            1_000,
+            2_000,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+    let original_l1 = descriptor("l1", "t1", 1, 1_000, 2_000, &["up"]);
+    writer
+        .commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec!["a".to_owned()],
+            new_outputs: vec![original_l1.clone()],
+            retired_at_ms: 5_000,
+        }))
+        .await
+        .unwrap();
+
+    // A duplicate `RegisterL0` reusing an active `file_id` must not overwrite its descriptor.
+    let mut overwrite = descriptor("l1", "t1", 0, 9_000, 9_500, &["other"]);
+    overwrite.path = "v1/data/tenant=t1/other.vortex".to_owned();
+    writer
+        .commit(CommitRequest::RegisterL0(vec![overwrite]))
+        .await
+        .unwrap();
+
+    let active = reader
+        .prune_files(&PruneQuery::new("t1", 0, 10_000))
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0], original_l1);
 }
 
 #[tokio::test]
