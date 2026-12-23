@@ -948,6 +948,7 @@ mod tests {
             "expected 1/50 slice data body to shrink proportionally (full={full_body}, compacted={compacted_body})"
         );
 
+        assert_eq!(compacted, raw_slice);
         let decoded = decode_ingest_flight_data(
             &encode_ingest_flight_data("tenant-a", &compacted).unwrap(),
             DEFAULT_MAX_INGEST_BATCH_BYTES,
@@ -957,6 +958,7 @@ mod tests {
         assert_eq!(decoded[0].tenant_id, "tenant-a");
         assert_eq!(decoded[0].sample_count, 10);
         assert_eq!(decoded[0].batch.num_rows(), 1);
+        assert_eq!(decoded[0].batch, raw_slice);
     }
 
     #[test]
