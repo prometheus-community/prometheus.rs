@@ -15,8 +15,13 @@
 //! `chunk_hot_variant_v1` batches.
 //!
 //! Used for internal distributed write hops such as `prom-router` -> `prom-ingester` so incoming
-//! RW 2.0 and OTAP payloads are normalized once at the edge and forwarded as compact, pre-sorted
+//! RW 2.0 and OTAP payloads are normalized once at the edge and forwarded as compact
 //! `chunk_hot_variant_v1` Arrow batches carrying `tenant_id`.
+//!
+//! The Flight decoder validates the Arrow schema, IPC framing, buffer bounds, descriptor, and
+//! tenant identifier. Row-level data invariants (such as canonical row order, non-empty `__name__`,
+//! or duplicate series) are not checked on decode and remain the responsibility of the producer and
+//! [`IngestSink`].
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -68,29 +73,38 @@ pub const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default end-to-end deadline for [`send_ingest_batch`], covering the RPC and final ack.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Validated `IngestAPI` write request carrying a `chunk_hot_variant_v1` Arrow batch received over
-/// Arrow Flight `do_put`.
+/// Schema-validated `IngestAPI` write request carrying a `chunk_hot_variant_v1` Arrow batch
+/// received over Arrow Flight `do_put`.
+///
+/// Row-level data invariants (such as canonical row order, non-empty `__name__`, or duplicate
+/// series) are not checked by the Flight decoder and remain the responsibility of the producer and
+/// [`IngestSink`].
 #[derive(Clone, Debug)]
 pub struct IngestRequest {
     /// Tenant owning the series in `batch`.
     pub tenant_id: String,
-    /// Canonical `chunk_hot_variant_v1` Arrow `RecordBatch`.
+    /// Schema-validated `chunk_hot_variant_v1` Arrow `RecordBatch`.
     pub batch: RecordBatch,
     /// Number of float64 samples contained in `batch`.
     pub sample_count: u64,
 }
 
-/// Caller-supplied async sink receiving validated `IngestAPI` [`IngestRequest`]s from Arrow Flight.
+/// Caller-supplied async sink receiving schema-validated `IngestAPI` [`IngestRequest`]s from Arrow
+/// Flight.
 pub trait IngestSink: Send + Sync + 'static {
-    /// Handles a validated [`IngestRequest`] and returns the number of written samples to report
-    /// in the Arrow Flight `PutResult` acknowledgment.
+    /// Handles a schema-validated [`IngestRequest`] and returns the number of written samples to
+    /// report in the Arrow Flight `PutResult` acknowledgment.
+    ///
+    /// Sinks are responsible for enforcing any row-level data invariants beyond Arrow schema and
+    /// IPC framing validation.
     fn ingest(
         &self,
         request: IngestRequest,
     ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>>;
 }
 
-/// Counts total samples across all chunk rows in a validated `chunk_hot_variant_v1` batch in O(1).
+/// Counts total samples across all chunk rows in a schema-validated `chunk_hot_variant_v1` batch
+/// in O(1).
 pub fn count_batch_samples(batch: &RecordBatch) -> Result<u64, IngestError> {
     let samples = batch
         .column_by_name(COL_SAMPLES)
@@ -174,7 +188,7 @@ fn compact_array(arr: &ArrayRef) -> Result<ArrayRef, IngestError> {
     }
 }
 
-/// Encodes a validated `chunk_hot_variant_v1` [`RecordBatch`] into `IngestAPI` Arrow Flight
+/// Encodes a schema-validated `chunk_hot_variant_v1` [`RecordBatch`] into `IngestAPI` Arrow Flight
 /// `FlightData` messages tagged with `tenant_id`.
 pub fn encode_ingest_flight_data(
     tenant_id: &str,
@@ -212,7 +226,8 @@ pub fn encode_ingest_flight_data(
     Ok(vec![schema_flight, FlightData::from(encoded_batch)])
 }
 
-/// Decodes a sequence of `IngestAPI` `FlightData` messages into validated [`IngestRequest`]s.
+/// Decodes a sequence of `IngestAPI` `FlightData` messages into schema-validated
+/// [`IngestRequest`]s.
 pub fn decode_ingest_flight_data(
     messages: &[FlightData],
     max_batch_bytes: usize,
