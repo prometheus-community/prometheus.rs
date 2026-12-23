@@ -11,13 +11,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Benchmarks for canonical `chunk_hot_variant_v1` Arrow Flight encoding, decoding, and shard-slice
-//! compaction.
+//! Benchmarks for Prometheus `IngestAPI` Arrow Flight encoding, decoding, and shard-slice
+//! compaction of `chunk_hot_variant_v1` batches.
 //!
 //! Recommended CLI invocation:
 //! ```sh
-//! mise run bench -p prometheus-ingest --bench canonical_flight -- -- \
-//!   -bench '^CanonicalFlight' -benchtime 500ms -count 6 -cpu 2 -benchmem | tee canonical_flight.txt
+//! mise run bench -p prometheus-ingest --bench ingest_api -- -- \
+//!   -bench '^IngestApi' -benchtime 500ms -count 6 -cpu 2 -benchmem | tee ingest_api.txt
 //! ```
 
 use std::hint::black_box;
@@ -25,8 +25,8 @@ use std::hint::black_box;
 use arrow_array::RecordBatch;
 use benchfmt::{CountingAlloc, Suite};
 use prometheus_ingest::{
-    DEFAULT_MAX_CANONICAL_BATCH_BYTES, SchemaConfig, compact_record_batch,
-    decode_canonical_flight_data, encode_canonical_flight_data,
+    DEFAULT_MAX_INGEST_BATCH_BYTES, SchemaConfig, compact_record_batch, decode_ingest_flight_data,
+    encode_ingest_flight_data,
 };
 use prometheus_schema::{ChunkBatchBuilder, Sample};
 
@@ -81,7 +81,7 @@ fn main() {
 
     for num_series in [1_000usize, 10_000] {
         let batch = build_batch(num_series);
-        let frames = encode_canonical_flight_data(TENANT_ID, &batch).expect("encode batch");
+        let frames = encode_ingest_flight_data(TENANT_ID, &batch).expect("encode batch");
         let wire_bytes = ipc_wire_bytes(&frames);
         let total_samples = (num_series * SAMPLES_PER_SERIES) as u64;
 
@@ -89,22 +89,22 @@ fn main() {
         let shard_slice = batch.slice(num_series / 2, slice_len);
         let compacted_once = compact_record_batch(&shard_slice).expect("compact shard slice");
         let compacted_wire_bytes = ipc_wire_bytes(
-            &encode_canonical_flight_data(TENANT_ID, &compacted_once).expect("encode shard"),
+            &encode_ingest_flight_data(TENANT_ID, &compacted_once).expect("encode shard"),
         );
 
         let encode_batch = batch.clone();
         suite = suite.bench(
-            format!("CanonicalFlight/op=encode/series={num_series}/samples={SAMPLES_PER_SERIES}"),
+            format!("IngestApi/op=encode/series={num_series}/samples={SAMPLES_PER_SERIES}"),
             move |b| {
-                let warm = encode_canonical_flight_data(TENANT_ID, black_box(&encode_batch))
-                    .expect("encode");
+                let warm =
+                    encode_ingest_flight_data(TENANT_ID, black_box(&encode_batch)).expect("encode");
                 assert_eq!(ipc_wire_bytes(&warm), wire_bytes);
                 black_box(warm);
                 b.set_bytes(wire_bytes);
                 b.report_allocs();
                 b.reset_timer();
                 while b.keep_running() {
-                    let out = encode_canonical_flight_data(TENANT_ID, black_box(&encode_batch))
+                    let out = encode_ingest_flight_data(TENANT_ID, black_box(&encode_batch))
                         .expect("encode");
                     black_box(out);
                 }
@@ -112,13 +112,11 @@ fn main() {
         );
 
         suite = suite.bench(
-            format!("CanonicalFlight/op=decode/series={num_series}/samples={SAMPLES_PER_SERIES}"),
+            format!("IngestApi/op=decode/series={num_series}/samples={SAMPLES_PER_SERIES}"),
             move |b| {
-                let warm = decode_canonical_flight_data(
-                    black_box(&frames),
-                    DEFAULT_MAX_CANONICAL_BATCH_BYTES,
-                )
-                .expect("decode");
+                let warm =
+                    decode_ingest_flight_data(black_box(&frames), DEFAULT_MAX_INGEST_BATCH_BYTES)
+                        .expect("decode");
                 assert_eq!(warm.len(), 1);
                 assert_eq!(warm[0].sample_count, total_samples);
                 black_box(warm);
@@ -126,9 +124,9 @@ fn main() {
                 b.report_allocs();
                 b.reset_timer();
                 while b.keep_running() {
-                    let out = decode_canonical_flight_data(
+                    let out = decode_ingest_flight_data(
                         black_box(&frames),
-                        DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+                        DEFAULT_MAX_INGEST_BATCH_BYTES,
                     )
                     .expect("decode");
                     black_box(out);
@@ -137,9 +135,7 @@ fn main() {
         );
 
         suite = suite.bench(
-            format!(
-                "CanonicalFlight/op=compact_1of8/series={num_series}/samples={SAMPLES_PER_SERIES}"
-            ),
+            format!("IngestApi/op=compact_1of8/series={num_series}/samples={SAMPLES_PER_SERIES}"),
             move |b| {
                 let warm = compact_record_batch(black_box(&shard_slice)).expect("compact");
                 assert_eq!(warm.num_rows(), slice_len);

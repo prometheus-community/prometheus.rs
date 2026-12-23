@@ -11,11 +11,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Arrow Flight `do_put` framing and server/client helpers for canonical `chunk_hot_variant_v1`
-//! batches.
+//! Prometheus `IngestAPI`: Arrow Flight `do_put` framing and server/client helpers for
+//! `chunk_hot_variant_v1` batches.
 //!
-//! Used for internal distributed hops such as `prom-router` -> `prom-ingester` so incoming RW 2.0
-//! and OTAP payloads are normalized once at the edge and forwarded as compact, pre-sorted
+//! Used for internal distributed write hops such as `prom-router` -> `prom-ingester` so incoming
+//! RW 2.0 and OTAP payloads are normalized once at the edge and forwarded as compact, pre-sorted
 //! `chunk_hot_variant_v1` Arrow batches carrying `tenant_id`.
 
 use std::collections::HashMap;
@@ -44,8 +44,8 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::decompress::DEFAULT_MAX_BODY_BYTES;
 use crate::error::{GRPC_PAYLOAD_LIMIT_HEADER, IngestError};
 
-/// `FlightDescriptor::path[0]` marker identifying canonical `chunk_hot_variant_v1` streams.
-pub const CANONICAL_FLIGHT_PATH: &str = "prometheus.chunk_hot_variant_v1";
+/// `FlightDescriptor::path[0]` marker identifying Prometheus `IngestAPI` v1 streams.
+pub const INGEST_API_PATH: &str = "prometheus.ingest.v1";
 
 /// HTTP and gRPC metadata header name carrying the tenant identifier.
 pub const TENANT_HEADER: &str = "x-scope-orgid";
@@ -53,24 +53,25 @@ pub const TENANT_HEADER: &str = "x-scope-orgid";
 /// Fallback tenant identifier used when neither descriptor path nor request metadata supplies one.
 pub const DEFAULT_TENANT_ID: &str = "anonymous";
 
-/// Default maximum total IPC payload bytes accepted for a single canonical Flight batch (32 MiB).
-pub const DEFAULT_MAX_CANONICAL_BATCH_BYTES: usize = DEFAULT_MAX_BODY_BYTES;
+/// Default maximum total IPC payload bytes accepted for a single `IngestAPI` batch (32 MiB).
+pub const DEFAULT_MAX_INGEST_BATCH_BYTES: usize = DEFAULT_MAX_BODY_BYTES;
 
-/// Default timeout for establishing a canonical Arrow Flight connection.
+/// Default timeout for establishing an `IngestAPI` Arrow Flight connection.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Default interval between client HTTP/2 keepalive pings on canonical Flight connections.
+/// Default interval between client HTTP/2 keepalive pings on `IngestAPI` Flight connections.
 pub const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Default timeout waiting for an HTTP/2 keepalive ping reply before closing the channel.
 pub const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default end-to-end deadline for [`send_canonical_batch`], covering the RPC and final ack.
+/// Default end-to-end deadline for [`send_ingest_batch`], covering the RPC and final ack.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Validated canonical `chunk_hot_variant_v1` Arrow batch received over Arrow Flight.
+/// Validated `IngestAPI` write request carrying a `chunk_hot_variant_v1` Arrow batch received over
+/// Arrow Flight `do_put`.
 #[derive(Clone, Debug)]
-pub struct CanonicalBatch {
+pub struct IngestRequest {
     /// Tenant owning the series in `batch`.
     pub tenant_id: String,
     /// Canonical `chunk_hot_variant_v1` Arrow `RecordBatch`.
@@ -79,13 +80,13 @@ pub struct CanonicalBatch {
     pub sample_count: u64,
 }
 
-/// Caller-supplied async sink receiving canonical `chunk_hot_variant_v1` batches from Arrow Flight.
-pub trait CanonicalBatchSink: Send + Sync + 'static {
-    /// Handles a validated [`CanonicalBatch`] and returns the number of written samples to report
+/// Caller-supplied async sink receiving validated `IngestAPI` [`IngestRequest`]s from Arrow Flight.
+pub trait IngestSink: Send + Sync + 'static {
+    /// Handles a validated [`IngestRequest`] and returns the number of written samples to report
     /// in the Arrow Flight `PutResult` acknowledgment.
     fn ingest(
         &self,
-        batch: CanonicalBatch,
+        request: IngestRequest,
     ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>>;
 }
 
@@ -173,9 +174,9 @@ fn compact_array(arr: &ArrayRef) -> Result<ArrayRef, IngestError> {
     }
 }
 
-/// Encodes a validated canonical `chunk_hot_variant_v1` [`RecordBatch`] into Arrow Flight
+/// Encodes a validated `chunk_hot_variant_v1` [`RecordBatch`] into `IngestAPI` Arrow Flight
 /// `FlightData` messages tagged with `tenant_id`.
-pub fn encode_canonical_flight_data(
+pub fn encode_ingest_flight_data(
     tenant_id: &str,
     batch: &RecordBatch,
 ) -> Result<Vec<FlightData>, IngestError> {
@@ -199,7 +200,7 @@ pub fn encode_canonical_flight_data(
     schema_flight.flight_descriptor = Some(FlightDescriptor {
         r#type: DescriptorType::Path as i32,
         cmd: Vec::new().into(),
-        path: vec![CANONICAL_FLIGHT_PATH.to_owned(), tenant_id.to_owned()],
+        path: vec![INGEST_API_PATH.to_owned(), tenant_id.to_owned()],
     });
 
     let mut write_context = IpcWriteContext::default();
@@ -216,28 +217,27 @@ pub fn encode_canonical_flight_data(
     Ok(out)
 }
 
-/// Decodes a sequence of canonical `chunk_hot_variant_v1` `FlightData` messages into validated
-/// [`CanonicalBatch`]es.
-pub fn decode_canonical_flight_data(
+/// Decodes a sequence of `IngestAPI` `FlightData` messages into validated [`IngestRequest`]s.
+pub fn decode_ingest_flight_data(
     messages: &[FlightData],
     max_batch_bytes: usize,
-) -> Result<Vec<CanonicalBatch>, IngestError> {
-    let mut decoder = CanonicalStreamDecoder::new(max_batch_bytes, None, None);
+) -> Result<Vec<IngestRequest>, IngestError> {
+    let mut decoder = IngestStreamDecoder::new(max_batch_bytes, None, None);
     let mut out = Vec::new();
     for msg in messages {
-        if let Some(batch) = decoder.push_frame(msg)? {
-            out.push(batch);
+        if let Some(req) = decoder.push_frame(msg)? {
+            out.push(req);
         }
     }
     Ok(out)
 }
 
-/// Connects a [`FlightServiceClient`] to `endpoint` (for example `"http://127.0.0.1:9095"`) using
-/// default connect/request timeouts and HTTP/2 keepalive settings.
+/// Connects a [`FlightServiceClient`] to an `IngestAPI` `endpoint` (for example
+/// `"http://127.0.0.1:9095"`) using default connect/request timeouts and HTTP/2 keepalive settings.
 ///
 /// Callers needing custom TLS, timeouts, or keepalive settings can configure a
 /// [`tonic::transport::Endpoint`] directly and wrap its channel in [`FlightServiceClient::new`].
-pub async fn connect_canonical_client(
+pub async fn connect_ingest_client(
     endpoint: impl Into<String>,
 ) -> Result<FlightServiceClient<Channel>, IngestError> {
     let channel = Endpoint::from_shared(endpoint.into())
@@ -253,21 +253,21 @@ pub async fn connect_canonical_client(
     Ok(FlightServiceClient::new(channel))
 }
 
-/// Sends a canonical `chunk_hot_variant_v1` [`RecordBatch`] to a remote Arrow Flight `do_put`
+/// Sends a `chunk_hot_variant_v1` [`RecordBatch`] to a remote `IngestAPI` Arrow Flight `do_put`
 /// endpoint (such as `prom-ingester`) with [`DEFAULT_REQUEST_TIMEOUT`] and returns the
 /// acknowledged written sample count.
-pub async fn send_canonical_batch(
+pub async fn send_ingest_batch(
     client: &mut FlightServiceClient<Channel>,
     tenant_id: &str,
     batch: &RecordBatch,
 ) -> Result<u64, IngestError> {
-    send_canonical_batch_with_timeout(client, tenant_id, batch, DEFAULT_REQUEST_TIMEOUT).await
+    send_ingest_batch_with_timeout(client, tenant_id, batch, DEFAULT_REQUEST_TIMEOUT).await
 }
 
-/// Sends a canonical `chunk_hot_variant_v1` [`RecordBatch`] to a remote Arrow Flight `do_put`
+/// Sends a `chunk_hot_variant_v1` [`RecordBatch`] to a remote `IngestAPI` Arrow Flight `do_put`
 /// endpoint and returns the acknowledged written sample count, returning
 /// [`IngestError::Unavailable`] if the RPC or streaming acknowledgment exceeds `timeout`.
-pub async fn send_canonical_batch_with_timeout(
+pub async fn send_ingest_batch_with_timeout(
     client: &mut FlightServiceClient<Channel>,
     tenant_id: &str,
     batch: &RecordBatch,
@@ -275,10 +275,10 @@ pub async fn send_canonical_batch_with_timeout(
 ) -> Result<u64, IngestError> {
     if timeout.is_zero() {
         return Err(IngestError::InvalidConfig(
-            "canonical Flight request timeout must be greater than zero".to_owned(),
+            "IngestAPI request timeout must be greater than zero".to_owned(),
         ));
     }
-    let frames = encode_canonical_flight_data(tenant_id, batch)?;
+    let frames = encode_ingest_flight_data(tenant_id, batch)?;
     let mut request = Request::new(futures_util::stream::iter(frames));
     let tenant_header = tenant_id.parse().map_err(|_| {
         IngestError::InvalidRequest(format!(
@@ -303,12 +303,12 @@ pub async fn send_canonical_batch_with_timeout(
             .map_err(ingest_error_from_status)?
             .ok_or_else(|| {
                 IngestError::Unavailable(
-                    "canonical Flight stream closed without an acknowledgment".to_owned(),
+                    "IngestAPI stream closed without an acknowledgment".to_owned(),
                 )
             })?;
         let bytes: [u8; 8] = first.app_metadata.as_ref().try_into().map_err(|_| {
             IngestError::Internal(format!(
-                "canonical Flight acknowledgment had {} bytes, expected 8",
+                "IngestAPI acknowledgment had {} bytes, expected 8",
                 first.app_metadata.len()
             ))
         })?;
@@ -321,15 +321,13 @@ pub async fn send_canonical_batch_with_timeout(
             .is_some()
         {
             return Err(IngestError::Internal(
-                "canonical Flight stream returned more than one acknowledgment".to_owned(),
+                "IngestAPI stream returned more than one acknowledgment".to_owned(),
             ));
         }
         Ok(written)
     })
     .await
-    .map_err(|_| {
-        IngestError::Unavailable(format!("canonical Flight send timed out after {timeout:?}"))
-    })?
+    .map_err(|_| IngestError::Unavailable(format!("IngestAPI send timed out after {timeout:?}")))?
 }
 
 fn ingest_error_from_status(status: Status) -> IngestError {
@@ -362,8 +360,8 @@ fn ingest_error_from_status(status: Status) -> IngestError {
     }
 }
 
-/// Stateful incremental Arrow IPC decoder for a single canonical Flight `do_put` stream.
-struct CanonicalStreamDecoder {
+/// Stateful incremental Arrow IPC decoder for a single `IngestAPI` Flight `do_put` stream.
+struct IngestStreamDecoder {
     max_batch_bytes: usize,
     expected_schema: Option<SchemaRef>,
     header_tenant: Option<String>,
@@ -373,7 +371,7 @@ struct CanonicalStreamDecoder {
     buffered_bytes: usize,
 }
 
-impl CanonicalStreamDecoder {
+impl IngestStreamDecoder {
     fn new(
         max_batch_bytes: usize,
         expected_schema: Option<SchemaRef>,
@@ -390,7 +388,7 @@ impl CanonicalStreamDecoder {
         }
     }
 
-    fn push_frame(&mut self, msg: &FlightData) -> Result<Option<CanonicalBatch>, IngestError> {
+    fn push_frame(&mut self, msg: &FlightData) -> Result<Option<IngestRequest>, IngestError> {
         let frame_bytes = msg.data_header.len().saturating_add(msg.data_body.len());
         self.buffered_bytes = self.buffered_bytes.saturating_add(frame_bytes);
         if self.buffered_bytes > self.max_batch_bytes {
@@ -421,7 +419,7 @@ impl CanonicalStreamDecoder {
                         || schema.metadata() != expected.metadata()
                     {
                         return Err(IngestError::InvalidRequest(
-                            "incoming canonical Flight schema does not match configured SchemaConfig"
+                            "incoming IngestAPI Flight schema does not match configured SchemaConfig"
                                 .to_owned(),
                         ));
                     }
@@ -432,7 +430,7 @@ impl CanonicalStreamDecoder {
                         .map_err(|e| IngestError::InvalidRequest(e.to_string()))?;
                     if schema.fields() != hot_variant_schema(&canonical_cfg).fields() {
                         return Err(IngestError::InvalidRequest(
-                            "incoming canonical Flight schema contains unexpected columns or field differences"
+                            "incoming IngestAPI Flight schema contains unexpected columns or field differences"
                                 .to_owned(),
                         ));
                     }
@@ -517,14 +515,14 @@ impl CanonicalStreamDecoder {
                     .unwrap_or_else(|| DEFAULT_TENANT_ID.to_owned());
                 // Reset per-batch byte accounting once the batch is materialized and handed off.
                 self.buffered_bytes = 0;
-                Ok(Some(CanonicalBatch {
+                Ok(Some(IngestRequest {
                     tenant_id,
                     batch,
                     sample_count,
                 }))
             }
             other => Err(IngestError::InvalidRequest(format!(
-                "unsupported IPC message type {other:?} in canonical Flight stream"
+                "unsupported IPC message type {other:?} in IngestAPI Flight stream"
             ))),
         }
     }
@@ -578,9 +576,9 @@ fn resolve_tenant(
     if desc.path.is_empty() {
         return Ok(default_tenant());
     }
-    if desc.path[0] != CANONICAL_FLIGHT_PATH {
+    if desc.path[0] != INGEST_API_PATH {
         return Err(IngestError::InvalidRequest(format!(
-            "unexpected FlightDescriptor.path[0] {:?}, expected {CANONICAL_FLIGHT_PATH:?}",
+            "unexpected FlightDescriptor.path[0] {:?}, expected {INGEST_API_PATH:?}",
             desc.path[0]
         )));
     }
@@ -604,21 +602,21 @@ fn resolve_tenant(
     Ok(default_tenant())
 }
 
-/// Tonic [`FlightService`] implementation accepting canonical `chunk_hot_variant_v1` batches via
-/// `do_put` and forwarding them to any [`CanonicalBatchSink`].
-pub struct CanonicalFlightService<S> {
+/// Tonic [`FlightService`] implementation of Prometheus `IngestAPI`, accepting
+/// `chunk_hot_variant_v1` batches via `do_put` and forwarding them to any [`IngestSink`].
+pub struct IngestFlightService<S> {
     sink: Arc<S>,
     max_batch_bytes: usize,
     expected_schema: Option<SchemaRef>,
 }
 
-impl<S: CanonicalBatchSink> CanonicalFlightService<S> {
-    /// Creates a new canonical Arrow Flight receiver backed by `sink`.
+impl<S: IngestSink> IngestFlightService<S> {
+    /// Creates a new `IngestAPI` Arrow Flight receiver backed by `sink`.
     #[must_use]
     pub fn new(sink: Arc<S>) -> Self {
         Self {
             sink,
-            max_batch_bytes: DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+            max_batch_bytes: DEFAULT_MAX_INGEST_BATCH_BYTES,
             expected_schema: None,
         }
     }
@@ -683,7 +681,7 @@ fn parse_tenant_header(metadata: &tonic::metadata::MetadataMap) -> Result<Option
 }
 
 #[tonic::async_trait]
-impl<S: CanonicalBatchSink> FlightService for CanonicalFlightService<S> {
+impl<S: IngestSink> FlightService for IngestFlightService<S> {
     type HandshakeStream = BoxedStream<HandshakeResponse>;
     type ListFlightsStream = BoxedStream<FlightInfo>;
     type DoGetStream = BoxedStream<FlightData>;
@@ -742,14 +740,14 @@ impl<S: CanonicalBatchSink> FlightService for CanonicalFlightService<S> {
 
         struct DoPutState<S> {
             stream: Streaming<FlightData>,
-            decoder: CanonicalStreamDecoder,
+            decoder: IngestStreamDecoder,
             sink: Arc<S>,
             done: bool,
         }
 
         let state = DoPutState {
             stream: request.into_inner(),
-            decoder: CanonicalStreamDecoder::new(
+            decoder: IngestStreamDecoder::new(
                 self.max_batch_bytes,
                 self.expected_schema.clone(),
                 header_tenant,
@@ -830,7 +828,7 @@ mod tests {
     use super::*;
 
     struct RecordingSink {
-        batches: Mutex<Vec<CanonicalBatch>>,
+        batches: Mutex<Vec<IngestRequest>>,
         fail_with: Mutex<Option<fn() -> IngestError>>,
     }
 
@@ -850,10 +848,10 @@ mod tests {
         }
     }
 
-    impl CanonicalBatchSink for RecordingSink {
+    impl IngestSink for RecordingSink {
         fn ingest(
             &self,
-            batch: CanonicalBatch,
+            batch: IngestRequest,
         ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>> {
             Box::pin(async move {
                 if let Some(err_fn) = *self.fail_with.lock().unwrap() {
@@ -866,7 +864,7 @@ mod tests {
         }
     }
 
-    fn sample_canonical_batch(cfg: &SchemaConfig, metric_count: usize) -> RecordBatch {
+    fn sample_prom_batch(cfg: &SchemaConfig, metric_count: usize) -> RecordBatch {
         let mut builder = ChunkBatchBuilder::new(cfg.clone());
         for i in 0..metric_count {
             let name = format!("metric_{i:04}_with_a_long_descriptive_name");
@@ -903,17 +901,17 @@ mod tests {
     #[test]
     fn compact_record_batch_shrinks_sliced_views_and_samples() {
         let cfg = SchemaConfig::default();
-        let full = sample_canonical_batch(&cfg, 50);
+        let full = sample_prom_batch(&cfg, 50);
         let full_body =
-            record_batch_body_bytes(&encode_canonical_flight_data("tenant-a", &full).unwrap());
+            record_batch_body_bytes(&encode_ingest_flight_data("tenant-a", &full).unwrap());
 
         // Take a 1-of-50 slice from the middle of the batch.
         let raw_slice = full.slice(25, 1);
         let raw_slice_body =
-            record_batch_body_bytes(&encode_canonical_flight_data("tenant-a", &raw_slice).unwrap());
+            record_batch_body_bytes(&encode_ingest_flight_data("tenant-a", &raw_slice).unwrap());
         let compacted = compact_record_batch(&raw_slice).unwrap();
         let compacted_body =
-            record_batch_body_bytes(&encode_canonical_flight_data("tenant-a", &compacted).unwrap());
+            record_batch_body_bytes(&encode_ingest_flight_data("tenant-a", &compacted).unwrap());
 
         assert!(
             compacted_body < raw_slice_body / 4,
@@ -924,9 +922,9 @@ mod tests {
             "expected 1/50 slice data body to shrink proportionally (full={full_body}, compacted={compacted_body})"
         );
 
-        let decoded = decode_canonical_flight_data(
-            &encode_canonical_flight_data("tenant-a", &compacted).unwrap(),
-            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+        let decoded = decode_ingest_flight_data(
+            &encode_ingest_flight_data("tenant-a", &compacted).unwrap(),
+            DEFAULT_MAX_INGEST_BATCH_BYTES,
         )
         .unwrap();
         assert_eq!(decoded.len(), 1);
@@ -938,10 +936,9 @@ mod tests {
     #[test]
     fn encode_decode_round_trip_preserves_stale_nan_and_rejects_bad_frames() {
         let cfg = SchemaConfig::default();
-        let batch = sample_canonical_batch(&cfg, 2);
-        let frames = encode_canonical_flight_data("team-1", &batch).unwrap();
-        let decoded =
-            decode_canonical_flight_data(&frames, DEFAULT_MAX_CANONICAL_BATCH_BYTES).unwrap();
+        let batch = sample_prom_batch(&cfg, 2);
+        let frames = encode_ingest_flight_data("team-1", &batch).unwrap();
+        let decoded = decode_ingest_flight_data(&frames, DEFAULT_MAX_INGEST_BATCH_BYTES).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].tenant_id, "team-1");
         assert_eq!(decoded[0].sample_count, 20);
@@ -963,19 +960,19 @@ mod tests {
 
         // Empty tenant rejected on encode.
         assert!(matches!(
-            encode_canonical_flight_data("", &batch),
+            encode_ingest_flight_data("", &batch),
             Err(IngestError::InvalidRequest(_))
         ));
 
         // Oversized payload rejected on decode.
         assert!(matches!(
-            decode_canonical_flight_data(&frames, 32),
+            decode_ingest_flight_data(&frames, 32),
             Err(IngestError::PayloadTooLarge { limit: 32 })
         ));
 
         // RecordBatch without preceding schema rejected.
         assert!(matches!(
-            decode_canonical_flight_data(&frames[1..], DEFAULT_MAX_CANONICAL_BATCH_BYTES),
+            decode_ingest_flight_data(&frames[1..], DEFAULT_MAX_INGEST_BATCH_BYTES),
             Err(IngestError::InvalidRequest(_))
         ));
 
@@ -987,7 +984,7 @@ mod tests {
             path: vec!["wrong.protocol".to_owned(), "team-1".to_owned()],
         });
         assert!(matches!(
-            decode_canonical_flight_data(&bad_frames, DEFAULT_MAX_CANONICAL_BATCH_BYTES),
+            decode_ingest_flight_data(&bad_frames, DEFAULT_MAX_INGEST_BATCH_BYTES),
             Err(IngestError::InvalidRequest(_))
         ));
 
@@ -1005,14 +1002,13 @@ mod tests {
                 &IpcWriteOptions::default(),
             ),
         );
-        let err =
-            decode_canonical_flight_data(&[bad_schema_frame], DEFAULT_MAX_CANONICAL_BATCH_BYTES)
-                .unwrap_err();
+        let err = decode_ingest_flight_data(&[bad_schema_frame], DEFAULT_MAX_INGEST_BATCH_BYTES)
+            .unwrap_err();
         assert!(matches!(err, IngestError::InvalidRequest(_)), "got {err:?}");
     }
 
-    async fn spawn_canonical_server(
-        service: CanonicalFlightService<RecordingSink>,
+    async fn spawn_ingest_server(
+        service: IngestFlightService<RecordingSink>,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1036,17 +1032,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flight_do_put_streams_canonical_batches_and_propagates_backpressure() {
+    async fn flight_do_put_streams_ingest_requests_and_propagates_backpressure() {
         let cfg = SchemaConfig::default();
         let sink = Arc::new(RecordingSink::new());
-        let service = CanonicalFlightService::new(Arc::clone(&sink)).with_expected_schema(&cfg);
-        let (addr, server) = spawn_canonical_server(service).await;
+        let service = IngestFlightService::new(Arc::clone(&sink)).with_expected_schema(&cfg);
+        let (addr, server) = spawn_ingest_server(service).await;
 
         let endpoint = format!("http://{addr}");
-        let mut client = connect_canonical_client(endpoint).await.unwrap();
+        let mut client = connect_ingest_client(endpoint).await.unwrap();
 
-        let batch = sample_canonical_batch(&cfg, 3);
-        let written = send_canonical_batch(&mut client, "tenant-prod", &batch)
+        let batch = sample_prom_batch(&cfg, 3);
+        let written = send_ingest_batch(&mut client, "tenant-prod", &batch)
             .await
             .unwrap();
         assert_eq!(written, 30);
@@ -1060,8 +1056,8 @@ mod tests {
 
         // Schema mismatch rejected with InvalidArgument -> InvalidRequest.
         let other_cfg = SchemaConfig::new(["job"]).unwrap();
-        let wrong_batch = sample_canonical_batch(&other_cfg, 1);
-        let err = send_canonical_batch(&mut client, "tenant-prod", &wrong_batch)
+        let wrong_batch = sample_prom_batch(&other_cfg, 1);
+        let err = send_ingest_batch(&mut client, "tenant-prod", &wrong_batch)
             .await
             .unwrap_err();
         assert!(matches!(err, IngestError::InvalidRequest(_)), "got {err:?}");
@@ -1071,12 +1067,11 @@ mod tests {
         let rl_sink = Arc::new(RecordingSink::failing(|| {
             IngestError::RateLimited("disk 85% full".to_owned())
         }));
-        let (rl_addr, rl_server) =
-            spawn_canonical_server(CanonicalFlightService::new(rl_sink)).await;
-        let mut rl_client = connect_canonical_client(format!("http://{rl_addr}"))
+        let (rl_addr, rl_server) = spawn_ingest_server(IngestFlightService::new(rl_sink)).await;
+        let mut rl_client = connect_ingest_client(format!("http://{rl_addr}"))
             .await
             .unwrap();
-        let err = send_canonical_batch(&mut rl_client, "tenant-prod", &batch)
+        let err = send_ingest_batch(&mut rl_client, "tenant-prod", &batch)
             .await
             .unwrap_err();
         assert!(matches!(err, IngestError::RateLimited(_)), "got {err:?}");
@@ -1086,12 +1081,11 @@ mod tests {
         let unavail_sink = Arc::new(RecordingSink::failing(|| {
             IngestError::Unavailable("draining".to_owned())
         }));
-        let (u_addr, u_server) =
-            spawn_canonical_server(CanonicalFlightService::new(unavail_sink)).await;
-        let mut u_client = connect_canonical_client(format!("http://{u_addr}"))
+        let (u_addr, u_server) = spawn_ingest_server(IngestFlightService::new(unavail_sink)).await;
+        let mut u_client = connect_ingest_client(format!("http://{u_addr}"))
             .await
             .unwrap();
-        let err = send_canonical_batch(&mut u_client, "tenant-prod", &batch)
+        let err = send_ingest_batch(&mut u_client, "tenant-prod", &batch)
             .await
             .unwrap_err();
         assert!(matches!(err, IngestError::Unavailable(_)), "got {err:?}");
@@ -1145,7 +1139,7 @@ mod tests {
         let desc = |tenant: &str| FlightDescriptor {
             r#type: DescriptorType::Path as i32,
             cmd: Vec::new().into(),
-            path: vec![CANONICAL_FLIGHT_PATH.to_owned(), tenant.to_owned()],
+            path: vec![INGEST_API_PATH.to_owned(), tenant.to_owned()],
         };
 
         assert_eq!(resolve_tenant(None, None).unwrap(), DEFAULT_TENANT_ID);
@@ -1189,16 +1183,16 @@ mod tests {
             ),
         );
         assert!(matches!(
-            decode_canonical_flight_data(&[extended_frame], DEFAULT_MAX_CANONICAL_BATCH_BYTES),
+            decode_ingest_flight_data(&[extended_frame], DEFAULT_MAX_INGEST_BATCH_BYTES),
             Err(IngestError::InvalidRequest(_))
         ));
 
         // Custom canonical hot-label sets remain accepted when no expected schema is pinned.
         let custom_cfg = SchemaConfig::new(["job"]).unwrap();
-        let custom_batch = sample_canonical_batch(&custom_cfg, 2);
-        let custom_frames = encode_canonical_flight_data("tenant-a", &custom_batch).unwrap();
+        let custom_batch = sample_prom_batch(&custom_cfg, 2);
+        let custom_frames = encode_ingest_flight_data("tenant-a", &custom_batch).unwrap();
         assert_eq!(
-            decode_canonical_flight_data(&custom_frames, DEFAULT_MAX_CANONICAL_BATCH_BYTES)
+            decode_ingest_flight_data(&custom_frames, DEFAULT_MAX_INGEST_BATCH_BYTES)
                 .unwrap()
                 .len(),
             1
@@ -1206,8 +1200,8 @@ mod tests {
 
         // Aliasing multiple misaligned buffer descriptors onto the largest body slice must fail
         // before decoding when summed buffer lengths exceed `data_body.len()`.
-        let batch = sample_canonical_batch(&cfg, 10);
-        let mut frames = encode_canonical_flight_data("tenant-a", &batch).unwrap();
+        let batch = sample_prom_batch(&cfg, 10);
+        let mut frames = encode_ingest_flight_data("tenant-a", &batch).unwrap();
         let body_len = frames[1].data_body.len();
         let mut header = frames[1].data_header.to_vec();
         let (largest_offset, largest_len, buf_bytes) = {
@@ -1246,8 +1240,7 @@ mod tests {
             "expected rewritten buffer sum to exceed body_len={body_len}"
         );
         frames[1].data_header = header.into();
-        let err =
-            decode_canonical_flight_data(&frames, DEFAULT_MAX_CANONICAL_BATCH_BYTES).unwrap_err();
+        let err = decode_ingest_flight_data(&frames, DEFAULT_MAX_INGEST_BATCH_BYTES).unwrap_err();
         assert!(matches!(err, IngestError::InvalidRequest(_)), "got {err:?}");
         assert!(
             err.to_string().contains("exceed"),
@@ -1317,23 +1310,23 @@ mod tests {
     #[tokio::test]
     async fn flight_server_enforces_exact_max_batch_bytes_with_framing_headroom() {
         let cfg = SchemaConfig::default();
-        let batch = sample_canonical_batch(&cfg, 2);
-        let frames = encode_canonical_flight_data("tenant-a", &batch).unwrap();
+        let batch = sample_prom_batch(&cfg, 2);
+        let frames = encode_ingest_flight_data("tenant-a", &batch).unwrap();
         let exact_bytes: usize = frames
             .iter()
             .map(|f| f.data_header.len() + f.data_body.len())
             .sum();
 
         // Exact IPC payload size succeeds despite protobuf framing and descriptor overhead.
-        let ok_service = CanonicalFlightService::new(Arc::new(RecordingSink::new()))
+        let ok_service = IngestFlightService::new(Arc::new(RecordingSink::new()))
             .with_max_batch_bytes(exact_bytes)
             .unwrap();
-        let (ok_addr, ok_server) = spawn_canonical_server(ok_service).await;
-        let mut ok_client = connect_canonical_client(format!("http://{ok_addr}"))
+        let (ok_addr, ok_server) = spawn_ingest_server(ok_service).await;
+        let mut ok_client = connect_ingest_client(format!("http://{ok_addr}"))
             .await
             .unwrap();
         assert_eq!(
-            send_canonical_batch(&mut ok_client, "tenant-a", &batch)
+            send_ingest_batch(&mut ok_client, "tenant-a", &batch)
                 .await
                 .unwrap(),
             20
@@ -1342,14 +1335,14 @@ mod tests {
 
         // One byte over returns `PayloadTooLarge` (not tonic `OutOfRange`).
         let limit = exact_bytes - 1;
-        let err_service = CanonicalFlightService::new(Arc::new(RecordingSink::new()))
+        let err_service = IngestFlightService::new(Arc::new(RecordingSink::new()))
             .with_max_batch_bytes(limit)
             .unwrap();
-        let (err_addr, err_server) = spawn_canonical_server(err_service).await;
-        let mut err_client = connect_canonical_client(format!("http://{err_addr}"))
+        let (err_addr, err_server) = spawn_ingest_server(err_service).await;
+        let mut err_client = connect_ingest_client(format!("http://{err_addr}"))
             .await
             .unwrap();
-        let err = send_canonical_batch(&mut err_client, "tenant-a", &batch)
+        let err = send_ingest_batch(&mut err_client, "tenant-a", &batch)
             .await
             .unwrap_err();
         assert!(
@@ -1461,9 +1454,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_canonical_batch_requires_exactly_one_eight_byte_ack() {
+    async fn send_ingest_batch_requires_exactly_one_eight_byte_ack() {
         let cfg = SchemaConfig::default();
-        let batch = sample_canonical_batch(&cfg, 1);
+        let batch = sample_prom_batch(&cfg, 1);
         let one = 10u64.to_le_bytes().to_vec();
 
         let cases: Vec<(&str, Vec<Vec<u8>>, bool)> = vec![
@@ -1485,10 +1478,10 @@ mod tests {
                     .serve_with_incoming(incoming)
                     .await;
             });
-            let mut client = connect_canonical_client(format!("http://{addr}"))
+            let mut client = connect_ingest_client(format!("http://{addr}"))
                 .await
                 .unwrap();
-            let err = send_canonical_batch(&mut client, "tenant-a", &batch)
+            let err = send_ingest_batch(&mut client, "tenant-a", &batch)
                 .await
                 .unwrap_err();
             if expect_unavailable {
@@ -1508,41 +1501,40 @@ mod tests {
 
     struct HangingSink;
 
-    impl CanonicalBatchSink for HangingSink {
+    impl IngestSink for HangingSink {
         fn ingest(
             &self,
-            _batch: CanonicalBatch,
+            _batch: IngestRequest,
         ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>> {
             Box::pin(std::future::pending())
         }
     }
 
     #[tokio::test]
-    async fn send_canonical_batch_with_timeout_bounds_stalled_ack_and_rejects_zero() {
+    async fn send_ingest_batch_with_timeout_bounds_stalled_ack_and_rejects_zero() {
         let cfg = SchemaConfig::default();
-        let batch = sample_canonical_batch(&cfg, 1);
+        let batch = sample_prom_batch(&cfg, 1);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let incoming = tokio_stream_from_listener(listener);
-        let service = CanonicalFlightService::new(Arc::new(HangingSink));
+        let service = IngestFlightService::new(Arc::new(HangingSink));
         let server = tokio::spawn(async move {
             let _ = Server::builder()
                 .add_service(service.into_server())
                 .serve_with_incoming(incoming)
                 .await;
         });
-        let mut client = connect_canonical_client(format!("http://{addr}"))
+        let mut client = connect_ingest_client(format!("http://{addr}"))
             .await
             .unwrap();
 
         assert!(matches!(
-            send_canonical_batch_with_timeout(&mut client, "tenant-a", &batch, Duration::ZERO)
-                .await,
+            send_ingest_batch_with_timeout(&mut client, "tenant-a", &batch, Duration::ZERO).await,
             Err(IngestError::InvalidConfig(_))
         ));
 
-        let err = send_canonical_batch_with_timeout(
+        let err = send_ingest_batch_with_timeout(
             &mut client,
             "tenant-a",
             &batch,
@@ -1555,9 +1547,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_canonical_batch_maps_header_timeout_and_dropped_socket_to_unavailable() {
+    async fn send_ingest_batch_maps_header_timeout_and_dropped_socket_to_unavailable() {
         let cfg = SchemaConfig::default();
-        let batch = sample_canonical_batch(&cfg, 1);
+        let batch = sample_prom_batch(&cfg, 1);
 
         // Case 1: server whose `do_put` never sends response headers triggers tonic's client-side
         // request timeout (`Code::Cancelled` / "Timeout expired"). Pin a shorter `Endpoint`
@@ -1580,16 +1572,12 @@ mod tests {
             .await
             .unwrap();
         let mut client = FlightServiceClient::new(channel);
-        let err = send_canonical_batch_with_timeout(
-            &mut client,
-            "tenant-a",
-            &batch,
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap_err();
+        let err =
+            send_ingest_batch_with_timeout(&mut client, "tenant-a", &batch, Duration::from_secs(5))
+                .await
+                .unwrap_err();
         assert!(
-            matches!(&err, IngestError::Unavailable(msg) if !msg.contains("canonical Flight send timed out")),
+            matches!(&err, IngestError::Unavailable(msg) if !msg.contains("IngestAPI send timed out")),
             "expected tonic Cancelled timeout to map to Unavailable, got {err:?}"
         );
         server.abort();
@@ -1625,10 +1613,10 @@ mod tests {
             }
             drop(stream);
         });
-        let mut drop_client = connect_canonical_client(format!("http://{drop_addr}"))
+        let mut drop_client = connect_ingest_client(format!("http://{drop_addr}"))
             .await
             .unwrap();
-        let err = send_canonical_batch_with_timeout(
+        let err = send_ingest_batch_with_timeout(
             &mut drop_client,
             "tenant-a",
             &batch,
@@ -1641,7 +1629,7 @@ mod tests {
                 &err,
                 IngestError::Unavailable(msg)
                     if !msg.is_empty()
-                        && !msg.contains("canonical Flight send timed out")
+                        && !msg.contains("IngestAPI send timed out")
                         && !msg.contains("without an acknowledgment")
             ),
             "expected dropped-socket transport error to map to Unavailable, got {err:?}"

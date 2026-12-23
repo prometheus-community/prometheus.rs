@@ -17,7 +17,7 @@ use thiserror::Error;
 
 /// gRPC metadata header carrying the exceeded byte limit for [`IngestError::PayloadTooLarge`].
 ///
-/// Both `PayloadTooLarge` and `RateLimited` map to `RESOURCE_EXHAUSTED` on the wire so canonical
+/// Both `PayloadTooLarge` and `RateLimited` map to `RESOURCE_EXHAUSTED` on the wire so `IngestAPI`
 /// Flight clients use this header to recover a non-retryable 413 instead of a retryable 429.
 #[cfg(feature = "flight")]
 pub(crate) const GRPC_PAYLOAD_LIMIT_HEADER: &str = "x-prometheus-max-batch-bytes";

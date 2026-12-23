@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = []
-# Optional Arrow Flight `do_put` gRPC receiver for streaming OTAP batches.
+# Optional Arrow Flight `do_put` gRPC receivers for OTAP and internal `IngestAPI` batches.
 flight = ["dep:arrow-buffer", "dep:arrow-flight", "dep:arrow-ipc", "dep:futures-util", "dep:tokio", "dep:tonic"]
 
 [dependencies]
@@ -48,6 +48,6 @@ name = "otap_ingest"
 harness = false
 
 [[bench]]
-name = "canonical_flight"
+name = "ingest_api"
 harness = false
 required-features = ["flight"]
