@@ -13,20 +13,22 @@
 
 //! HTTP endpoints: `POST /api/v1/write`, `GET /-/healthy`, and `GET /-/ready`.
 
+use std::future::poll_fn;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Request, State};
-use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::{Request, State};
+use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use prometheus_ingest::{IngestError, parse_content_encoding, parse_rw2_content_type};
 
-use crate::Ingester;
+use crate::admission::DecodeReservation;
+use crate::{Error, Ingester, validate_tenant_id};
 
 /// Header that names the tenant of a write, as in Cortex and Mimir.
 pub const TENANT_HEADER: &str = "X-Scope-OrgID";
@@ -36,26 +38,15 @@ pub const TENANT_HEADER: &str = "X-Scope-OrgID";
 pub struct AppState {
     ingester: Arc<Ingester>,
     ready: AtomicBool,
-    /// Permits for [`IngesterConfig::max_inflight_requests`](crate::IngesterConfig) writes.
-    inflight: Arc<Semaphore>,
-}
-
-/// The permit of one write in flight. The handler moves a clone into the blocking task, so that
-/// the permit is held until decoding and committing finish, even if the client goes away first.
-#[derive(Clone)]
-struct InflightPermit {
-    _permit: Arc<OwnedSemaphorePermit>,
 }
 
 impl AppState {
     /// Creates the state for `ingester`. It starts out not ready.
     #[must_use]
     pub fn new(ingester: Arc<Ingester>) -> Self {
-        let inflight = Arc::new(Semaphore::new(ingester.config().max_inflight_requests));
         Self {
             ingester,
             ready: AtomicBool::new(false),
-            inflight,
         }
     }
 
@@ -71,42 +62,27 @@ impl AppState {
 
 /// Returns the router with all endpoints.
 ///
-/// Request bodies are limited to the compressed size that the ingester's
-/// [`Rw2Config`](prometheus_ingest::Rw2Config) accepts. At most
-/// [`IngesterConfig::max_inflight_requests`](crate::IngesterConfig) write bodies are read at a
-/// time; others wait before their body is read, leaving it to TCP flow control.
+/// A write goes through these steps, each of which can reject it before the next costs anything:
+///
+/// 1. Its headers are checked, and it returns 429 if memory or local parts are full.
+/// 2. It reserves its `Content-Length`, or [`Rw2Config::max_compressed_bytes`] without one, from
+///    [`IngesterConfig::max_request_bytes`](crate::IngesterConfig::max_request_bytes), and returns
+///    413 for a larger body.
+/// 3. Its body is read within [`IngesterConfig::body_timeout`](crate::IngesterConfig::body_timeout).
+/// 4. It reserves the memory that decoding is expected to use, then takes one of
+///    [`IngesterConfig::max_concurrent_decodes`](crate::IngesterConfig::max_concurrent_decodes)
+///    slots, and is decoded and committed on a blocking thread.
+///
+/// Waiting for memory or a slot ends after
+/// [`IngesterConfig::queue_timeout`](crate::IngesterConfig::queue_timeout) with 429.
+///
+/// [`Rw2Config::max_compressed_bytes`]: prometheus_ingest::Rw2Config::max_compressed_bytes
 pub fn router(state: Arc<AppState>) -> Router {
-    let body_limit = state.ingester.config().rw2.max_compressed_bytes();
-    let write_route = post(write).route_layer(middleware::from_fn_with_state(
-        Arc::clone(&state),
-        limit_inflight,
-    ));
     Router::new()
-        .route("/api/v1/write", write_route)
+        .route("/api/v1/write", post(write))
         .route("/-/healthy", get(healthy))
         .route("/-/ready", get(ready))
-        .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
-}
-
-/// Takes a permit for the request to hold while its body is read, decoded, and committed. Runs
-/// before the body extractor.
-async fn limit_inflight(
-    State(state): State<Arc<AppState>>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    let Ok(permit) = Arc::clone(&state.inflight).acquire_owned().await else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ingester is shutting down\n",
-        )
-            .into_response();
-    };
-    request.extensions_mut().insert(InflightPermit {
-        _permit: Arc::new(permit),
-    });
-    next.run(request).await
 }
 
 async fn healthy() -> &'static str {
@@ -121,69 +97,193 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn write(
-    State(state): State<Arc<AppState>>,
-    Extension(permit): Extension<InflightPermit>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+/// The headers of a write that decoding needs.
+struct WriteHeaders {
+    tenant_id: String,
+    content_type: String,
+    content_encodings: Vec<String>,
+    content_length: Option<usize>,
+}
+
+impl WriteHeaders {
+    fn parse(headers: &HeaderMap, default_tenant_id: &str) -> Result<Self, Response> {
+        let tenant_id = match headers.get(TENANT_HEADER).map(HeaderValue::to_str) {
+            None => default_tenant_id.to_owned(),
+            Some(Ok(tenant_id)) => tenant_id.to_owned(),
+            Some(Err(_)) => {
+                return Err(bad_request(format!("{TENANT_HEADER} is not visible ASCII")));
+            }
+        };
+        // A missing Content-Type is rejected by the decoder with 415.
+        let content_type = match headers.get(CONTENT_TYPE).map(HeaderValue::to_str) {
+            None => String::new(),
+            Some(Ok(value)) => value.to_owned(),
+            Some(Err(_)) => {
+                return Err(bad_request("Content-Type is not visible ASCII".to_owned()));
+            }
+        };
+        let content_encodings = headers
+            .get_all(CONTENT_ENCODING)
+            .iter()
+            .map(|v| v.to_str().map(str::to_owned))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| bad_request("Content-Encoding is not visible ASCII".to_owned()))?;
+        let content_length = match headers.get(CONTENT_LENGTH) {
+            None => None,
+            Some(value) => Some(
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .ok_or_else(|| bad_request("Content-Length is not a number".to_owned()))?,
+            ),
+        };
+        Ok(Self {
+            tenant_id,
+            content_type,
+            content_encodings,
+            content_length,
+        })
+    }
+}
+
+async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response {
     if !state.is_ready() {
         return (StatusCode::SERVICE_UNAVAILABLE, "ingester is not ready\n").into_response();
     }
-    let tenant_id = match headers.get(TENANT_HEADER).map(HeaderValue::to_str) {
-        None => state.ingester.config().default_tenant_id.clone(),
-        Some(Ok(tenant_id)) => tenant_id.to_owned(),
-        Some(Err(_)) => return bad_request(format!("{TENANT_HEADER} is not visible ASCII")),
+    let ingester = &state.ingester;
+    let config = ingester.config();
+    let (parts, body) = request.into_parts();
+    let headers = match WriteHeaders::parse(&parts.headers, &config.default_tenant_id) {
+        Ok(headers) => headers,
+        Err(response) => return response,
     };
-    // A missing Content-Type is rejected by the decoder with 415.
-    let content_type = match headers.get(CONTENT_TYPE).map(HeaderValue::to_str) {
-        None => String::new(),
-        Some(Ok(value)) => value.to_owned(),
-        Some(Err(_)) => return bad_request("Content-Type is not visible ASCII".to_owned()),
-    };
-    let content_encodings: Vec<String> = match headers
-        .get_all(CONTENT_ENCODING)
-        .iter()
-        .map(|v| v.to_str().map(str::to_owned))
-        .collect()
+    // Everything that rejects the request without reading its body comes first.
+    let encoding = match validate_tenant_id(&headers.tenant_id)
+        .and_then(|()| parse_rw2_content_type(&headers.content_type).map_err(Error::from))
+        .and_then(|()| {
+            parse_content_encoding(headers.content_encodings.iter().map(String::as_str))
+                .map_err(Error::from)
+        })
+        .and_then(|encoding| ingester.check_room().map(|()| encoding))
     {
-        Ok(values) => values,
-        Err(_) => return bad_request("Content-Encoding is not visible ASCII".to_owned()),
+        Ok(encoding) => encoding,
+        Err(e) => return error_response(&e),
+    };
+    let max_body = config.rw2.max_compressed_bytes();
+    if headers.content_length.is_some_and(|len| len > max_body) {
+        return error_response(&IngestError::PayloadTooLarge { limit: max_body }.into());
+    }
+
+    // Reserve the body before reading it. Without a `Content-Length`, the body may be as large as
+    // the limit.
+    let mut reservation = ingester.requests().reservation(&headers.tenant_id);
+    let reserved = headers.content_length.unwrap_or(max_body);
+    if let Err(e) = reservation.resize(reserved).await {
+        return error_response(&e);
+    }
+    let body = match tokio::time::timeout(config.body_timeout, read_body(body, reserved)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(e)) => return error_response(&e),
+        Err(_) => return error_response(&Error::BodyTimeout(config.body_timeout)),
     };
 
-    let ingester = Arc::clone(&state.ingester);
-    let pushed = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        ingester.push_rw2(
-            &tenant_id,
-            &content_type,
-            content_encodings.iter().map(String::as_str),
-            &body,
-        )
-    })
-    .await;
-
-    match pushed {
-        Ok(Ok(written)) => {
-            let mut response = StatusCode::NO_CONTENT.into_response();
-            for (name, value) in written.header_pairs() {
-                // `from_bytes` lowercases the mixed-case names.
-                if let (Ok(name), Ok(value)) = (
-                    HeaderName::from_bytes(name.as_bytes()),
-                    HeaderValue::from_str(&value),
-                ) {
-                    response.headers_mut().insert(name, value);
-                }
+    let mut decode = DecodeReservation::estimate(&config.rw2, encoding, &body);
+    let room = ingester
+        .requests()
+        .tenant_limit()
+        .saturating_sub(body.len());
+    loop {
+        if let Err(e) = reservation
+            .resize(body.len().saturating_add(decode.bytes))
+            .await
+        {
+            return error_response(&e);
+        }
+        let slot = match ingester.requests().decode_slot().await {
+            Ok(slot) => slot,
+            Err(e) => return error_response(&e),
+        };
+        // The blocking task holds the reservation and the slot until decoding and committing
+        // finish, even if the client goes away and this future is dropped.
+        let task_ingester = Arc::clone(ingester);
+        let task_body = body.clone();
+        let task_headers = (
+            headers.tenant_id.clone(),
+            headers.content_type.clone(),
+            headers.content_encodings.clone(),
+        );
+        let limits = decode.limits;
+        let pushed = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let (tenant_id, content_type, content_encodings) = task_headers;
+            let pushed = task_ingester.push_rw2_with_limits(
+                &tenant_id,
+                &content_type,
+                content_encodings.iter().map(String::as_str),
+                &task_body,
+                limits,
+            );
+            (pushed, reservation)
+        })
+        .await;
+        let pushed = match pushed {
+            Ok((pushed, returned)) => {
+                reservation = returned;
+                pushed
             }
-            response
+            Err(e) => return error_response(&Error::Task(e)),
+        };
+        match pushed {
+            Ok(written) => return written_response(written),
+            Err(e) => match decode.widen(&config.rw2, &e, room) {
+                // The request needs more memory than estimated. Decode it again with more
+                // reserved.
+                Some(wider) => decode = wider,
+                None => return error_response(&e),
+            },
         }
-        Ok(Err(e)) => {
-            let status = StatusCode::from_u16(e.http_status_code())
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            (status, format!("{e}\n")).into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}\n")).into_response(),
     }
+}
+
+/// Reads `body` into one buffer of at most `limit` bytes.
+///
+/// The buffer is allocated up front with room for `limit` bytes. Pages that are never written to
+/// are not backed by memory, and reading into it never reallocates, so the request never holds more
+/// than its body plus the reservation for it.
+async fn read_body(mut body: Body, limit: usize) -> Result<Bytes, Error> {
+    let mut buf = Vec::with_capacity(limit);
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let frame = frame.map_err(|e| Error::BodyRead(e.to_string()))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.len() > limit - buf.len() {
+            return Err(IngestError::PayloadTooLarge { limit }.into());
+        }
+        buf.extend_from_slice(&data);
+    }
+    Ok(Bytes::from(buf))
+}
+
+fn written_response(written: prometheus_ingest::Rw2ResponseHeaders) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    for (name, value) in written.header_pairs() {
+        // `from_bytes` lowercases the mixed-case names.
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) {
+            response.headers_mut().insert(name, value);
+        }
+    }
+    response
+}
+
+fn error_response(e: &Error) -> Response {
+    let status =
+        StatusCode::from_u16(e.http_status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, format!("{e}\n")).into_response()
 }
 
 fn bad_request(message: String) -> Response {

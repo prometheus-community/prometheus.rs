@@ -43,6 +43,48 @@ pub enum Error {
         /// The configured limit.
         limit: u64,
     },
+    /// Write requests hold all of
+    /// [`IngesterConfig::max_request_bytes`](crate::IngesterConfig::max_request_bytes), and none
+    /// was freed within [`IngesterConfig::queue_timeout`](crate::IngesterConfig::queue_timeout).
+    #[error("write requests use all of the {limit} bytes of request memory, retry later")]
+    RequestMemoryFull {
+        /// Bytes of request memory, without the pooled decoders.
+        limit: usize,
+    },
+    /// The requests of one tenant hold all of
+    /// [`IngesterConfig::max_tenant_request_bytes`](crate::IngesterConfig::max_tenant_request_bytes).
+    #[error(
+        "write requests of tenant {tenant_id:?} use all of its {limit} bytes of request memory, \
+         retry later"
+    )]
+    TenantRequestMemoryFull {
+        /// The tenant.
+        tenant_id: String,
+        /// Bytes of request memory one tenant may hold.
+        limit: usize,
+    },
+    /// All [`IngesterConfig::max_concurrent_decodes`](crate::IngesterConfig::max_concurrent_decodes)
+    /// slots stayed busy for [`IngesterConfig::queue_timeout`](crate::IngesterConfig::queue_timeout).
+    #[error("all decoders are busy, retry later")]
+    DecodersBusy,
+    /// One request needs more request memory than a tenant may hold, so it can never be
+    /// admitted.
+    #[error(
+        "the request needs {bytes} bytes of request memory, more than the {limit} bytes one tenant may hold"
+    )]
+    RequestTooLarge {
+        /// Bytes the request needs.
+        bytes: usize,
+        /// Bytes of request memory one tenant may hold.
+        limit: usize,
+    },
+    /// Reading the request body took longer than
+    /// [`IngesterConfig::body_timeout`](crate::IngesterConfig::body_timeout).
+    #[error("reading the request body took longer than {0:?}")]
+    BodyTimeout(std::time::Duration),
+    /// Reading the request body failed, for example because the client went away.
+    #[error("reading the request body failed: {0}")]
+    BodyRead(String),
     /// Another ingester, possibly in another process, has the data directory open.
     #[error("data directory is in use by another ingester: {0} is locked")]
     DataDirLocked(PathBuf),
@@ -73,12 +115,19 @@ impl Error {
     /// Maps the error to the HTTP status code of a Remote Write response.
     ///
     /// Remote Write senders retry 5xx and 429 responses and drop the request on other 4xx
-    /// responses. Running out of memory or local disk is temporary, so it returns 429.
+    /// responses. Running out of memory, decode slots, or local disk is temporary, so it returns
+    /// 429. A body that took too long to arrive returns 503, so that a congested sender retries
+    /// instead of dropping the samples.
     #[must_use]
     pub fn http_status_code(&self) -> u16 {
         use prometheus_storage::Error as S;
         match self {
-            Self::InvalidTenant { .. } => 400,
+            Self::InvalidTenant { .. } | Self::BodyRead(_) => 400,
+            Self::RequestMemoryFull { .. }
+            | Self::TenantRequestMemoryFull { .. }
+            | Self::DecodersBusy => 429,
+            Self::RequestTooLarge { .. } => 413,
+            Self::BodyTimeout(_) => 503,
             Self::Ingest(e) => e.http_status_code(),
             Self::LocalPartsFull { .. } => 429,
             Self::Storage(e) => match e {
@@ -118,6 +167,18 @@ mod tests {
                 415,
             ),
             (Error::LocalPartsFull { used: 2, limit: 1 }, 429),
+            (Error::RequestMemoryFull { limit: 1 }, 429),
+            (
+                Error::TenantRequestMemoryFull {
+                    tenant_id: "a".into(),
+                    limit: 1,
+                },
+                429,
+            ),
+            (Error::DecodersBusy, 429),
+            (Error::RequestTooLarge { bytes: 2, limit: 1 }, 413),
+            (Error::BodyTimeout(std::time::Duration::from_secs(1)), 503),
+            (Error::BodyRead("x".into()), 400),
             (Error::Storage(S::SamplesFull), 429),
             (Error::Storage(S::SeriesFull), 429),
             (Error::Storage(S::TotalFull), 429),

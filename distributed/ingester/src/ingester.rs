@@ -16,10 +16,11 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use prometheus_ingest::{Rw2Decoder, Rw2ResponseHeaders};
+use prometheus_ingest::{DecodeLimits, Rw2Decoder, Rw2ResponseHeaders};
 use prometheus_storage::{MemTable, Tenants};
 use prometheus_vortex::{VortexSession, default_session, write_vortex_file};
 
+use crate::admission::RequestBudget;
 use crate::parts::LocalParts;
 use crate::{Error, IngesterConfig, Part, Result, validate_tenant_id};
 
@@ -66,9 +67,13 @@ pub struct Ingester {
     session: VortexSession,
     /// Runs part writes, see [`IngesterConfig::cut_threads`].
     cut_runtime: CutRuntime,
-    /// Idle decoders, at most [`IngesterConfig::max_inflight_requests`]. Each keeps scratch buffers
-    /// sized by recent requests and trims them after spikes.
+    /// Idle decoders, at most [`IngesterConfig::max_concurrent_decodes`]. Each keeps scratch buffers
+    /// sized by recent requests and trims them to [`DECODER_RETAINED_BYTES`] after spikes.
+    ///
+    /// [`DECODER_RETAINED_BYTES`]: crate::DECODER_RETAINED_BYTES
     decoders: Mutex<Vec<Rw2Decoder>>,
+    /// Memory and decode slots of write requests.
+    requests: Arc<RequestBudget>,
     /// Woken when sealed tables are waiting or memory runs low, so that they are written before the
     /// next tick.
     flush_needed: tokio::sync::Notify,
@@ -95,7 +100,9 @@ impl Ingester {
         let parts = LocalParts::open(&config.data_dir)?;
         let tenants = Tenants::new(config.rw2.ingest().schema().clone(), config.limits);
         let cut_runtime = CutRuntime::new(config.cut_threads)?;
+        let requests = Arc::new(RequestBudget::new(&config));
         Ok(Self {
+            requests,
             config,
             tenants,
             parts: Arc::new(parts),
@@ -123,6 +130,9 @@ impl Ingester {
     /// Commits all samples of the request or none. Fails with [`Error::LocalPartsFull`] when local
     /// parts reach [`IngesterConfig::max_local_bytes`], and with a storage error when memory is
     /// full; [`Error::http_status_code`] maps both to 429 so that senders retry.
+    ///
+    /// This takes no memory from [`IngesterConfig::max_request_bytes`] and no decode slot; the
+    /// HTTP handler of [`http::router`](crate::http::router) does that before it calls this.
     pub fn push_rw2<'a>(
         &self,
         tenant_id: &str,
@@ -130,22 +140,27 @@ impl Ingester {
         content_encodings: impl IntoIterator<Item = &'a str>,
         body: &[u8],
     ) -> Result<Rw2ResponseHeaders> {
+        self.push_rw2_with_limits(
+            tenant_id,
+            content_type,
+            content_encodings,
+            body,
+            self.config.rw2.decode_limits(),
+        )
+    }
+
+    /// Like [`push_rw2`](Self::push_rw2), with `limits` tightening the decoder's limits.
+    pub(crate) fn push_rw2_with_limits<'a>(
+        &self,
+        tenant_id: &str,
+        content_type: &str,
+        content_encodings: impl IntoIterator<Item = &'a str>,
+        body: &[u8],
+        limits: DecodeLimits,
+    ) -> Result<Rw2ResponseHeaders> {
         validate_tenant_id(tenant_id)?;
         // Reject before decoding when there is no room, so that a backlog costs no CPU.
-        let mut used = self.parts.bytes();
-        if used >= self.config.max_local_bytes {
-            used = self.recount_local_bytes(used);
-        }
-        if used >= self.config.max_local_bytes {
-            return Err(Error::LocalPartsFull {
-                used,
-                limit: self.config.max_local_bytes,
-            });
-        }
-        if self.tenants.total_bytes() >= self.config.limits.max_total_bytes {
-            self.flush_needed.notify_one();
-            return Err(prometheus_storage::Error::TotalFull.into());
-        }
+        self.check_room()?;
 
         let mut decoder = self
             .decoders
@@ -153,10 +168,11 @@ impl Ingester {
             .unwrap_or_else(PoisonError::into_inner)
             .pop()
             .unwrap_or_else(|| Rw2Decoder::new(self.config.rw2.clone()));
-        let decoded = decoder.decode_http(content_type, content_encodings, body);
+        let decoded =
+            decoder.decode_http_with_limits(content_type, content_encodings, body, limits);
         {
             let mut pool = self.decoders.lock().unwrap_or_else(PoisonError::into_inner);
-            if pool.len() < self.config.max_inflight_requests {
+            if pool.len() < self.config.max_concurrent_decodes {
                 pool.push(decoder);
             }
         }
@@ -178,6 +194,31 @@ impl Ingester {
             self.maybe_request_flush(&table);
         }
         Ok(Rw2ResponseHeaders::from(stats))
+    }
+
+    /// Fails with the error that a push would return right away because local parts or the
+    /// memory of all tables are full, so that callers can reject a request before reading it.
+    pub(crate) fn check_room(&self) -> Result<()> {
+        let mut used = self.parts.bytes();
+        if used >= self.config.max_local_bytes {
+            used = self.recount_local_bytes(used);
+        }
+        if used >= self.config.max_local_bytes {
+            return Err(Error::LocalPartsFull {
+                used,
+                limit: self.config.max_local_bytes,
+            });
+        }
+        if self.tenants.total_bytes() >= self.config.limits.max_total_bytes {
+            self.flush_needed.notify_one();
+            return Err(prometheus_storage::Error::TotalFull.into());
+        }
+        Ok(())
+    }
+
+    /// Returns the memory and decode slots of write requests.
+    pub(crate) fn requests(&self) -> &Arc<RequestBudget> {
+        &self.requests
     }
 
     /// Recounts local parts from disk, at most once per [`RECOUNT_INTERVAL`] and never during a
@@ -345,6 +386,13 @@ impl Ingester {
     #[must_use]
     pub fn local_bytes(&self) -> u64 {
         self.parts.bytes()
+    }
+
+    /// Returns the memory that write requests have reserved while they are read and decoded, see
+    /// [`IngesterConfig::max_request_bytes`].
+    #[must_use]
+    pub fn request_bytes(&self) -> usize {
+        self.requests.reserved_bytes()
     }
 
     /// Returns the memory used by the samples and series of all tenants.

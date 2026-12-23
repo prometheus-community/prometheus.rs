@@ -58,6 +58,12 @@ async fn serve(
     listen_address: &str,
     config: IngesterConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!(
+        "memory: {} bytes for samples and series, {} for requests, {} for building parts",
+        config.limits.max_total_bytes,
+        config.max_request_bytes,
+        config.build_bytes()
+    );
     let ingester = Arc::new(Ingester::open(config)?);
     let recovered = ingester.list_parts()?;
     if !recovered.is_empty() {
@@ -180,8 +186,9 @@ struct Flags {
         value_parser = parse_bytes
     )]
     max_local_bytes: u64,
-    /// Memory for samples and series of all tenants. One tenant gets up to half of it for samples
-    /// and a quarter for series.
+    /// Memory of the ingester. A quarter goes to requests being read and decoded, 32 bytes per
+    /// table sample (128MiB) to building a part, and the rest to samples and series, of which one
+    /// tenant gets up to half for samples and a quarter for series.
     #[arg(
         long = "ingester.max-memory-bytes",
         value_name = "bytes",
@@ -218,10 +225,7 @@ impl Flags {
         config.rw2 = config.rw2.clone().with_ingest(ingest);
         config.part_interval = self.part_interval;
         config.max_local_bytes = self.max_local_bytes;
-        config.limits.max_total_bytes = self.max_memory_bytes;
-        // Keep the default split, so that a single tenant can use most of the memory.
-        config.limits.per_tenant.max_sample_bytes = self.max_memory_bytes / 2;
-        config.limits.per_tenant.max_series_bytes = self.max_memory_bytes / 4;
+        config.set_memory_bytes(self.max_memory_bytes);
         config.default_tenant_id.clone_from(&self.default_tenant_id);
         if let Some(threads) = self.cut_threads {
             config.cut_threads = threads;
@@ -299,6 +303,8 @@ mod tests {
         assert_eq!(config.data_dir, want.data_dir);
         assert_eq!(config.part_interval, want.part_interval);
         assert_eq!(config.max_local_bytes, want.max_local_bytes);
+        assert_eq!(config.memory_bytes(), want.memory_bytes());
+        assert_eq!(config.max_request_bytes, want.max_request_bytes);
         assert_eq!(config.limits.max_total_bytes, want.limits.max_total_bytes);
         assert_eq!(
             config.limits.per_tenant.max_sample_bytes,
@@ -322,7 +328,7 @@ mod tests {
             "/var/lib/ingester",
             "--ingester.part-interval=500ms",
             "--ingester.max-local-bytes=2GiB",
-            "--ingester.max-memory-bytes=256MiB",
+            "--ingester.max-memory-bytes=512MiB",
             "--ingester.default-tenant=team-a",
             "--ingester.replica-label=replica",
             "--ingester.replica-label",
@@ -337,13 +343,16 @@ mod tests {
                 data_dir: PathBuf::from("/var/lib/ingester"),
                 part_interval: Duration::from_millis(500),
                 max_local_bytes: 2 << 30,
-                max_memory_bytes: 256 << 20,
+                max_memory_bytes: 512 << 20,
                 default_tenant_id: "team-a".to_owned(),
                 replica_labels: vec!["replica".to_owned(), "__replica__".to_owned()],
                 cut_threads: Some(3),
             }
         );
         let config = flags.config().unwrap();
+        // A quarter for requests, 128 MiB for building a part, and the rest for tables.
+        assert_eq!(config.memory_bytes(), 512 << 20);
+        assert_eq!(config.max_request_bytes, 128 << 20);
         assert_eq!(config.limits.max_total_bytes, 256 << 20);
         assert_eq!(config.limits.per_tenant.max_sample_bytes, 128 << 20);
         assert_eq!(config.limits.per_tenant.max_series_bytes, 64 << 20);

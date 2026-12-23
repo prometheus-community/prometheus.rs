@@ -18,14 +18,27 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   so there is no separate WAL: a crash loses at most one part interval of acknowledged samples.
 - On restart, parts left on disk are found again and temporary files of interrupted writes are
   removed. Parts are never replayed into memory.
-- Memory and local disk are bounded. Full memory (`--ingester.max-memory-bytes`, of which one
-  tenant gets half for samples and a quarter for series) or full local parts
+- Memory and local disk are bounded. `--ingester.max-memory-bytes` (default 1GiB) is the memory of
+  the whole ingester: a quarter goes to requests being read and decoded, 32 bytes per table sample
+  (128MiB) to building a part, and the rest to samples and series, of which one tenant gets half
+  for samples and a quarter for series. Full memory or full local parts
   (`--ingester.max-local-bytes`) return HTTP 429, so senders retry. While local parts are full,
-  they are recounted from disk every few seconds, so that parts deleted by hand free room. Tables that fill up
-  between ticks, or tenants at half their memory, are written right away instead of at the next
-  tick. A request larger than one table returns 413.
-- At most `IngesterConfig::max_inflight_requests` (twice the cores) requests are read and decoded
-  at once; the rest wait before their body is read.
+  they are recounted from disk every few seconds, so that parts deleted by hand free room. Tables
+  that fill up between ticks, or tenants at half their memory, are written right away instead of
+  at the next tick. A request larger than one table returns 413.
+- Requests are admitted in steps, each of which can reject them before the next costs anything:
+  1. Headers are checked, and full memory or local parts return 429 before the body is read.
+  2. The request reserves its `Content-Length` (or the 32MiB body limit without one) from the
+     request memory. One tenant may hold half of it, so a few slow or large requests of one tenant
+     cannot block the others.
+  3. The body must arrive within 30s, or the request returns 503 and frees its memory.
+  4. The request reserves what decoding is expected to use, estimated from the decompressed size
+     its Snappy header declares, and takes one of as many decode slots as there are cores.
+     The decoder rejects requests whose decompressed bytes or expanded labels outgrow what was
+     reserved, and they are decoded again with four times as much reserved.
+
+  Waiting for memory or a decode slot ends after 1s with 429. A request that needs more memory
+  than one tenant may hold returns 413.
 - Parts are compressed and written on a runtime of their own (`--ingester.cut-threads`, default a
   quarter of the cores), so that a cut never occupies the threads that accept connections, read
   request bodies, and answer `/-/ready`.

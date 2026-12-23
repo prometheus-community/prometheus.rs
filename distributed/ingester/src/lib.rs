@@ -28,6 +28,7 @@
 //!
 //! [#23]: https://github.com/prometheus-community/prometheus.rs/issues/23
 
+mod admission;
 mod config;
 mod cut;
 mod error;
@@ -36,7 +37,10 @@ mod ingester;
 mod parts;
 mod tenant;
 
-pub use config::IngesterConfig;
+pub use config::{
+    BUILD_BYTES_PER_SAMPLE, DECODER_RETAINED_BYTES, DEFAULT_BODY_TIMEOUT, DEFAULT_MEMORY_BYTES,
+    DEFAULT_QUEUE_TIMEOUT, IngesterConfig,
+};
 pub use cut::run_ingester_cut;
 pub use error::{Error, Result};
 pub use ingester::{CutReport, Ingester};

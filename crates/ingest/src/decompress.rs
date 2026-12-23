@@ -169,6 +169,20 @@ where
     }
 }
 
+/// Returns the decompressed size of `compressed` if its header declares it, without decompressing.
+///
+/// Raw Snappy blocks start with their exact decompressed length, so this returns it for
+/// [`Compression::Snappy`]. Zstandard streams may hold several frames, each with an optional size,
+/// so this returns `None` for [`Compression::Zstd`]. It also returns `None` for a malformed Snappy
+/// header, which decoding then rejects.
+#[must_use]
+pub fn decoded_len_hint(encoding: Compression, compressed: &[u8]) -> Option<usize> {
+    match encoding {
+        Compression::Snappy => snap::raw::decompress_len(compressed).ok(),
+        Compression::Zstd => None,
+    }
+}
+
 /// Parsed Zstandard frame header fields (RFC 8878 §3.1.1.1) used to enforce limits before
 /// `ruzstd::FrameDecoder::init()` allocates or reserves a RingBuffer.
 #[derive(Clone, Copy, Debug)]

@@ -29,7 +29,8 @@ mod wire;
 
 pub use decompress::{
     Compression, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, RW2_ACCEPT,
-    RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE, parse_content_encoding, parse_rw2_content_type,
+    RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE, decoded_len_hint, parse_content_encoding,
+    parse_rw2_content_type,
 };
 pub use error::IngestError;
 #[cfg(feature = "flight")]
@@ -53,7 +54,7 @@ pub use otap_flight::{
 };
 pub use prometheus_schema::{FileMeta, PromBatch, SchemaConfig};
 pub use rw2::{
-    DEFAULT_MAX_EXPANDED_LABEL_BYTES, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS,
-    HEADER_WRITTEN_SAMPLES, Rw2Config, Rw2Decoder, Rw2ResponseHeaders,
+    DEFAULT_MAX_EXPANDED_LABEL_BYTES, DecodeLimits, HEADER_WRITTEN_EXEMPLARS,
+    HEADER_WRITTEN_HISTOGRAMS, HEADER_WRITTEN_SAMPLES, Rw2Config, Rw2Decoder, Rw2ResponseHeaders,
 };
 pub use schema::{IngestConfig, IngestStats};

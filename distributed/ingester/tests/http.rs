@@ -16,6 +16,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
@@ -23,7 +24,9 @@ use axum::http::{Request, StatusCode};
 use common::{Series, TempDir, rw2_body};
 use prometheus_ingest::RW2_CONTENT_TYPE;
 use prometheus_ingester::http::{AppState, TENANT_HEADER, router};
-use prometheus_ingester::{Ingester, IngesterConfig};
+use prometheus_ingester::{DECODER_RETAINED_BYTES, Ingester, IngesterConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tower::ServiceExt;
 
 const UP: &[(&str, &str)] = &[("__name__", "up"), ("job", "api")];
@@ -234,4 +237,174 @@ async fn write_merges_ha_replicas_without_the_replica_label() {
             (1_700_000_030_000, 9_218_868_437_227_405_314),
         ]
     );
+}
+
+/// Serves `state` on a local port, for tests that need a real connection.
+async fn serve(state: Arc<AppState>) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router(state)).await });
+    addr
+}
+
+/// Sends the headers of a write whose body never arrives, and waits until the ingester has
+/// reserved memory for it.
+async fn start_slow_write(
+    addr: std::net::SocketAddr,
+    ingester: &Ingester,
+    tenant: &str,
+    content_length: usize,
+) -> TcpStream {
+    let before = ingester.request_bytes();
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /api/v1/write HTTP/1.1\r\nHost: ingester\r\nContent-Type: {RW2_CONTENT_TYPE}\r\n\
+         Content-Encoding: snappy\r\n{TENANT_HEADER}: {tenant}\r\nContent-Length: \
+         {content_length}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    for _ in 0..1_000 {
+        if ingester.request_bytes() > before {
+            return stream;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("the slow write never reserved memory");
+}
+
+async fn read_status(stream: &mut TcpStream) -> String {
+    let mut response = vec![0; 1024];
+    let n = stream.read(&mut response).await.unwrap();
+    String::from_utf8_lossy(&response[..n])
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn small_write(tenant: &str) -> Request<Body> {
+    let body = rw2_body(&[Series {
+        labels: UP,
+        samples: &[(1_000, 1.0)],
+    }]);
+    let len = body.len();
+    let mut request = write_request(Some(tenant), RW2_CONTENT_TYPE, body);
+    request
+        .headers_mut()
+        .insert("Content-Length", len.to_string().parse().unwrap());
+    request
+}
+
+/// Request memory without the pooled decoder, for one decode slot.
+const REQUEST_BYTES: usize = 4 << 20;
+
+fn tight_requests(c: &mut IngesterConfig) {
+    c.max_concurrent_decodes = 1;
+    c.max_request_bytes = REQUEST_BYTES + DECODER_RETAINED_BYTES;
+    c.max_tenant_request_bytes = REQUEST_BYTES / 2;
+    c.body_timeout = Duration::from_millis(500);
+    c.queue_timeout = Duration::from_millis(50);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_bodies_time_out_and_do_not_block_other_tenants() {
+    let dir = TempDir::new("http-slow");
+    let (state, ingester) = setup(&dir, tight_requests);
+    let addr = serve(Arc::clone(&state)).await;
+    let app = router(state);
+
+    // A slow client holds all the request memory its tenant may use.
+    let mut slow = start_slow_write(addr, &ingester, "slow", REQUEST_BYTES / 2).await;
+    let started = Instant::now();
+    // More requests of that tenant are rejected at once, without waiting.
+    let (status, _) = send(&app, small_write("slow")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // Other tenants are not affected.
+    let (status, _) = send(&app, small_write("team-a")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The slow client is cut off with a status that senders retry, and its memory is freed.
+    assert_eq!(
+        read_status(&mut slow).await,
+        "HTTP/1.1 503 Service Unavailable"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(ingester.request_bytes(), 0);
+    let (status, _) = send(&app, small_write("slow")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_request_memory_returns_429_after_a_short_wait() {
+    let dir = TempDir::new("http-busy");
+    let (state, ingester) = setup(&dir, tight_requests);
+    let addr = serve(Arc::clone(&state)).await;
+    let app = router(state);
+
+    // Two slow tenants hold all the request memory between them.
+    let mut slow = Vec::new();
+    for tenant in ["slow-1", "slow-2"] {
+        slow.push(start_slow_write(addr, &ingester, tenant, REQUEST_BYTES / 2).await);
+    }
+    let started = Instant::now();
+    let (status, _) = send(&app, small_write("team-a")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(started.elapsed() < Duration::from_millis(400));
+
+    // A body larger than what one tenant may hold can never be admitted.
+    let mut too_large = small_write("team-a");
+    too_large.headers_mut().insert(
+        "Content-Length",
+        (REQUEST_BYTES / 2 + 1).to_string().parse().unwrap(),
+    );
+    let (status, _) = send(&app, too_large).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    for mut stream in slow {
+        assert_eq!(
+            read_status(&mut stream).await,
+            "HTTP/1.1 503 Service Unavailable"
+        );
+    }
+    let (status, _) = send(&app, small_write("team-a")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn writes_with_more_labels_than_estimated_are_decoded_again() {
+    let dir = TempDir::new("http-labels");
+    let (state, ingester) = setup(&dir, |_| {});
+    let app = router(state);
+    // One 64 KiB label value shared by 64 series expands to 4 MiB, far more than the 16 bytes per
+    // decompressed byte that are reserved at first.
+    let big = "v".repeat(64 << 10);
+    let jobs: Vec<String> = (0..64).map(|i| format!("job-{i}")).collect();
+    let labels: Vec<[(&str, &str); 3]> = jobs
+        .iter()
+        .map(|job| {
+            [
+                ("__name__", "up"),
+                ("big", big.as_str()),
+                ("job", job.as_str()),
+            ]
+        })
+        .collect();
+    let series: Vec<Series<'_>> = labels
+        .iter()
+        .map(|labels| Series {
+            labels,
+            samples: &[(1_000, 1.0)],
+        })
+        .collect();
+    let request = common::rw2_request(&series);
+    assert!(request.len() * 16 < 64 * big.len());
+
+    let (status, headers) = send(
+        &app,
+        write_request(None, RW2_CONTENT_TYPE, rw2_body(&series)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(headers["x-prometheus-remote-write-samples-written"], "64");
+    assert_eq!(ingester.request_bytes(), 0);
 }
