@@ -22,6 +22,7 @@ use common::{Series, TempDir, rw2_body};
 use prometheus_ingest::RW2_CONTENT_TYPE;
 use prometheus_ingester::{Error, Ingester, IngesterConfig, run_ingester_cut};
 use prometheus_storage::{Limits, TenantLimits};
+use prometheus_vortex::TEMP_FILE_PREFIX;
 
 const UP: &[(&str, &str)] = &[("__name__", "up"), ("job", "api")];
 /// Samples per memory segment of a `MemTable`, and per table in [`one_segment_tables`].
@@ -69,6 +70,30 @@ async fn run_for(duration: Duration) {
         tokio::task::yield_now().await;
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Lets the loop run until the write of the first part of `team-a` has failed: its sequence
+/// number is taken, and the temporary file the write left is gone. Then lets the loop see the
+/// failure, which takes no I/O.
+async fn wait_for_failed_first_part(dir: &TempDir) {
+    let tenant_dir = dir.path().join("parts/team-a");
+    let failed = || {
+        dir.path().join("next_seq").exists()
+            && std::fs::read_dir(&tenant_dir).unwrap().all(|entry| {
+                let name = entry.unwrap().file_name();
+                !name.to_string_lossy().starts_with(TEMP_FILE_PREFIX)
+            })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !failed() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write never failed"
+        );
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    run_for(Duration::from_millis(100)).await;
 }
 
 /// Lets the loop run until it waits on its timer again. Parts are written on the ingester's own
@@ -185,7 +210,7 @@ async fn a_failed_cut_stops_early_flushes_until_the_next_tick() {
 
     // A full table asks for an early flush, which fails.
     try_push(&ingester, 0, SEGMENT).unwrap();
-    run_for(Duration::from_millis(300)).await;
+    wait_for_failed_first_part(&dir).await;
     assert!(ingester.list_parts().unwrap().is_empty());
     // Another one would succeed, but is not tried before the next tick, so that a broken disk is
     // not retried on every write.
@@ -198,6 +223,10 @@ async fn a_failed_cut_stops_early_flushes_until_the_next_tick() {
 
     tokio::time::sleep(Duration::from_secs(10)).await;
     wait_for_parts(&ingester, 2).await;
+
+    // The tick succeeded, so full tables are flushed early again.
+    try_push(&ingester, 20_000, SEGMENT).unwrap();
+    wait_for_parts(&ingester, 3).await;
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

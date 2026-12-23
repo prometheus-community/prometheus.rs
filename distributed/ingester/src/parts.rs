@@ -30,7 +30,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use prometheus_vortex::TEMP_FILE_PREFIX;
@@ -85,6 +85,9 @@ pub(crate) struct LocalParts {
     /// it while they change `bytes`, so that [`LocalParts::recount`] can tell whether its scan is
     /// stale.
     changes: Mutex<u64>,
+    /// Removals that may have deleted their file without changing `bytes` yet, which a recount
+    /// would subtract a second time. A recount keeps the old count while there are any.
+    removing: AtomicUsize,
 }
 
 /// A part that is being written, from [`LocalParts::next`].
@@ -171,6 +174,7 @@ impl LocalParts {
             }),
             bytes: AtomicU64::new(0),
             changes: Mutex::new(0),
+            removing: AtomicUsize::new(0),
         };
         let found = parts.scan(true)?;
         // Parts written by a version without the high-water mark, or one that lost it, still count.
@@ -197,12 +201,17 @@ impl LocalParts {
     /// Returns all parts that are written and counted, sorted by tenant and then by sequence
     /// number.
     pub(crate) fn list(&self) -> Result<Vec<Part>> {
-        self.list_with(|| {})
+        self.list_with(|| {}, || {})
     }
 
-    /// Like [`list`](Self::list), calling `after_scan` between the scan and the filtering, where
-    /// tests change what is pending.
-    fn list_with(&self, after_scan: impl FnOnce()) -> Result<Vec<Part>> {
+    /// Like [`list`](Self::list), calling `before_scan` between taking what is pending and the
+    /// scan, and `after_scan` between the scan and the filtering, where tests change what is
+    /// pending.
+    fn list_with(
+        &self,
+        before_scan: impl FnOnce(),
+        after_scan: impl FnOnce(),
+    ) -> Result<Vec<Part>> {
         // Taken before the scan: a part that was being written then may have failed and been
         // removed by the time the scan finds it, and one that got its number after this has not
         // been counted yet. Both are left for the next call.
@@ -210,6 +219,7 @@ impl LocalParts {
             let range = self.lock_seq();
             (range.next, range.pending.clone())
         };
+        before_scan();
         let mut parts = self.scan(false)?;
         after_scan();
         parts.retain(|p| p.seq < next && !pending.contains(&p.seq));
@@ -268,10 +278,28 @@ impl LocalParts {
 
     /// Deletes a part. Deleting a part that is already gone succeeds.
     pub(crate) fn remove(&self, part: &Part) -> Result<()> {
-        match fs::remove_file(&part.path) {
+        self.remove_with(part, || {})
+    }
+
+    /// Like [`remove`](Self::remove), calling `after_unlink` between deleting the file and
+    /// counting it, where tests recount.
+    fn remove_with(&self, part: &Part, after_unlink: impl FnOnce()) -> Result<()> {
+        /// Ends the removal once `bytes` reflects it, or the file was not deleted.
+        struct Removing<'a>(&'a AtomicUsize);
+        impl Drop for Removing<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.removing.fetch_add(1, Ordering::SeqCst);
+        let removing = Removing(&self.removing);
+        let removed = fs::remove_file(&part.path);
+        after_unlink();
+        match removed {
             Ok(()) => {
                 // Saturate, so that the count cannot wrap if the file changed size behind our back.
                 self.change_bytes(|bytes| bytes.saturating_sub(part.size_bytes));
+                drop(removing);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
@@ -287,7 +315,8 @@ impl LocalParts {
     ///
     /// Must not run while a part is being written, which [`NewPart::added`] could otherwise count
     /// twice or not at all. Keeps the old count if the directory cannot be read, or if a part was
-    /// added or removed during the scan, which may then have seen it or not.
+    /// added or removed during the scan, or is being removed, which the scan may then have seen
+    /// or not.
     pub(crate) fn recount(&self) -> u64 {
         self.recount_with(|| {})
     }
@@ -302,7 +331,9 @@ impl LocalParts {
         let bytes = found.iter().map(|p| p.size_bytes).sum();
         after_scan();
         let changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
-        if *changes != before {
+        // A removal ends only after it changed `bytes`, which counts as a change, so one that
+        // deleted its file before the scan is seen here either way.
+        if *changes != before || self.removing.load(Ordering::SeqCst) > 0 {
             return self.bytes();
         }
         self.bytes.store(bytes, Ordering::Relaxed);
@@ -565,24 +596,29 @@ mod tests {
         let failed = parts.next("a").unwrap();
         fs::write(failed.path(), b"partial").unwrap();
         let listed = parts
-            .list_with(|| {
-                fs::remove_file(failed.path()).unwrap();
-                drop(failed);
-            })
+            .list_with(
+                || {},
+                || {
+                    fs::remove_file(failed.path()).unwrap();
+                    drop(failed);
+                },
+            )
             .unwrap();
         assert!(listed.is_empty(), "{listed:?}");
 
-        // A part that gets its number during the listing is not listed either.
-        let mut late = None;
+        // A part that gets its number, and is counted, after the listing took what is pending is
+        // not listed either, although the scan finds it: the listing does not know it is durable.
         let listed = parts
-            .list_with(|| {
-                let part = parts.next("a").unwrap();
-                fs::write(part.path(), b"part").unwrap();
-                late = Some(part);
-            })
+            .list_with(
+                || {
+                    let part = parts.next("a").unwrap();
+                    fs::write(part.path(), b"part").unwrap();
+                    part.added(4);
+                },
+                || {},
+            )
             .unwrap();
         assert!(listed.is_empty(), "{listed:?}");
-        late.unwrap().added(4);
         assert_eq!(parts.list().unwrap().len(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -607,6 +643,21 @@ mod tests {
         assert_eq!(parts.bytes(), 4);
         parts.remove(&listed[1]).unwrap();
         assert_eq!(parts.bytes(), 0, "nothing is left counted");
+
+        // A recount between a removal's unlink and its count keeps the old count, so that the
+        // removal does not subtract the part a second time.
+        for _ in 0..2 {
+            let part = parts.next("a").unwrap();
+            fs::write(part.path(), b"part").unwrap();
+            part.added(4);
+        }
+        let listed = parts.list().unwrap();
+        parts
+            .remove_with(&listed[0], || assert_eq!(parts.recount(), 8))
+            .unwrap();
+        assert_eq!(parts.bytes(), 4);
+        parts.remove(&listed[1]).unwrap();
+        assert_eq!(parts.bytes(), 0);
 
         // Without changes, a recount drops what was deleted behind its back.
         let part = parts.next("a").unwrap();

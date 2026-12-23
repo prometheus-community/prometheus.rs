@@ -98,10 +98,11 @@ async fn healthy() -> &'static str {
     "Prometheus Ingester is Healthy.\n"
 }
 
-/// Fails while writes are not accepted, and while cuts fall behind, so that writes go to other
-/// ingesters instead of piling up samples that a crash would lose.
+/// Fails while writes are not accepted, because the state is not ready or the ingester is closed,
+/// and while cuts fall behind, so that writes go to other ingesters instead of piling up samples
+/// that a crash would lose.
 async fn ready(State(state): State<Arc<AppState>>) -> Response {
-    if !state.is_ready() {
+    if !state.is_ready() || state.ingester.is_closed() {
         return (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n").into_response();
     }
     if state.ingester.is_flush_behind() {
@@ -283,48 +284,60 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
 
 /// Reads `body` into one buffer of at most `limit` bytes, whose memory `reservation` holds.
 ///
-/// With a `content_length`, the buffer is reserved and allocated for it up front, and never
-/// reallocates. Without one, as for chunked HTTP/1.1 or HTTP/2 bodies, the reservation and the
-/// buffer grow as frames arrive, doubling each time, so that a small body does not hold the whole
-/// limit. While the buffer grows, the old one is freed only after its bytes are copied over.
-/// Either way the buffer is cut down to the body before it is returned, so that it uses no more
-/// than the reservation, which is then the body's size.
+/// With a `content_length`, the buffer is reserved and allocated for it up front, and frames are
+/// copied into it as they arrive. Without one, as for chunked HTTP/1.1 or HTTP/2 bodies, the
+/// frames are kept as they arrive and the reservation grows by each one, so that a small body does
+/// not hold the whole limit. A body of one frame is returned as it is. One of several frames is
+/// copied into one buffer at the end, while the frames are still held, so that needs twice its
+/// size reserved for a moment: such a body over half of
+/// [`IngesterConfig::max_tenant_request_bytes`](crate::IngesterConfig::max_tenant_request_bytes)
+/// returns 413. Either way, the reservation is the body's size once this returns.
 async fn read_body(
     mut body: Body,
     content_length: Option<usize>,
     limit: usize,
     reservation: &mut Reservation,
 ) -> Result<Bytes, Error> {
-    let mut buf = Vec::new();
-    if let Some(len) = content_length {
-        reservation.resize(len).await?;
-        buf.reserve_exact(len);
-    }
     let limit = content_length.unwrap_or(limit);
+    let mut buf = Vec::new();
+    let mut frames = Vec::new();
+    let mut len = 0usize;
+    if let Some(content_length) = content_length {
+        reservation.resize(content_length).await?;
+        buf.reserve_exact(content_length);
+    }
     while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
         let frame = frame.map_err(|e| Error::BodyRead(e.to_string()))?;
         let Ok(data) = frame.into_data() else {
             continue;
         };
-        if data.len() > limit - buf.len() {
+        if data.len() > limit - len {
             return Err(IngestError::PayloadTooLarge { limit }.into());
         }
-        let len = buf.len() + data.len();
-        if len > buf.capacity() {
-            let capacity = len.max(buf.capacity().saturating_mul(2)).min(limit);
-            // The old buffer is still held while the new one is filled.
-            reservation
-                .resize(buf.capacity().saturating_add(capacity))
-                .await?;
-            let mut grown = Vec::with_capacity(capacity);
-            grown.extend_from_slice(&buf);
-            buf = grown;
-            reservation.resize(capacity).await?;
+        len += data.len();
+        if content_length.is_some() {
+            buf.extend_from_slice(&data);
+        } else if !data.is_empty() {
+            reservation.resize(len).await?;
+            frames.push(data);
         }
-        buf.extend_from_slice(&data);
     }
-    buf.shrink_to_fit();
-    reservation.resize(buf.len()).await?;
+    if content_length.is_some() {
+        // A body shorter than its length keeps only what arrived reserved.
+        buf.shrink_to_fit();
+        reservation.resize(buf.len()).await?;
+        return Ok(Bytes::from(buf));
+    }
+    if frames.len() <= 1 {
+        return Ok(frames.pop().unwrap_or_default());
+    }
+    // The frames are held until they are copied over.
+    reservation.resize(len.saturating_mul(2)).await?;
+    let mut buf = Vec::with_capacity(len);
+    for frame in frames {
+        buf.extend_from_slice(&frame);
+    }
+    reservation.resize(len).await?;
     Ok(Bytes::from(buf))
 }
 

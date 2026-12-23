@@ -320,8 +320,17 @@ async fn write_rejects_bodies_over_the_limit() {
         samples: &[(1_000, 1.0)],
     }]);
     assert!(body.len() > 16);
-    let (status, _) = send(&app, write_request(None, RW2_CONTENT_TYPE, body)).await;
+    let (status, _) = send(&app, write_request(None, RW2_CONTENT_TYPE, body.clone())).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // A `Content-Length` over the limit is rejected before the body is read.
+    let mut request = write_request(None, RW2_CONTENT_TYPE, body);
+    request
+        .headers_mut()
+        .insert("Content-Length", "17".parse().unwrap());
+    let (status, headers) = send(&app, request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(headers[SAMPLES_WRITTEN], "0");
 }
 
 #[tokio::test]
@@ -432,6 +441,60 @@ async fn serve(state: Arc<AppState>) -> std::net::SocketAddr {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router(state)).await });
     addr
+}
+
+/// Sends a write with a chunked body of `chunk` bytes per chunk, which the server reads as one
+/// frame each, and returns the status line.
+async fn write_chunked(
+    addr: std::net::SocketAddr,
+    tenant: &str,
+    body: &[u8],
+    chunk: usize,
+) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /api/v1/write HTTP/1.1\r\nHost: ingester\r\nContent-Type: {RW2_CONTENT_TYPE}\r\n\
+         Content-Encoding: snappy\r\n{TENANT_HEADER}: {tenant}\r\nTransfer-Encoding: \
+         chunked\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    for part in body.chunks(chunk) {
+        stream
+            .write_all(format!("{:x}\r\n", part.len()).as_bytes())
+            .await
+            .unwrap();
+        stream.write_all(part).await.unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+        stream.flush().await.unwrap();
+    }
+    stream.write_all(b"0\r\n\r\n").await.unwrap();
+    read_status(&mut stream).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bodies_of_many_frames_are_put_together() {
+    let dir = TempDir::new("http-frames");
+    let (state, ingester) = setup(&dir, tight_requests);
+    let addr = serve(state).await;
+    let body = |from: i64| {
+        let samples: Vec<_> = (from..from + 1_000).map(|ts| (ts, 1.0)).collect();
+        rw2_body(&[Series {
+            labels: UP,
+            samples: &samples,
+        }])
+    };
+    assert!(body(0).len() > 4 * 64, "{}", body(0).len());
+
+    // Many frames, and one.
+    for (from, chunk) in [(0, 64), (1_000, usize::MAX)] {
+        let status = write_chunked(addr, "team-a", &body(from), chunk).await;
+        assert_eq!(status, "HTTP/1.1 204 No Content", "chunks of {chunk} bytes");
+        assert_eq!(ingester.request_bytes(), 0);
+    }
+    ingester.cut_parts().await.unwrap();
+    let parts = ingester.list_parts().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(common::read_part(&parts[0]).await.1, 2_000);
 }
 
 /// Sends the headers of a write whose body never arrives, and waits until the ingester has

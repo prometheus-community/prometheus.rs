@@ -373,13 +373,33 @@ impl MemTable {
     ///
     /// Returns `false` if there are no samples to seal. Commits also seal tables that reach
     /// [`Limits::max_table_samples`], so this is only needed to limit how long samples stay in memory.
+    ///
+    /// If there are none, it evicts idle series instead, because no flush would do it then. That
+    /// scans all series, so callers that must not block use [`seal`](Self::seal) and
+    /// [`evict_idle`](Self::evict_idle) instead.
     pub fn rotate(&self) -> bool {
-        let sealed = self.inner.log().rotate(self.inner.now_ms());
+        let sealed = self.seal();
         if !sealed {
-            // Without samples there are no flushes that would do it.
-            self.inner.evict_idle();
+            self.evict_idle();
         }
         sealed
+    }
+
+    /// Like [`rotate`](Self::rotate), but never evicts idle series. Takes the log lock only, so it
+    /// is cheap enough for async code.
+    pub fn seal(&self) -> bool {
+        self.inner.log().rotate(self.inner.now_ms())
+    }
+
+    /// Evicts series that have been idle for [`Limits::series_idle_timeout`], as
+    /// [`SealedTable::finish`](crate::SealedTable::finish) does after every flush. Tables without
+    /// samples are not flushed, so call this, or [`rotate`](Self::rotate), to evict their series.
+    ///
+    /// This scans all series, releasing the registry lock in between, so it can take milliseconds
+    /// for millions of series; keep it off async workers. Does nothing while another eviction of
+    /// this table runs.
+    pub fn evict_idle(&self) {
+        self.inner.evict_idle();
     }
 
     /// Returns the oldest sealed table that no other [`SealedTable`] exists for.
@@ -1371,6 +1391,25 @@ mod tests {
         // The same goes for finishing a flush.
         let up = table.register("up", []).unwrap();
         commit(&table, &[(up, 1, 1.0)]);
+        assert_eq!(flush_all(&table).len(), 1);
+        assert!(table.is_unused());
+    }
+
+    #[test]
+    fn sealing_never_evicts() {
+        let mut table = table(EVICT_AT_ONCE);
+        table.register("a", []).unwrap();
+        assert!(!table.seal());
+        assert!(!table.inner.registry().is_empty(), "sealing evicted");
+        table.evict_idle();
+        assert!(table.is_unused());
+
+        // A table with samples is sealed, and nothing is evicted before its flush.
+        let up = table.register("up", []).unwrap();
+        commit(&table, &[(up, 1, 1.0)]);
+        assert!(table.seal());
+        assert!(!table.seal(), "nothing is left to seal");
+        assert!(!table.inner.registry().is_empty());
         assert_eq!(flush_all(&table).len(), 1);
         assert!(table.is_unused());
     }

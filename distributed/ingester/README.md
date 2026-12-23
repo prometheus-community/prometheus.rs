@@ -63,13 +63,15 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
      malformed `Content-Length` returns 400, a shutting-down ingester 503, and full memory or
      local parts 429, all before the body is read.
   2. The request reserves its `Content-Length` from the request memory before reading the body,
-     or, without one, reserves more as the body arrives, up to the 32MiB body limit. One tenant
-     may hold half of the request memory, so a few slow or large requests of one tenant cannot
-     block the others.
+     or, without one, reserves each frame as it arrives, up to the 32MiB body limit. A body of
+     several frames is then copied into one buffer, which needs twice its size for a moment. One
+     tenant may hold half of the request memory, so a few slow or large requests of one tenant
+     cannot block the others.
   3. The body must arrive within 30s, or the request returns 503 and frees its memory.
   4. The request reserves what decoding is expected to use, estimated from the decompressed size
      its Snappy header declares, or for zstd from its size, and cut down to what its tenant has
-     left, and takes one of as many decode slots as there are cores.
+     left. A zstd request reserves at most half of that up front. Then it takes one of as many
+     decode slots as there are cores.
      The decoder rejects requests whose decompressed bytes or expanded labels outgrow what was
      reserved, and they are decoded again with four times as much reserved.
 

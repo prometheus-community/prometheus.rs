@@ -304,7 +304,7 @@ impl Ingester {
                         // The committed samples may be too few to be sealed early, if this request
                         // alone needed much of the memory. Seal them, so that the next flush frees
                         // their memory instead of finding nothing to write.
-                        table.rotate();
+                        table.seal();
                         self.flush_needed.notify_one();
                     }
                     return Err(e.into());
@@ -376,7 +376,10 @@ impl Ingester {
         let max_total = self.config.limits.max_total_bytes;
         let total = self.tenants.total_bytes();
         if total.saturating_add(headroom(max_total)) > max_total {
-            self.flush_needed.notify_one();
+            // Flushing frees samples only, so with series alone in memory it would find nothing.
+            if self.tenants.sample_bytes() > 0 {
+                self.flush_needed.notify_one();
+            }
             return Err(prometheus_storage::Error::TotalFull.into());
         }
         let Some(table) = table else {
@@ -394,7 +397,9 @@ impl Ingester {
             let share = max_total / self.tenants.len().max(1);
             let used = samples.saturating_add(table.series_bytes());
             if used > share {
-                self.flush_needed.notify_one();
+                if samples > 0 {
+                    self.flush_needed.notify_one();
+                }
                 return Err(Error::TenantOverShare {
                     tenant_id: tenant_id.to_owned(),
                     used,
@@ -438,10 +443,13 @@ impl Ingester {
         (used >= max).then_some(used)
     }
 
-    /// Starts a recount of local parts on the cut runtime, unless one is due later or already
-    /// scheduled.
+    /// Starts a recount of local parts on the cut runtime, unless one is due later, already
+    /// scheduled, or a part is being written, which the recount would skip.
     fn recount_in_background(&self) {
-        if !self.recount.is_due() || self.recount.scheduled.swap(true, Ordering::AcqRel) {
+        if !self.recount.is_due()
+            || self.recount.writing.try_write().is_err()
+            || self.recount.scheduled.swap(true, Ordering::AcqRel)
+        {
             return;
         }
         let recount = Arc::clone(&self.recount);
@@ -601,7 +609,6 @@ impl Ingester {
         }
         let mut cuts = Vec::new();
         for (tenant_id, table) in tables {
-            let cut = self.tenant_cut(&tenant_id);
             let samples = table.sample_bytes();
             let max_samples = self.config.limits_for(&tenant_id).max_sample_bytes;
             // Sealing a table without samples frees nothing, so memory pressure skips those.
@@ -609,6 +616,11 @@ impl Ingester {
                 rotate_all || (excess > 0 && !table.is_empty()) || samples >= max_samples / 2;
             // A busy tenant's memory is being freed too.
             excess = excess.saturating_sub(samples);
+            // Nothing to seal, write, or evict.
+            if !rotate && table.is_empty() {
+                continue;
+            }
+            let cut = self.tenant_cut(&tenant_id);
             let guard = if skip_busy {
                 match Arc::clone(&cut.lock).try_lock_owned() {
                     Ok(guard) => Some(guard),
@@ -617,13 +629,11 @@ impl Ingester {
             } else {
                 None
             };
-            // Rotating a table without samples evicts its idle series instead, which scans all of
-            // them, so the task does that on the cut runtime rather than on this thread, which
-            // may serve HTTP. Nothing committed so far needs sealing then.
-            let evict = rotate && table.is_empty();
-            if rotate && !evict {
-                table.rotate();
-            }
+            // If the active table has no samples to seal, the task evicts idle series instead.
+            // That scans all of them, so it runs on a blocking thread of the cut runtime rather
+            // than on this thread, which may serve HTTP. The task seals nothing, so samples
+            // committed meanwhile are left to the next cut.
+            let evict = rotate && !table.seal();
             // Only the tables sealed so far, so that a tenant whose writers keep sealing tables
             // cannot keep its task, and the cut, from finishing.
             let sealed_before = table.next_sealed_id();
@@ -725,7 +735,7 @@ struct TenantCutTask {
     cut: Arc<TenantCut>,
     /// The tenant's lock if already taken, or `None` to wait for it.
     guard: Option<OwnedMutexGuard<()>>,
-    /// Whether to rotate the table, which had no samples, to evict its idle series.
+    /// Whether to evict idle series, because the table had no samples to seal.
     evict: bool,
     /// Tables with this id or higher were sealed after the task started and are left for the next
     /// cut.
@@ -746,7 +756,7 @@ impl TenantCutTask {
         } = self;
         if evict {
             let table = Arc::clone(&table);
-            tokio::task::spawn_blocking(move || table.rotate()).await?;
+            tokio::task::spawn_blocking(move || table.evict_idle()).await?;
         }
         let _guard = match guard {
             Some(guard) => guard,
@@ -777,11 +787,12 @@ impl TenantCutTask {
                         sealed.sample_count()
                     );
                     report.dropped_samples += sealed.sample_count() as u64;
-                    sealed.finish();
+                    // Finishing evicts idle series, which scans all of them.
+                    tokio::task::spawn_blocking(move || sealed.finish()).await?;
                     continue;
                 }
             };
-            let _writing = Arc::clone(&writer.writing).read_owned().await;
+            let writing = Arc::clone(&writer.writing).read_owned().await;
             // Creating the tenant's directory and raising the sequence high-water mark `fsync`.
             let part = {
                 let parts = Arc::clone(&writer.parts);
@@ -791,7 +802,12 @@ impl TenantCutTask {
             match write_vortex_file(&writer.session, part.path(), &built, writer.preset).await {
                 Ok(meta) => {
                     part.added(meta.size_bytes);
-                    sealed.finish();
+                    // The part is counted, so recounts need not wait for the rest.
+                    drop(writing);
+                    // Freeing the samples touches all of them, and evicting idle series scans
+                    // every series, so keep both off the cut runtime's workers, which write the
+                    // parts of other tenants.
+                    tokio::task::spawn_blocking(move || sealed.finish()).await?;
                     report.parts += 1;
                     report.samples += meta.sample_count;
                     report.bytes += meta.size_bytes;
@@ -1116,14 +1132,15 @@ mod tests {
     async fn cuts_evict_idle_series_of_tenants_without_samples() {
         let dir = TempDir::new("evict");
         let mut config = IngesterConfig::new(&dir.0);
-        config.limits.per_tenant.series_idle_timeout = Duration::from_millis(200);
+        config.limits.per_tenant.series_idle_timeout = Duration::ZERO;
         let ingester = Ingester::open(config).unwrap();
-        commit(&ingester, "a", 1_000);
-        ingester.cut_parts().await.unwrap();
+        // A series without samples, so that no flush evicts it.
+        let table = ingester.table("a").unwrap();
+        table.register("up", [("job", "api")]).unwrap();
+        drop(table);
         assert!(ingester.tenants.get("a").unwrap().series_bytes() > 0);
 
-        // The table has no samples left, so the cut only evicts, on the cut runtime.
-        std::thread::sleep(Duration::from_millis(300));
+        // The table has no samples, so the cut only evicts, on the cut runtime.
         for _ in 0..3 {
             let report = ingester.cut_parts().await.unwrap();
             assert_eq!(report.parts, 0);
@@ -1185,6 +1202,76 @@ mod tests {
         assert!(ingester.local_full(true).is_some());
         drop(writing);
         assert_eq!(ingester.local_full(true), None, "the recount was put off");
+    }
+
+    #[tokio::test]
+    async fn no_recount_is_scheduled_while_a_part_is_written() {
+        let dir = TempDir::new("recount-writing");
+        let mut config = IngesterConfig::new(&dir.0);
+        config.max_local_bytes = 1;
+        let ingester = Ingester::open(config).unwrap();
+        commit(&ingester, "a", 1_000);
+        ingester.cut_parts().await.unwrap();
+
+        // As if a part were being written, which the recount would skip.
+        let writing = Arc::clone(&ingester.writing).read_owned().await;
+        for _ in 0..3 {
+            assert!(ingester.is_local_full());
+            assert!(
+                !ingester.recount.scheduled.load(Ordering::Acquire),
+                "scheduled a recount that cannot run"
+            );
+        }
+        drop(writing);
+        assert!(ingester.is_local_full());
+    }
+
+    #[tokio::test]
+    async fn readiness_fails_once_the_ingester_is_closed() {
+        let dir = TempDir::new("closed-ready");
+        let ingester = Arc::new(Ingester::open(IngesterConfig::new(&dir.0)).unwrap());
+        let state = Arc::new(AppState::new(Arc::clone(&ingester)));
+        state.set_ready(true);
+        let ready = || async {
+            let request = Request::get("/-/ready").body(Body::empty()).unwrap();
+            router(Arc::clone(&state))
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+        };
+        assert_eq!(ready().await, StatusCode::OK);
+        ingester.close();
+        assert_eq!(ready().await, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn memory_full_of_series_does_not_wake_the_cut_loop() {
+        let dir = TempDir::new("series-full");
+        let mut config = IngesterConfig::new(&dir.0);
+        let per_tenant = Limits::new(SEGMENT_BYTES, SEGMENT, 16 << 10);
+        config.limits = TenantLimits::new(SEGMENT_BYTES + (16 << 10), 10, per_tenant);
+        let ingester = Ingester::open(config).unwrap();
+        // Series alone fill all memory, so flushing would free nothing.
+        for tenant in ["s0", "s1", "s2"] {
+            let table = ingester.table(tenant).unwrap();
+            for i in 0.. {
+                let pod = format!("pod-{i}");
+                if table.register("up", [("pod", pod.as_str())]).is_err() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(ingester.tenants.sample_bytes(), 0);
+        let _ = flush_was_requested(&ingester).await;
+        for tenant in ["s0", "b"] {
+            let err = ingester.check_room(tenant).unwrap_err();
+            assert!(
+                matches!(err, Error::Storage(prometheus_storage::Error::TotalFull)),
+                "{err}"
+            );
+        }
+        assert!(!flush_was_requested(&ingester).await, "woken by series");
     }
 
     #[tokio::test]
