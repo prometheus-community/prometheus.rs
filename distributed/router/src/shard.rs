@@ -547,18 +547,7 @@ pub fn partition_batch_by_shard(
         return partition_by_metric_name(tenant_id, batch, peers, router);
     }
 
-    let series_ids_arr = batch
-        .column_by_name(COL_SERIES_ID)
-        .ok_or_else(|| {
-            RouterError::InvalidBatch(format!("batch missing `{COL_SERIES_ID}` column"))
-        })?
-        .as_primitive::<UInt64Type>();
-    if series_ids_arr.null_count() > 0 {
-        return Err(RouterError::InvalidBatch(
-            "`series_id` column must not contain nulls".to_owned(),
-        ));
-    }
-    let series_ids = series_ids_arr.values();
+    let series_ids = series_ids_values(batch)?;
 
     let mut rows_by_peer: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
 
@@ -748,6 +737,37 @@ fn route_cached(
     Ok(idx)
 }
 
+fn series_ids_values(batch: &RecordBatch) -> Result<&[u64], RouterError> {
+    let series_ids_arr = batch
+        .column_by_name(COL_SERIES_ID)
+        .ok_or_else(|| {
+            RouterError::InvalidBatch(format!("batch missing `{COL_SERIES_ID}` column"))
+        })?
+        .as_primitive::<UInt64Type>();
+    if series_ids_arr.null_count() > 0 {
+        return Err(RouterError::InvalidBatch(
+            "`series_id` column must not contain nulls".to_owned(),
+        ));
+    }
+    Ok(series_ids_arr.values())
+}
+
+fn push_slice_range(
+    slices_by_peer: &mut BTreeMap<usize, Vec<(usize, usize)>>,
+    peer_idx: usize,
+    start: usize,
+    len: usize,
+) {
+    let ranges = slices_by_peer.entry(peer_idx).or_default();
+    if let Some(last) = ranges.last_mut()
+        && last.0 + last.1 == start
+    {
+        last.1 += len;
+    } else {
+        ranges.push((start, len));
+    }
+}
+
 /// Fast path when `shard_by_labels == ["__name__"]` with no bucketing/sub-shard rules: scans
 /// contiguous `__name__` runs once per distinct metric name and slices runs directly.
 fn partition_by_metric_name(
@@ -768,22 +788,35 @@ fn partition_by_metric_name(
     }
 
     let mut slices_by_peer: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut series_ids: Option<&[u64]> = None;
     let mut run_start = 0usize;
     let mut run_name = names.value(0);
     for row in 1..=rows {
         let same_run = row < rows && names.value(row) == run_name;
         if !same_run {
-            let pair = [(COL_NAME, run_name)];
-            let peer_idx = router
-                .route(tenant_id, ShardKey::labels(&pair), peers)
-                .ok_or(RouterError::NoPeers)?;
-            let ranges = slices_by_peer.entry(peer_idx).or_default();
-            if let Some(last) = ranges.last_mut()
-                && last.0 + last.1 == run_start
-            {
-                last.1 += row - run_start;
+            if run_name.is_empty() {
+                // Match the general path's fallback for empty metric names when callers pass a
+                // manually built batch bypassing the RW 2.0 and OTAP decoders.
+                let sids = match series_ids {
+                    Some(sids) => sids,
+                    None => {
+                        let sids = series_ids_values(batch)?;
+                        series_ids = Some(sids);
+                        sids
+                    }
+                };
+                for (offset, &sid) in sids[run_start..row].iter().enumerate() {
+                    let peer_idx = router
+                        .route(tenant_id, ShardKey::SeriesId(sid), peers)
+                        .ok_or(RouterError::NoPeers)?;
+                    push_slice_range(&mut slices_by_peer, peer_idx, run_start + offset, 1);
+                }
             } else {
-                ranges.push((run_start, row - run_start));
+                let pair = [(COL_NAME, run_name)];
+                let peer_idx = router
+                    .route(tenant_id, ShardKey::labels(&pair), peers)
+                    .ok_or(RouterError::NoPeers)?;
+                push_slice_range(&mut slices_by_peer, peer_idx, run_start, row - run_start);
             }
             if row < rows {
                 run_start = row;
@@ -1213,5 +1246,90 @@ mod tests {
             }
         }
         assert_eq!(seen_metrics.len(), 3);
+    }
+
+    #[test]
+    fn metric_name_fast_path_falls_back_to_series_id_for_empty_names() {
+        let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+        for i in 0..10 {
+            let inst = format!("10.0.0.{i}:8080");
+            builder
+                .push_series(
+                    "placeholder",
+                    [("job", "api"), ("instance", inst.as_str())],
+                    [Sample::new(1_000, i as f64)],
+                )
+                .unwrap();
+        }
+        builder
+            .push_series(
+                "up",
+                [("job", "api"), ("instance", "10.0.0.99:8080")],
+                [Sample::new(1_000, 1.0)],
+            )
+            .unwrap();
+        let built = builder.finish().unwrap().batch;
+
+        // Replace `"placeholder"` rows with empty `""` metric names to simulate a hand-built
+        // batch bypassing the RW 2.0 / OTAP decoders.
+        let name_col_idx = built.schema().index_of(COL_NAME).unwrap();
+        let orig_names = built.column(name_col_idx).as_string_view();
+        let replaced_names: Vec<&str> = (0..orig_names.len())
+            .map(|r| {
+                let v = orig_names.value(r);
+                if v == "placeholder" { "" } else { v }
+            })
+            .collect();
+        let mut cols = built.columns().to_vec();
+        cols[name_col_idx] = std::sync::Arc::new(StringViewArray::from(replaced_names));
+        let batch = RecordBatch::try_new(built.schema(), cols).unwrap();
+
+        let peers = test_peers(4);
+        let fast_cfg = ShardByLabels::new([COL_NAME]).unwrap();
+        assert!(fast_cfg.is_unbucketed_metric_name_only());
+        // Adding a non-matching sub-shard rule routes via the general path with identical semantics.
+        let general_cfg = ShardByLabels::new([COL_NAME])
+            .unwrap()
+            .with_sub_shard("job", "nonexistent", 2)
+            .unwrap();
+        assert!(!general_cfg.is_unbucketed_metric_name_only());
+
+        let fast_parts =
+            partition_batch_by_shard("t1", &batch, &peers, &RendezvousRouter, &fast_cfg).unwrap();
+        let general_parts =
+            partition_batch_by_shard("t1", &batch, &peers, &RendezvousRouter, &general_cfg)
+                .unwrap();
+
+        let owners = |parts: &[(usize, RecordBatch)]| -> BTreeMap<u64, usize> {
+            let mut map = BTreeMap::new();
+            for (peer_idx, shard) in parts {
+                let sids = shard
+                    .column_by_name(COL_SERIES_ID)
+                    .unwrap()
+                    .as_primitive::<UInt64Type>();
+                for r in 0..shard.num_rows() {
+                    map.insert(sids.value(r), *peer_idx);
+                }
+            }
+            map
+        };
+
+        let fast_owners = owners(&fast_parts);
+        let general_owners = owners(&general_parts);
+        assert_eq!(fast_owners, general_owners);
+
+        let empty_row_peers: HashSet<usize> = fast_parts
+            .iter()
+            .filter_map(|(peer_idx, shard)| {
+                let names = shard.column_by_name(COL_NAME).unwrap().as_string_view();
+                (0..shard.num_rows())
+                    .any(|r| names.value(r).is_empty())
+                    .then_some(*peer_idx)
+            })
+            .collect();
+        assert!(
+            empty_row_peers.len() >= 2,
+            "empty metric-name rows should fall back to series_id and spread across peers"
+        );
     }
 }
