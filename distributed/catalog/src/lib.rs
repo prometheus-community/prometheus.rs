@@ -74,6 +74,15 @@ pub enum CatalogError {
         found: u64,
     },
 
+    /// Commit or checkpoint file uses an unknown on-disk `format_version`.
+    #[error("unsupported catalog format version {found} (supported: {supported})")]
+    UnsupportedFormatVersion {
+        /// `format_version` read from the commit or checkpoint object.
+        found: u32,
+        /// Format version supported by this binary.
+        supported: u32,
+    },
+
     /// Underlying `object_store` I/O failure.
     #[error("object store error: {0}")]
     ObjectStore(#[from] object_store::Error),

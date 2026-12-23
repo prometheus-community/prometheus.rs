@@ -1016,6 +1016,126 @@ async fn compaction_retry_after_timeout_or_slow_checkpoint_succeeds_idempotently
 }
 
 #[tokio::test]
+async fn rejects_unknown_format_version_in_commits_and_checkpoints() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), fast_config(10)).unwrap();
+    let reader = ObjectStoreCatalogReader::new(Arc::clone(&store), fast_config(10)).unwrap();
+
+    // Written commits and checkpoints persist `format_version: 1`.
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f1",
+            "t1",
+            0,
+            100,
+            200,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+    assert_eq!(writer.write_checkpoint().await.unwrap(), 1);
+
+    let commit_bytes = store
+        .get(&ObjectPath::from(
+            "v1/catalog/commits/00000000000000000001.commit.json",
+        ))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let commit_json: serde_json::Value = serde_json::from_slice(&commit_bytes).unwrap();
+    assert_eq!(commit_json["format_version"], 1);
+
+    let cp_bytes = store
+        .get(&ObjectPath::from(
+            "v1/catalog/checkpoints/00000000000000000001.checkpoint.json",
+        ))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let cp_json: serde_json::Value = serde_json::from_slice(&cp_bytes).unwrap();
+    assert_eq!(cp_json["format_version"], 1);
+
+    // Commit with a future `format_version` and unknown field (for example a future `purge` field)
+    // is rejected instead of silently skipping the unknown field.
+    store
+        .put(
+            &ObjectPath::from("v1/catalog/commits/00000000000000000002.commit.json"),
+            PutPayload::from(
+                br#"{"format_version":2,"version":2,"commit_id":"abc","purge":["f1"]}"#.to_vec(),
+            ),
+        )
+        .await
+        .unwrap();
+    let err = reader.latest_version().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CatalogError::UnsupportedFormatVersion {
+                found: 2,
+                supported: 1
+            }
+        ),
+        "expected UnsupportedFormatVersion(2, 1), got {err:?}"
+    );
+
+    // Commit with a future `format_version` and incompatible schema still reports
+    // `UnsupportedFormatVersion` rather than a generic codec error.
+    store
+        .put(
+            &ObjectPath::from("v1/catalog/commits/00000000000000000002.commit.json"),
+            PutPayload::from(br#"{"format_version":99}"#.to_vec()),
+        )
+        .await
+        .unwrap();
+    let err = reader.latest_version().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CatalogError::UnsupportedFormatVersion {
+                found: 99,
+                supported: 1
+            }
+        ),
+        "expected UnsupportedFormatVersion(99, 1), got {err:?}"
+    );
+
+    // Checkpoint with an unknown `format_version` is also rejected on cold load.
+    store
+        .put(
+            &ObjectPath::from("v1/catalog/checkpoints/00000000000000000002.checkpoint.json"),
+            PutPayload::from(
+                br#"{"format_version":2,"version":2,"active":{},"retired":{},"extra":true}"#
+                    .to_vec(),
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            &ObjectPath::from("v1/catalog/_last_checkpoint"),
+            PutPayload::from(br#"{"version":2}"#.to_vec()),
+        )
+        .await
+        .unwrap();
+    let cold_reader = ObjectStoreCatalogReader::new(store, fast_config(10)).unwrap();
+    let err = cold_reader.latest_version().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CatalogError::UnsupportedFormatVersion {
+                found: 2,
+                supported: 1
+            }
+        ),
+        "expected UnsupportedFormatVersion(2, 1) on checkpoint, got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn sync_stops_at_missing_commit_and_recovers() {
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();

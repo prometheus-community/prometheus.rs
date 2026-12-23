@@ -41,6 +41,7 @@ pub const DEFAULT_MAX_COMMIT_RETRIES: usize = 32;
 const COMMIT_SUFFIX: &str = ".commit.json";
 const CHECKPOINT_SUFFIX: &str = ".checkpoint.json";
 const LAST_CHECKPOINT_NAME: &str = "_last_checkpoint";
+const FORMAT_VERSION: u32 = 1;
 
 static COMMIT_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -110,6 +111,7 @@ impl ObjectStoreCatalogConfig {
 /// On-disk JSON representation of one numbered commit log entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CommitLogEntry {
+    format_version: u32,
     version: u64,
     /// Unique identifier for the logical commit so writers recognize their own entry on a retried
     /// conditional PUT that returns `AlreadyExists`.
@@ -121,13 +123,64 @@ struct CommitLogEntry {
 }
 
 /// On-disk JSON representation of a compacted catalog checkpoint at `version`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CatalogSnapshot {
+    pub(crate) format_version: u32,
     pub(crate) version: u64,
     /// Active files keyed by `file_id` for O(log N) lookup and deterministic serialization.
     pub(crate) active: BTreeMap<String, FileDescriptor>,
     /// Retired tombstones keyed by `file_id` for asynchronous garbage collection.
     pub(crate) retired: BTreeMap<String, RetiredFile>,
+}
+
+impl Default for CatalogSnapshot {
+    fn default() -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            version: 0,
+            active: BTreeMap::new(),
+            retired: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct FormatHeader {
+    format_version: u32,
+}
+
+/// Deserializes a versioned commit or checkpoint object and rejects any unknown `format_version`.
+///
+/// Parses once on the happy path; if deserialization fails because a newer format changed or
+/// removed fields, inspects `format_version` so callers still get
+/// [`CatalogError::UnsupportedFormatVersion`] instead of a generic codec error.
+fn decode_versioned<T: for<'de> Deserialize<'de>>(
+    bytes: &[u8],
+    version_of: impl FnOnce(&T) -> u32,
+) -> Result<T> {
+    match serde_json::from_slice::<T>(bytes) {
+        Ok(value) => {
+            let found = version_of(&value);
+            if found != FORMAT_VERSION {
+                return Err(CatalogError::UnsupportedFormatVersion {
+                    found,
+                    supported: FORMAT_VERSION,
+                });
+            }
+            Ok(value)
+        }
+        Err(err) => {
+            if let Ok(header) = serde_json::from_slice::<FormatHeader>(bytes)
+                && header.format_version != FORMAT_VERSION
+            {
+                return Err(CatalogError::UnsupportedFormatVersion {
+                    found: header.format_version,
+                    supported: FORMAT_VERSION,
+                });
+            }
+            Err(err.into())
+        }
+    }
 }
 
 impl CatalogSnapshot {
@@ -250,7 +303,7 @@ impl CommitLog {
 
     async fn read_commit(&self, path: &ObjectPath) -> Result<CommitLogEntry> {
         let bytes = self.store.get(path).await?.bytes().await?;
-        Ok(serde_json::from_slice(&bytes)?)
+        decode_versioned(&bytes, |entry: &CommitLogEntry| entry.format_version)
     }
 
     async fn load_checkpoint_at_least(&self, min_version: u64) -> Result<Option<CatalogSnapshot>> {
@@ -266,7 +319,8 @@ impl CommitLog {
         match self.store.get(&cp_path).await {
             Ok(resp) => {
                 let bytes = resp.bytes().await?;
-                let loaded: CatalogSnapshot = serde_json::from_slice(&bytes)?;
+                let loaded =
+                    decode_versioned(&bytes, |snap: &CatalogSnapshot| snap.format_version)?;
                 if loaded.version != last_cp.version {
                     return Err(CatalogError::InvalidInput(format!(
                         "checkpoint `{cp_path}` reports version {}, expected {}",
@@ -653,6 +707,7 @@ impl ObjectStoreCatalogWriter {
                 CatalogError::InvalidInput("catalog sequence version overflowed u64".to_owned())
             })?;
             let entry = CommitLogEntry {
+                format_version: FORMAT_VERSION,
                 version: next_version,
                 commit_id: commit_id.clone(),
                 add: files.clone(),
@@ -785,6 +840,7 @@ impl ObjectStoreCatalogWriter {
                 CatalogError::InvalidInput("catalog sequence version overflowed u64".to_owned())
             })?;
             let entry = CommitLogEntry {
+                format_version: FORMAT_VERSION,
                 version: next_version,
                 commit_id: commit_id.clone(),
                 add: commit.new_outputs.clone(),
