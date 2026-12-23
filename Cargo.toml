@@ -5,6 +5,7 @@ members = [
     "crates/schema",
     "crates/storage",
     "crates/vortex",
+    "distributed/ingester",
     "distributed/router",
     "monolith",
 ]
