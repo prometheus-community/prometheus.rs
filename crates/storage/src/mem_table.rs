@@ -1133,6 +1133,75 @@ mod tests {
     }
 
     #[test]
+    fn chunk_batches_never_lose_or_misattribute_samples_during_eviction() {
+        const WRITERS: usize = 4;
+        const ROUNDS: usize = 1000;
+        const SERIES: usize = 40;
+        let table = table(Limits {
+            max_table_samples: SEGMENT_LEN,
+            ..EVICT_AT_ONCE
+        });
+        let names: Vec<String> = (0..SERIES).map(|i| format!("m{i:02}")).collect();
+        let check = |rows: Vec<Row>| {
+            let mut count = 0;
+            for (name, samples) in rows {
+                for (_, value) in samples {
+                    assert_eq!(name, names[value as usize]);
+                    count += 1;
+                }
+            }
+            count
+        };
+        let done = &AtomicBool::new(false);
+        let flushed = thread::scope(|scope| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|writer| {
+                    let (table, names) = (&table, &names);
+                    scope.spawn(move || {
+                        for round in 0..ROUNDS {
+                            // Rows of registered, evicted, and reused slots, found by `series_id`
+                            // or registered again.
+                            let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+                            for i in 0..3 {
+                                let series = (round / 50 * 7 + writer + i) % SERIES;
+                                let ts = (round * WRITERS + writer) as i64;
+                                let sample = Sample::new(ts, series as f64);
+                                builder
+                                    .push_series(&names[series], [("job", "api")], [sample])
+                                    .unwrap();
+                            }
+                            let batch = builder.finish().unwrap();
+                            let mut appender = table.appender();
+                            assert_eq!(appender.append_chunk_batch(&batch.batch).unwrap(), 3);
+                            appender.commit();
+                        }
+                    })
+                })
+                .collect();
+            let flushers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (table, check) = (&table, &check);
+                    scope.spawn(move || {
+                        let mut flushed = 0;
+                        while !done.load(Ordering::Relaxed) {
+                            flushed += flush_all(table).into_iter().map(check).sum::<usize>();
+                        }
+                        flushed
+                    })
+                })
+                .collect();
+            writers.into_iter().for_each(|w| w.join().unwrap());
+            done.store(true, Ordering::Relaxed);
+            flushers
+                .into_iter()
+                .map(|f| f.join().unwrap())
+                .sum::<usize>()
+        });
+        let rest: usize = flush_all(&table).into_iter().map(check).sum();
+        assert_eq!(flushed + rest, WRITERS * ROUNDS * 3);
+    }
+
+    #[test]
     fn columns_and_batches_are_staged_completely_or_not_at_all() {
         let table = table(Limits {
             max_sample_bytes: 3 * SEGMENT_BYTES,

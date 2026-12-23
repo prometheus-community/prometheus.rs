@@ -44,9 +44,11 @@ const MAX_RETAINED_LABELS: usize = 128;
 /// Maximum capacity for the decoded label pairs of a whole request retained between calls on
 /// [`Rw2Decoder`] (256 KiB).
 const MAX_RETAINED_LABEL_PAIRS: usize = 32 * 1024;
-/// Maximum capacity for the decoded samples of a whole request retained between calls on
-/// [`Rw2Decoder`] (256 KiB).
-const MAX_RETAINED_SAMPLES: usize = 16 * 1024;
+/// Maximum per-series sample scratch capacity retained between calls on [`Rw2Decoder`].
+const MAX_RETAINED_SAMPLES: usize = 4096;
+/// Maximum capacity for the decoded timestamps and values of a whole request retained between
+/// calls on [`Rw2Decoder`] (128 KiB each).
+const MAX_RETAINED_REQUEST_SAMPLES: usize = 16 * 1024;
 
 const SYM_UNCLASSIFIED: u8 = 0;
 const SYM_NORMAL: u8 = 1;
@@ -233,7 +235,8 @@ struct DecodedSeries {
     /// End of the series' pairs in [`Rw2Scratch::label_pairs`]. They start where the previous
     /// series' end.
     labels_end: usize,
-    /// End of the series' samples in [`Rw2Scratch::samples`], like `labels_end`.
+    /// End of the series' samples in [`Rw2Scratch::timestamps`] and [`Rw2Scratch::values`], like
+    /// `labels_end`.
     samples_end: usize,
 }
 
@@ -249,9 +252,9 @@ struct Rw2Scratch {
     sym_class: Vec<u8>,
     /// Canonical `(key_sym, value_sym)` pairs of all decoded series, without `__name__`.
     label_pairs: Vec<(u32, u32)>,
-    /// Samples of all decoded series, each series sorted by unique timestamp.
+    /// Samples of the `TimeSeries` entry being decoded.
     samples: Vec<Sample>,
-    /// `samples` as columns, for [`SeriesSink::append_columns`].
+    /// Samples of all decoded series as columns, each series sorted by unique timestamp.
     timestamps: Vec<i64>,
     values: Vec<f64>,
     series: Vec<DecodedSeries>,
@@ -282,8 +285,8 @@ impl Rw2Scratch {
             self.label_pairs.shrink_to(MAX_RETAINED_LABEL_PAIRS);
         }
         trim(&mut self.samples, MAX_RETAINED_SAMPLES);
-        trim(&mut self.timestamps, MAX_RETAINED_SAMPLES);
-        trim(&mut self.values, MAX_RETAINED_SAMPLES);
+        trim(&mut self.timestamps, MAX_RETAINED_REQUEST_SAMPLES);
+        trim(&mut self.values, MAX_RETAINED_REQUEST_SAMPLES);
         self.series.clear();
         if self.series.capacity() > MAX_RETAINED_SERIES {
             self.series.shrink_to(MAX_RETAINED_SERIES);
@@ -300,7 +303,6 @@ impl Rw2Scratch {
         self.symbols.prepare();
         self.ts_spans.clear();
         self.label_pairs.clear();
-        self.samples.clear();
         self.timestamps.clear();
         self.values.clear();
         self.series.clear();
@@ -325,7 +327,6 @@ impl Rw2Scratch {
 
         for ts_idx in 0..self.ts_spans.len() {
             let (start, end) = self.ts_spans[ts_idx];
-            let samples_start = self.samples.len();
             let parsed = wire::parse_timeseries(
                 ts_idx,
                 &raw[start..end],
@@ -333,7 +334,7 @@ impl Rw2Scratch {
                 &mut self.raw_label_refs,
                 &mut self.samples,
             )?;
-            let num_samples = self.samples.len() - samples_start;
+            let num_samples = self.samples.len();
 
             // Mirror Go storage/remote/write_handler.go: every TimeSeries must carry at least one
             // float sample or native histogram (exemplar-only series are rejected, while mixed
@@ -381,27 +382,29 @@ impl Rw2Scratch {
             }
 
             // Last write wins on equal timestamps within each entry, like `ChunkBatchBuilder`.
-            sort_keep_last(&mut self.samples, samples_start, |s| s.timestamp_ms);
-            stats.written_samples += (self.samples.len() - samples_start) as u64;
+            sort_keep_last(&mut self.samples, 0, |s| s.timestamp_ms);
+            stats.written_samples += self.samples.len() as u64;
+            self.timestamps
+                .extend(self.samples.iter().map(|s| s.timestamp_ms));
+            self.values.extend(self.samples.iter().map(|s| s.value));
             self.series.push(DecodedSeries {
                 name_sym,
                 labels_end: self.label_pairs.len(),
-                samples_end: self.samples.len(),
+                samples_end: self.timestamps.len(),
             });
         }
-        self.timestamps
-            .extend(self.samples.iter().map(|s| s.timestamp_ms));
-        self.values.extend(self.samples.iter().map(|s| s.value));
         Ok(stats)
     }
 
-    /// Calls `f` with the name, labels, and samples of each decoded series, in request order.
+    /// Calls `f` with the name, labels, timestamps, and values of each decoded series, in request
+    /// order.
     fn for_each_series<'s, E>(
         &'s self,
         mut f: impl FnMut(
             &'s str,
             &mut dyn Iterator<Item = (&'s str, &'s str)>,
-            &'s [Sample],
+            &'s [i64],
+            &'s [f64],
         ) -> Result<(), E>,
     ) -> Result<(), E> {
         let (mut labels_start, mut samples_start) = (0, 0);
@@ -409,10 +412,12 @@ impl Rw2Scratch {
             let mut labels = self.label_pairs[labels_start..series.labels_end]
                 .iter()
                 .map(|&(k, v)| (self.symbols.get(k as usize), self.symbols.get(v as usize)));
+            let samples = samples_start..series.samples_end;
             f(
                 self.symbols.get(series.name_sym as usize),
                 &mut labels,
-                &self.samples[samples_start..series.samples_end],
+                &self.timestamps[samples.clone()],
+                &self.values[samples],
             )?;
             (labels_start, samples_start) = (series.labels_end, series.samples_end);
         }
@@ -455,10 +460,10 @@ impl Rw2Decoded<'_> {
     /// same label set get the same reference, so the later entry wins on equal timestamps.
     pub fn write_to<S: SeriesSink>(&self, sink: &mut S) -> Result<(), S::Error> {
         let scratch = &*self.scratch;
-        let mut refs = Vec::with_capacity(scratch.samples.len());
-        scratch.for_each_series(|name, labels, samples| {
+        let mut refs = Vec::with_capacity(scratch.timestamps.len());
+        scratch.for_each_series(|name, labels, timestamps, _| {
             let series = sink.register(name, labels)?;
-            refs.extend(std::iter::repeat_n(series, samples.len()));
+            refs.extend(std::iter::repeat_n(series, timestamps.len()));
             Ok(())
         })?;
         sink.append_columns(&refs, &scratch.timestamps, &scratch.values)
@@ -467,9 +472,11 @@ impl Rw2Decoded<'_> {
     /// Builds the canonical [`PromBatch`] of the request.
     pub fn to_batch(&self) -> Result<PromBatch, IngestError> {
         let mut builder = ChunkBatchBuilder::new(self.schema.clone());
-        self.scratch.for_each_series(|name, labels, samples| {
-            builder.push_series(name, labels, samples.iter().copied())
-        })?;
+        self.scratch
+            .for_each_series(|name, labels, timestamps, values| {
+                let samples = timestamps.iter().zip(values);
+                builder.push_series(name, labels, samples.map(|(&t, &v)| Sample::new(t, v)))
+            })?;
         Ok(builder.finish()?)
     }
 }
@@ -1434,6 +1441,10 @@ mod tests {
         assert!(decoder.scratch.unsorted_keys.capacity() <= MAX_RETAINED_LABELS);
         assert!(decoder.scratch.samples.is_empty());
         assert!(decoder.scratch.samples.capacity() <= MAX_RETAINED_SAMPLES);
+        assert!(decoder.scratch.timestamps.is_empty() && decoder.scratch.values.is_empty());
+        assert!(decoder.scratch.timestamps.capacity() <= MAX_RETAINED_REQUEST_SAMPLES);
+        assert!(decoder.scratch.values.capacity() <= MAX_RETAINED_REQUEST_SAMPLES);
+        assert!(decoder.scratch.series.is_empty());
     }
 
     #[test]
