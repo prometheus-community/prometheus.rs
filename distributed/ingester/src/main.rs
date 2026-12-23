@@ -229,7 +229,7 @@ struct Flags {
         default_value = "1000"
     )]
     max_tenants: usize,
-    /// Tenant of writes without X-Scope-OrgID.
+    /// Tenant of writes without X-Prom-Tenant.
     #[arg(
         long = "ingester.default-tenant",
         value_name = "id",

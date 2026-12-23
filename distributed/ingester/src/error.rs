@@ -170,7 +170,7 @@ impl Error {
     /// instead of dropping the samples, and so do cuts that fell behind, so that the sender or a
     /// distributor writes elsewhere.
     ///
-    /// A tenant's series limit returns 400, like Mimir's: retrying cannot help until series go
+    /// A tenant's series limit returns 400: retrying cannot help until series go
     /// idle, and would stall the sender's whole queue.
     #[must_use]
     pub fn http_status_code(&self) -> u16 {

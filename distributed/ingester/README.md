@@ -10,7 +10,7 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
 ```
 
 - Remote Write 2.0 bodies are decoded straight into `chunk_hot_variant_v1` Arrow batches and
-  committed to one in-memory `MemTable` per tenant (`X-Scope-OrgID`, default `anonymous`).
+  committed to one in-memory `MemTable` per tenant (`X-Prom-Tenant`, default `anonymous`).
   Tenant IDs may only hold lowercase ASCII letters, digits, `-`, `_`, and `.`, and must not start
   with `.`, so that they map to distinct directories on case-insensitive filesystems too.
 - Every part interval (default 10s), committed samples are cut into an immutable local `.vortex`
@@ -35,7 +35,7 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   smaller tenants. Requests are rejected before they are decoded once less than a 32nd of the
   memory of all tenants, or of the tenant's sample memory, is left. Full memory or full local
   parts (`--ingester.max-local-bytes`) return HTTP 429, so senders retry. New series over a
-  tenant's series memory are rejected with 400, like Mimir does, while the request's other series
+  tenant's series memory are rejected with 400, while the request's other series
   are written and counted in the `X-Prometheus-Remote-Write-*-Written` headers: retrying would not
   help until series go idle, and would stall the sender's queue. `--ingester.max-tenants`
   (default 1000) bounds the number of tenants. While local parts are full,

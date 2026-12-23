@@ -30,8 +30,8 @@ use prometheus_ingest::{IngestError, parse_content_encoding, parse_rw2_content_t
 use crate::admission::DecodeReservation;
 use crate::{Error, Ingester, validate_tenant_id};
 
-/// Header that names the tenant of a write, as in Cortex and Mimir.
-pub const TENANT_HEADER: &str = "X-Scope-OrgID";
+/// Header that names the tenant of a write. Header names are matched case-insensitively.
+pub const TENANT_HEADER: &str = "X-Prom-Tenant";
 
 /// State shared by the HTTP handlers.
 #[derive(Debug)]

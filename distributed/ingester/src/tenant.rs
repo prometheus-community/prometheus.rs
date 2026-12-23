@@ -22,8 +22,6 @@ pub const MAX_TENANT_ID_LEN: usize = 150;
 ///
 /// Tenant IDs become directory names on local disk and path segments on object storage, so only
 /// lowercase ASCII letters, digits, `-`, `_`, and `.` are allowed, and IDs must not start with `.`.
-/// That is a subset of what Cortex and Mimir accept, which also allow uppercase letters and `!*'()`.
-///
 /// Uppercase is rejected because case-insensitive filesystems, such as the defaults on macOS and
 /// Windows, would put `Team-A` and `team-a` into one directory. A leading `.` is rejected because
 /// hidden entries of the parts directory are not tenants, and because it covers `.` and `..`.

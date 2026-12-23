@@ -100,7 +100,7 @@ pub struct IngesterConfig {
 pub const DEFAULT_PART_INTERVAL: Duration = Duration::from_secs(10);
 /// Default [`IngesterConfig::max_local_bytes`], 10 GiB.
 pub const DEFAULT_MAX_LOCAL_BYTES: u64 = 10 << 30;
-/// Default [`IngesterConfig::default_tenant_id`], matching Cortex and Mimir with multi-tenancy off.
+/// Default [`IngesterConfig::default_tenant_id`], the tenant of writes without a tenant header.
 pub const DEFAULT_TENANT_ID: &str = "anonymous";
 /// Default memory of the ingester, see [`IngesterConfig::set_memory_bytes`], 1 GiB.
 pub const DEFAULT_MEMORY_BYTES: usize = 1 << 30;
