@@ -27,9 +27,9 @@ pub use decompress::{
     RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE, parse_content_encoding, parse_rw2_content_type,
 };
 pub use error::IngestError;
-pub use prometheus_schema::{FileMeta, PromBatch, SchemaConfig};
+pub use prometheus_schema::{FileMeta, PromBatch, SchemaConfig, SeriesSink};
 pub use rw2::{
     DEFAULT_MAX_EXPANDED_LABEL_BYTES, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS,
-    HEADER_WRITTEN_SAMPLES, Rw2Config, Rw2Decoder, Rw2ResponseHeaders,
+    HEADER_WRITTEN_SAMPLES, Rw2Config, Rw2Decoded, Rw2Decoder, Rw2ResponseHeaders,
 };
 pub use schema::{IngestConfig, IngestStats};

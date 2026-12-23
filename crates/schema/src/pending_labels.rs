@@ -274,11 +274,7 @@ fn rank<'a>(
 }
 
 /// Sorts `items[start..]` by `key`, keeping the last item of each run of equal keys.
-pub(crate) fn sort_keep_last<T: Copy, K: Ord>(
-    items: &mut Vec<T>,
-    start: usize,
-    key: impl Fn(T) -> K,
-) {
+pub fn sort_keep_last<T: Copy, K: Ord>(items: &mut Vec<T>, start: usize, key: impl Fn(T) -> K) {
     let tail = &mut items[start..];
     if tail.is_sorted_by(|a, b| key(*a) < key(*b)) {
         return;

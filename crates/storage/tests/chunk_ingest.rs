@@ -18,18 +18,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, TimestampMillisecondType};
+use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, Float64Array, ListArray, RecordBatch,
-    StringArray, StringViewArray, StructArray,
+    StringArray, StringViewArray, StructArray, UInt64Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Fields, Schema};
 use parquet_variant::{Variant, VariantBuilder};
 use parquet_variant_compute::{VariantArray, unshred_variant};
 use prometheus_schema::{
-    COL_LABELS, COL_NAME, COL_SAMPLES, ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample,
-    SchemaConfig, hot_variant_schema,
+    COL_LABELS, COL_NAME, COL_SAMPLES, COL_SERIES_ID, ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS,
+    Sample, SchemaConfig, hot_variant_schema,
 };
 use prometheus_storage::{Error, Limits, MemTable};
 
@@ -842,4 +842,120 @@ fn append_chunk_batch_series_full_releases_reserved_samples() {
     assert!(app.is_empty());
     app.commit();
     assert_eq!(table.len(), 0);
+}
+
+/// Returns `batch` with its `series_id` column replaced.
+fn with_series_ids(batch: &RecordBatch, ids: Vec<u64>) -> RecordBatch {
+    let mut columns = batch.columns().to_vec();
+    let index = batch.schema().index_of(COL_SERIES_ID).unwrap();
+    columns[index] = Arc::new(UInt64Array::from(ids));
+    RecordBatch::try_new(batch.schema(), columns).unwrap()
+}
+
+#[test]
+fn append_chunk_batch_resolves_rows_by_labels_whatever_their_series_id() {
+    let cfg = SchemaConfig::default();
+    let mut builder = ChunkBatchBuilder::new(cfg.clone());
+    let series_labels = [
+        ("up", vec![("job", "api"), ("instance", "a:9090")]),
+        ("up", vec![("job", "api"), ("instance", "b:9090")]),
+        ("up", vec![("job", "web"), ("zone", "z1")]),
+    ];
+    for (i, (name, labels)) in series_labels.iter().enumerate() {
+        let samples = [Sample::new(1_000, i as f64)];
+        builder
+            .push_series(name, labels.iter().copied(), samples)
+            .unwrap();
+    }
+    let batch = builder.finish().unwrap().batch;
+    let ids = batch.column_by_name(COL_SERIES_ID).unwrap();
+    let ids = ids.as_primitive::<UInt64Type>().values().to_vec();
+
+    let table = MemTable::new(cfg, default_limits());
+    let mut app = table.appender();
+    app.append_chunk_batch(&batch).unwrap();
+    app.commit();
+    let series_bytes = table.series_bytes();
+
+    // Rows point at each other's series, at nothing, and twice at the same one. Each still gets
+    // its own series and no series is added.
+    let wrong = with_series_ids(&batch, vec![ids[1], ids[0] ^ 1, ids[1]]);
+    let samples = |table: &MemTable| {
+        assert!(table.rotate());
+        let sealed = table.next_flush().unwrap();
+        let built = sealed.build().unwrap();
+        sealed.finish();
+        let rows = decode_series(&built.batch);
+        let list = built
+            .batch
+            .column_by_name(COL_SAMPLES)
+            .unwrap()
+            .as_list::<i32>();
+        let values = list
+            .values()
+            .as_struct()
+            .column(1)
+            .as_primitive::<Float64Type>();
+        let offsets = list.value_offsets();
+        let values: Vec<Vec<f64>> = (0..rows.len())
+            .map(|row| values.values()[offsets[row] as usize..offsets[row + 1] as usize].to_vec())
+            .collect();
+        rows.into_iter().zip(values).collect::<Vec<_>>()
+    };
+    let expected = samples(&table);
+    assert_eq!(expected.len(), 3);
+
+    let mut app = table.appender();
+    app.append_chunk_batch(&wrong).unwrap();
+    app.commit();
+    assert_eq!(table.series_bytes(), series_bytes, "registered a series");
+    assert_eq!(samples(&table), expected);
+}
+
+#[test]
+fn append_chunk_batch_registers_new_rows_between_known_ones() {
+    let cfg = SchemaConfig::default();
+    let mut builder = ChunkBatchBuilder::new(cfg.clone());
+    for (i, job) in ["api", "web", "db", "cache"].into_iter().enumerate() {
+        let samples = [Sample::new(1_000, i as f64)];
+        builder.push_series("up", [("job", job)], samples).unwrap();
+    }
+    let batch = builder.finish().unwrap().batch;
+    // Rows in the order of the batch, which the builder sorts.
+    let rows = decode_series(&batch);
+    let table = MemTable::new(cfg, default_limits());
+    let register = |row: usize| {
+        let (name, labels) = &rows[row];
+        let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        table.register(name, labels).unwrap()
+    };
+    // Rows 1 and 3 are new. Row 2 comes after the first new row, so it is found while the registry
+    // is locked for writing, and its wrong `series_id` makes the lookup miss it.
+    let known = (register(0), register(2));
+    let ids = batch.column_by_name(COL_SERIES_ID).unwrap();
+    let mut ids = ids.as_primitive::<UInt64Type>().values().to_vec();
+    ids[2] ^= 1;
+    let batch = with_series_ids(&batch, ids);
+
+    let mut app = table.appender();
+    assert_eq!(app.append_chunk_batch(&batch).unwrap(), 4);
+    // The registry is not locked any more while the appender is still open.
+    assert_eq!(register(0), known.0);
+    app.commit();
+
+    let series_bytes = table.series_bytes();
+    assert_eq!((register(0), register(2)), known);
+    register(1);
+    register(3);
+    assert_eq!(
+        table.series_bytes(),
+        series_bytes,
+        "a row was not registered"
+    );
+
+    assert!(table.rotate());
+    let sealed = table.next_flush().unwrap();
+    let built = sealed.build().unwrap();
+    sealed.finish();
+    assert_eq!(decode_series(&built.batch), rows);
 }

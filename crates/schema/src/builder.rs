@@ -27,7 +27,7 @@ use arrow_schema::SchemaRef;
 use crate::labels::build_labels_column;
 use crate::pending_labels::{LabelSet, PendingLabels, sort_keep_last};
 use crate::schema::sample_item_field;
-use crate::series_id::hash_sorted_labels;
+use crate::series_id::compute_sorted_series_id;
 use crate::{
     COL_LABELS, ColumnBounds, Error, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, Result, SCHEMA_VERSION,
     SchemaConfig, hot_variant_schema, sample_struct_fields,
@@ -152,7 +152,7 @@ impl ChunkBatchBuilder {
         samples.shrink_to_fit();
 
         let series = self.labels.push(name, labels, self.config.hot_labels());
-        let series_id = hash_sorted_labels(name, self.labels.labels(series).iter());
+        let series_id = compute_sorted_series_id(name, self.labels.labels(series).iter());
 
         let total = samples.len();
         let chunk_cap = self.config.max_samples_per_chunk().unwrap_or(total);

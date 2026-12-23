@@ -15,10 +15,10 @@
 //! series slots and sample slices.
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, TimestampMillisecondType};
+use arrow_array::types::{Float64Type, TimestampMillisecondType, UInt64Type};
 use arrow_array::{Array, BinaryViewArray, RecordBatch, StringViewArray, StructArray};
 use parquet_variant::{Variant, VariantMetadata};
-use prometheus_schema::{COL_LABELS, COL_NAME, COL_SAMPLES, validate_schema};
+use prometheus_schema::{COL_LABELS, COL_NAME, COL_SAMPLES, COL_SERIES_ID, validate_schema};
 
 use crate::{Error, Result};
 
@@ -27,6 +27,9 @@ pub(crate) struct ResolvedChunk {
     pub(crate) slot: u32,
     pub(crate) len: usize,
 }
+
+/// Placeholder slot of a chunk whose series has not been found yet.
+const UNRESOLVED: u32 = u32::MAX;
 
 /// Resolved series slots and flat sample columns borrowed from a `chunk_hot_variant_v1` batch.
 pub(crate) struct ResolvedChunkBatch<'a> {
@@ -51,6 +54,7 @@ pub(crate) struct ChunkBatch<'a> {
     rows: usize,
     non_empty_rows: usize,
     names: &'a StringViewArray,
+    series_ids: &'a [u64],
     metadata: &'a BinaryViewArray,
     residual: &'a BinaryViewArray,
     typed_struct: Option<&'a StructArray>,
@@ -96,6 +100,11 @@ impl<'a> ChunkBatch<'a> {
         let labels_col = batch
             .column_by_name(COL_LABELS)
             .ok_or_else(|| Error::InvalidBatch(format!("missing `{COL_LABELS}` column")))?;
+        let series_ids: &'a [u64] = batch
+            .column_by_name(COL_SERIES_ID)
+            .ok_or_else(|| Error::InvalidBatch(format!("missing `{COL_SERIES_ID}` column")))?
+            .as_primitive::<UInt64Type>()
+            .values();
         let samples_list = batch
             .column_by_name(COL_SAMPLES)
             .ok_or_else(|| Error::InvalidBatch(format!("missing `{COL_SAMPLES}` column")))?
@@ -300,6 +309,7 @@ impl<'a> ChunkBatch<'a> {
             rows,
             non_empty_rows,
             names,
+            series_ids,
             metadata,
             residual,
             typed_struct,
@@ -315,71 +325,44 @@ impl<'a> ChunkBatch<'a> {
         self.timestamps.len()
     }
 
-    /// Registers each non-empty row's series once per chunk and returns the resolved slots and
+    /// Resolves each non-empty row's series once per chunk and returns the resolved slots and
     /// borrowed sample slices.
+    ///
+    /// First calls `lookup` with each row's `series_id`, name, and labels. The labels are in no
+    /// particular order. Then drops `lookup`, and calls `register` for the rows that it did not
+    /// find, so that `lookup` can hold a lock that `register` needs.
     pub(crate) fn resolve(
         self,
+        mut lookup: impl FnMut(u64, &str, &[(&str, &str)]) -> Option<u32>,
         mut register: impl FnMut(&str, &[(&str, &str)]) -> Result<u32>,
     ) -> Result<ResolvedChunkBatch<'a>> {
         let mut chunks = Vec::with_capacity(self.non_empty_rows);
         // Reusable scratch buffer; hot, fallback, and residual strings all borrow from `batch`
         // so no per-row allocation or copy is needed.
         let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(self.hot_cols.len());
-        let mut prev_meta: Option<(&'a [u8], VariantMetadata<'a>)> = None;
-        let mut meta_for = |row: usize| -> VariantMetadata<'a> {
-            let bytes = self.metadata.value(row);
-            if let Some((prev_bytes, ref vm)) = prev_meta
-                && prev_bytes.len() == bytes.len()
-                && (std::ptr::eq(prev_bytes.as_ptr(), bytes.as_ptr()) || prev_bytes == bytes)
-            {
-                return vm.clone();
-            }
-            let vm = VariantMetadata::new(bytes);
-            prev_meta = Some((bytes, vm.clone()));
-            vm
-        };
-
+        let mut labels = RowLabels::new(&self);
+        let mut unresolved = false;
         for row in 0..self.rows {
             let len = (self.offsets[row + 1] - self.offsets[row]) as usize;
             if len == 0 {
                 continue;
             }
-
-            pairs.clear();
-            if self.typed_struct.is_some_and(|t| !t.is_null(row)) {
-                for &(key, hot_struct, fallback, sv) in &self.hot_cols {
-                    if hot_struct.is_null(row) {
-                        continue;
-                    }
-                    if !sv.is_null(row) {
-                        pairs.push((key, sv.value(row)));
-                    } else if let Some(fb) = fallback
-                        && !fb.is_null(row)
-                    {
-                        // `ChunkBatch::open` already validated this Variant buffer and its string
-                        // type against the immutable batch, so shallow decoding cannot fail.
-                        let v = Variant::new_with_metadata(meta_for(row), fb.value(row));
-                        let val = string_value(v).expect("validated in ChunkBatch::open");
-                        pairs.push((key, val));
-                    }
-                }
-            }
-
-            if !self.residual.is_null(row) {
-                // `ChunkBatch::open` already validated this residual Variant object and all field
-                // string values against the immutable batch, so shallow decoding cannot fail.
-                if let Variant::Object(obj) =
-                    Variant::new_with_metadata(meta_for(row), self.residual.value(row))
-                {
-                    for (k, val) in obj.iter() {
-                        let str_val = string_value(val).expect("validated in ChunkBatch::open");
-                        pairs.push((k, str_val));
-                    }
-                }
-            }
-
-            let slot = register(self.names.value(row), &pairs)?;
+            labels.read(row, &mut pairs);
+            let found = lookup(self.series_ids[row], self.names.value(row), &pairs);
+            unresolved |= found.is_none();
+            let slot = found.unwrap_or(UNRESOLVED);
             chunks.push(ResolvedChunk { slot, len });
+        }
+        drop(lookup);
+
+        if unresolved {
+            let rows = (0..self.rows).filter(|&row| self.offsets[row] != self.offsets[row + 1]);
+            for (chunk, row) in chunks.iter_mut().zip(rows) {
+                if chunk.slot == UNRESOLVED {
+                    labels.read(row, &mut pairs);
+                    chunk.slot = register(self.names.value(row), &pairs)?;
+                }
+            }
         }
 
         Ok(ResolvedChunkBatch {
@@ -387,6 +370,72 @@ impl<'a> ChunkBatch<'a> {
             timestamps: self.timestamps,
             values: self.values,
         })
+    }
+}
+
+/// Reads the labels of rows that [`ChunkBatch::open`] validated.
+struct RowLabels<'b, 'a> {
+    batch: &'b ChunkBatch<'a>,
+    /// The last decoded `VariantMetadata`, because consecutive rows typically share it.
+    prev_meta: Option<(&'a [u8], VariantMetadata<'a>)>,
+}
+
+impl<'b, 'a> RowLabels<'b, 'a> {
+    fn new(batch: &'b ChunkBatch<'a>) -> Self {
+        Self {
+            batch,
+            prev_meta: None,
+        }
+    }
+
+    fn meta(&mut self, row: usize) -> VariantMetadata<'a> {
+        let bytes = self.batch.metadata.value(row);
+        if let Some((prev_bytes, ref vm)) = self.prev_meta
+            && prev_bytes.len() == bytes.len()
+            && (std::ptr::eq(prev_bytes.as_ptr(), bytes.as_ptr()) || prev_bytes == bytes)
+        {
+            return vm.clone();
+        }
+        let vm = VariantMetadata::new(bytes);
+        self.prev_meta = Some((bytes, vm.clone()));
+        vm
+    }
+
+    /// Replaces `pairs` with the hot labels of `row`, then its residual labels.
+    fn read(&mut self, row: usize, pairs: &mut Vec<(&'a str, &'a str)>) {
+        let batch = self.batch;
+        pairs.clear();
+        if batch.typed_struct.is_some_and(|t| !t.is_null(row)) {
+            for &(key, hot_struct, fallback, sv) in &batch.hot_cols {
+                if hot_struct.is_null(row) {
+                    continue;
+                }
+                if !sv.is_null(row) {
+                    pairs.push((key, sv.value(row)));
+                } else if let Some(fb) = fallback
+                    && !fb.is_null(row)
+                {
+                    // `ChunkBatch::open` already validated this Variant buffer and its string
+                    // type against the immutable batch, so shallow decoding cannot fail.
+                    let v = Variant::new_with_metadata(self.meta(row), fb.value(row));
+                    let val = string_value(v).expect("validated in ChunkBatch::open");
+                    pairs.push((key, val));
+                }
+            }
+        }
+
+        if !batch.residual.is_null(row) {
+            // `ChunkBatch::open` already validated this residual Variant object and all field
+            // string values against the immutable batch, so shallow decoding cannot fail.
+            if let Variant::Object(obj) =
+                Variant::new_with_metadata(self.meta(row), batch.residual.value(row))
+            {
+                for (k, val) in obj.iter() {
+                    let str_val = string_value(val).expect("validated in ChunkBatch::open");
+                    pairs.push((k, str_val));
+                }
+            }
+        }
     }
 }
 

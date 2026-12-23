@@ -26,12 +26,14 @@ mod meta;
 mod pending_labels;
 mod schema;
 mod series_id;
+mod sink;
 mod stale;
 
 pub use builder::{ChunkBatchBuilder, PromBatch, Sample};
 pub use columns::{SeriesBatchBuilder, SortedSeries};
 pub use config::{DEFAULT_HOT_LABELS, SchemaConfig};
 pub use meta::{ColumnBounds, FileMeta};
+pub use pending_labels::sort_keep_last;
 pub use schema::{
     ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS,
     COL_NAME, COL_SAMPLES, COL_SERIES_ID, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS,
@@ -39,7 +41,8 @@ pub use schema::{
     hot_variant_schema, sample_struct_fields, samples_list_field, timestamp_ms_type,
     validate_schema,
 };
-pub use series_id::compute_series_id;
+pub use series_id::{compute_series_id, compute_sorted_series_id};
+pub use sink::SeriesSink;
 pub use stale::{STALE_NAN, STALE_NAN_BITS, is_stale_nan};
 
 use thiserror::Error;

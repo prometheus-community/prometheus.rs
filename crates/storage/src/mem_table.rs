@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Rw
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
-use prometheus_schema::{PromBatch, Sample, SchemaConfig, SeriesBatchBuilder};
+use prometheus_schema::{PromBatch, Sample, SchemaConfig, SeriesBatchBuilder, SeriesSink};
 
 use crate::batch::BatchLayout;
 use crate::budget::Budget;
@@ -564,12 +564,19 @@ impl Appender<'_> {
     /// many samples were staged.
     ///
     /// Validates the schema, sample offsets, and every non-empty row's `Variant` labels before
-    /// reserving sample capacity, then registers each non-empty row's series once (reading shredded
+    /// reserving sample capacity, then resolves each non-empty row's series once (reading shredded
     /// hot labels directly from `Utf8View` and residual labels from `Variant`) and copies sample
     /// slices into staged segments. Fails like [`append`](Self::append) and
     /// [`MemTable::register`], or with [`Error::Schema`] / [`Error::InvalidBatch`], staging either
     /// all samples or none. Series are only registered once the batch is validated and there is
     /// room for all samples, but stay registered if a later registration fails.
+    ///
+    /// Rows of registered series are found by their `series_id` and compared label by label, which
+    /// needs no allocation and no hashing. The batch's `series_id` is not trusted otherwise: rows
+    /// that this does not find, such as new series or rows whose `series_id` does not match their
+    /// labels, are registered like in [`MemTable::register`], which hashes the labels and detects
+    /// collisions. They are all registered under one write lock on the registry, so other writers
+    /// wait for all of them rather than between rows.
     pub fn append_chunk_batch(&mut self, batch: &RecordBatch) -> Result<usize> {
         let Some(chunks) = ChunkBatch::open(batch)? else {
             return Ok(0);
@@ -577,12 +584,28 @@ impl Appender<'_> {
         // Reserve memory before registering, so that rejected batches do not leave series behind.
         let segments = self.allocate(chunks.num_samples())?;
         let table = self.table;
-        let resolved = chunks.resolve(|name, labels| {
-            // This reference needs no check: while this appender runs, the slot is not freed.
-            table
-                .register(name, labels.iter().copied())
-                .map(|series| series.index)
-        })?;
+        let registry = table.registry();
+        let now_ms = table.now_ms();
+        let resolved = chunks.resolve(
+            // Holds the read lock until `resolve` drops it, before registering any series.
+            move |series_id, name, labels| {
+                let found = registry.get_by_id(series_id, name, labels, now_ms);
+                found.map(|(index, _)| index)
+            },
+            // Takes the write lock at the first row that `lookup` did not find, and holds it until
+            // `resolve` returns. Locking once per row would wait each time for the read locks that
+            // other appenders hold through their whole `lookup` pass.
+            {
+                let mut registry = None;
+                move |name, labels| {
+                    let labels = CanonicalLabels::new(name, labels.iter().copied())?;
+                    let registry = registry.get_or_insert_with(|| table.registry_mut());
+                    // This index needs no check: while this appender runs, the slot is not freed.
+                    let (index, _) = registry.get_or_insert(&labels, now_ms)?;
+                    Ok(index)
+                }
+            },
+        )?;
         self.stage(
             segments,
             resolved
@@ -677,6 +700,33 @@ impl Appender<'_> {
 
     /// Discards all staged samples. Same as dropping the appender.
     pub fn rollback(self) {}
+}
+
+/// [`register`](SeriesSink::register) is [`MemTable::register`], and
+/// [`append_columns`](SeriesSink::append_columns) is [`Appender::append_columns`], so that decoders
+/// such as `prometheus-ingest`'s `Rw2Decoder` can write to a [`MemTable`] without building a batch.
+///
+/// As with those methods, series stay registered if staging their samples fails afterwards.
+impl SeriesSink for Appender<'_> {
+    type SeriesRef = SeriesRef;
+    type Error = Error;
+
+    fn register<'a>(
+        &mut self,
+        name: &str,
+        labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<SeriesRef> {
+        self.table.register(name, labels)
+    }
+
+    fn append_columns(
+        &mut self,
+        series: &[SeriesRef],
+        timestamps_ms: &[i64],
+        values: &[f64],
+    ) -> Result<()> {
+        Appender::append_columns(self, series, timestamps_ms, values)
+    }
 }
 
 impl Drop for Appender<'_> {
@@ -1092,6 +1142,75 @@ mod tests {
     }
 
     #[test]
+    fn chunk_batches_never_lose_or_misattribute_samples_during_eviction() {
+        const WRITERS: usize = 4;
+        const ROUNDS: usize = 1000;
+        const SERIES: usize = 40;
+        let table = table(Limits {
+            max_table_samples: SEGMENT_LEN,
+            ..EVICT_AT_ONCE
+        });
+        let names: Vec<String> = (0..SERIES).map(|i| format!("m{i:02}")).collect();
+        let check = |rows: Vec<Row>| {
+            let mut count = 0;
+            for (name, samples) in rows {
+                for (_, value) in samples {
+                    assert_eq!(name, names[value as usize]);
+                    count += 1;
+                }
+            }
+            count
+        };
+        let done = &AtomicBool::new(false);
+        let flushed = thread::scope(|scope| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|writer| {
+                    let (table, names) = (&table, &names);
+                    scope.spawn(move || {
+                        for round in 0..ROUNDS {
+                            // Rows of registered, evicted, and reused slots, found by `series_id`
+                            // or registered again.
+                            let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+                            for i in 0..3 {
+                                let series = (round / 50 * 7 + writer + i) % SERIES;
+                                let ts = (round * WRITERS + writer) as i64;
+                                let sample = Sample::new(ts, series as f64);
+                                builder
+                                    .push_series(&names[series], [("job", "api")], [sample])
+                                    .unwrap();
+                            }
+                            let batch = builder.finish().unwrap();
+                            let mut appender = table.appender();
+                            assert_eq!(appender.append_chunk_batch(&batch.batch).unwrap(), 3);
+                            appender.commit();
+                        }
+                    })
+                })
+                .collect();
+            let flushers: Vec<_> = (0..2)
+                .map(|_| {
+                    let (table, check) = (&table, &check);
+                    scope.spawn(move || {
+                        let mut flushed = 0;
+                        while !done.load(Ordering::Relaxed) {
+                            flushed += flush_all(table).into_iter().map(check).sum::<usize>();
+                        }
+                        flushed
+                    })
+                })
+                .collect();
+            writers.into_iter().for_each(|w| w.join().unwrap());
+            done.store(true, Ordering::Relaxed);
+            flushers
+                .into_iter()
+                .map(|f| f.join().unwrap())
+                .sum::<usize>()
+        });
+        let rest: usize = flush_all(&table).into_iter().map(check).sum();
+        assert_eq!(flushed + rest, WRITERS * ROUNDS * 3);
+    }
+
+    #[test]
     fn columns_and_batches_are_staged_completely_or_not_at_all() {
         let table = table(Limits {
             max_sample_bytes: 3 * SEGMENT_BYTES,
@@ -1138,6 +1257,27 @@ mod tests {
         appender.commit();
         let flushed = flush_all(&table);
         assert_eq!(flushed, [[row("m", &[(7, 1.5)]), row("m", &[(8, 2.5)])]]);
+    }
+
+    #[test]
+    fn appenders_are_series_sinks() {
+        let table = table(LIMITS);
+        let mut appender = table.appender();
+        let a =
+            SeriesSink::register(&mut appender, "up", [("job", "api"), ("instance", "a")]).unwrap();
+        let b =
+            SeriesSink::register(&mut appender, "up", [("instance", "a"), ("job", "api")]).unwrap();
+        assert_eq!(a, b);
+        SeriesSink::append_columns(&mut appender, &[a, b, a], &[2, 1, 1], &[2.0, 1.0, 1.5])
+            .unwrap();
+        let stale = SeriesRef { state: 2, ..a };
+        assert!(matches!(
+            SeriesSink::append_columns(&mut appender, &[stale], &[3], &[3.0]),
+            Err(Error::UnknownSeries)
+        ));
+        appender.commit();
+        // The later of two samples with the same timestamp wins.
+        assert_eq!(flush_all(&table), [[row("up", &[(1, 1.5), (2, 2.0)])]]);
     }
 
     #[test]

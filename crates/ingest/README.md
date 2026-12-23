@@ -4,6 +4,8 @@ Direct-to-Arrow ingestion decoders for Prometheus.rs.
 
 Decodes wire metric payloads (Remote Write `2.0-rc.7`, and OTAP in #21) directly into canonical `prometheus-schema` (`chunk_hot_variant_v1`) Apache Arrow `RecordBatch`es without depending on `distributed/`, `vortex`, `datafusion`, or cloud object-store SDKs.
 
+The `decode_*_series` methods of `Rw2Decoder` return the validated request instead, which writes series and samples to any `prometheus_schema::SeriesSink`, such as a `prometheus-storage` `Appender`, without building a batch.
+
 ## Remote Write 2.0 version
 
 `Rw2Decoder` targets [Prometheus Remote-Write `2.0-rc.7`](https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/) (experimental, [`prometheus/docs@6d452728`](https://github.com/prometheus/docs/blob/6d4527289f73d3d94e9e4807589b481cb2155f92/docs/specs/prw/remote_write_spec_2_0.md)):

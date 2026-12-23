@@ -11,8 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Benchmarks for `MemTable`: registering series, appending and committing samples, and building
-//! batches.
+//! Benchmarks for `MemTable`: registering series, appending and committing samples, decoding Remote
+//! Write 2.0 requests into it, and building batches.
 //!
 //! Recommended CLI invocation:
 //! ```sh
@@ -30,6 +30,7 @@ use arrow_array::{
     TimestampMillisecondArray,
 };
 use benchfmt::{ProcessAlloc, Suite};
+use prometheus_ingest::Rw2Decoder;
 use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
 use prometheus_storage::{BatchLayout, Limits, MemTable, MetricName, SeriesRef};
 
@@ -158,6 +159,58 @@ fn chunk_batch(series: &[Series], samples_per_series: usize) -> RecordBatch {
     builder.finish().expect("build chunk batch").batch
 }
 
+fn varint(buf: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        buf.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    buf.push(v as u8);
+}
+
+fn len_field(buf: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+    varint(buf, (field << 3) | 2);
+    varint(buf, bytes.len() as u64);
+    buf.extend_from_slice(bytes);
+}
+
+/// Uncompressed Remote Write 2.0 request with one sample for each of `series`.
+fn rw2_request(series: &[Series]) -> Vec<u8> {
+    let mut symbols: Vec<&str> = vec![""];
+    let mut index = std::collections::HashMap::from([("", 0u64)]);
+    let mut timeseries = Vec::new();
+    for s in series {
+        let mut refs = Vec::new();
+        let labels = s.labels.iter().map(|(k, v)| (*k, v.as_str()));
+        for (key, value) in std::iter::once(("__name__", s.name.as_str())).chain(labels) {
+            for symbol in [key, value] {
+                let next = symbols.len() as u64;
+                let symbol_ref = *index.entry(symbol).or_insert_with(|| {
+                    symbols.push(symbol);
+                    next
+                });
+                varint(&mut refs, symbol_ref);
+            }
+        }
+        let mut sample = Vec::new();
+        varint(&mut sample, (1 << 3) | 1);
+        sample.extend_from_slice(&1.0f64.to_bits().to_le_bytes());
+        varint(&mut sample, 2 << 3);
+        varint(&mut sample, 1_760_000_000_000);
+        let mut entry = Vec::new();
+        len_field(&mut entry, 1, &refs);
+        len_field(&mut entry, 2, &sample);
+        timeseries.push(entry);
+    }
+    let mut raw = Vec::new();
+    for symbol in symbols {
+        len_field(&mut raw, 4, symbol.as_bytes());
+    }
+    for entry in &timeseries {
+        len_field(&mut raw, 5, entry);
+    }
+    raw
+}
+
 fn main() {
     let series = series_fixture();
     let series = series.as_slice();
@@ -282,6 +335,42 @@ fn main() {
                 }
             },
         );
+    }
+
+    // One op is decoding a Remote Write 2.0 request of 2k registered series and staging it, through
+    // a `PromBatch` or straight from the decoder.
+    let request = rw2_request(&series[..2_000]);
+    for path in ["prom_batch", "direct"] {
+        let request = request.clone();
+        suite = suite.bench(format!("AppendRw2/series=2k/path={path}"), move |b| {
+            let table = new_table();
+            let mut decoder = Rw2Decoder::default();
+            let mut append = |commit: bool| {
+                let mut appender = table.appender();
+                if path == "direct" {
+                    let decoded = decoder.decode_protobuf_series(&request).unwrap();
+                    decoded.write_to(&mut appender).expect("write series");
+                } else {
+                    let (batch, _) = decoder.decode_protobuf(&request).unwrap();
+                    appender
+                        .append_chunk_batch(&batch.batch)
+                        .expect("append chunk batch");
+                }
+                if commit {
+                    appender.commit();
+                } else {
+                    appender.rollback();
+                }
+            };
+            // Register the series and warm the decoder.
+            append(true);
+            b.report_allocs();
+            b.set_bytes(request.len() as u64);
+            b.reset_timer();
+            while b.keep_running() {
+                append(false);
+            }
+        });
     }
 
     for per_series in [1, 10] {
