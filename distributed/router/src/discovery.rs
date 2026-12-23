@@ -63,6 +63,11 @@ impl PeerDiscovery for StaticDiscovery {
 /// Resolves `host:port` periodically in a background task and constructs `http://<ip>:<port>`
 /// Arrow Flight peer endpoints keyed by IP string, retaining the last good peer snapshot across
 /// transient DNS errors.
+///
+/// Because `lookup_host` returns only IP addresses (avoiding extra SRV/PTR DNS resolver
+/// dependencies in the MVP), each peer's HRW [`Peer::id`] is its resolved IP. Recreating a pod
+/// assigns a new IP and remaps series across peers. When zero remapping across StatefulSet pod
+/// restarts is required, use [`StaticDiscovery`] with stable per-pod DNS names instead.
 #[derive(Debug)]
 pub struct DnsDiscovery {
     target: String,

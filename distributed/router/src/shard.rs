@@ -39,7 +39,9 @@ use crate::RouterError;
 /// Addressable `prom-ingester` peer participating in the consistent-hash ring.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Peer {
-    /// Stable peer identity hashed into HRW scores (for example pod ordinal, IP, or endpoint URL).
+    /// Stable peer identity hashed into HRW scores (for example pod ordinal, StatefulSet DNS name,
+    /// or endpoint URL). Changing a peer's `id` remaps HRW keys as if the old peer left and a new
+    /// peer joined.
     pub id: String,
     /// Arrow Flight endpoint URI (for example `"http://10.0.0.1:9095"`).
     pub endpoint: String,
