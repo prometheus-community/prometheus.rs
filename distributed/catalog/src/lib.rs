@@ -19,10 +19,15 @@
 //! tailing, without requiring an external database or standalone catalog service for MVP.
 
 mod object_store_catalog;
+mod view;
 
 pub use object_store_catalog::{
     DEFAULT_CATALOG_PREFIX, DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_COMMIT_RETRIES,
     ObjectStoreCatalogConfig, ObjectStoreCatalogReader, ObjectStoreCatalogWriter,
+};
+pub use view::{
+    CatalogObservation, CatalogRefreshConfig, CatalogView, DEFAULT_PREWARM_CONCURRENCY,
+    run_catalog_refresh,
 };
 
 use async_trait::async_trait;
@@ -319,6 +324,8 @@ pub(crate) fn validate_prune_query(query: &PruneQuery) -> Result<bool> {
 ///
 /// Authoritative readers such as [`ObjectStoreCatalogReader`] synchronize to the latest committed
 /// state before returning and should be used by `prom-compactor` planning and garbage collection.
+/// Bounded-staleness query paths (such as `prom-querier` and `prom-ruler`) should wrap the reader
+/// in [`CatalogView`].
 #[async_trait]
 pub trait CatalogReader: Send + Sync {
     /// Returns active file descriptors overlapping `query`.

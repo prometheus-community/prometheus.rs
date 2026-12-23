@@ -16,25 +16,27 @@
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::stream::BoxStream;
+use futures_util::stream::{self, BoxStream};
 use futures_util::{StreamExt, future};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use prometheus_catalog::{
-    CatalogError, CatalogReader, CatalogWriter, CommitRequest, CompactionCommit, FileDescriptor,
-    ObjectStoreCatalogConfig, ObjectStoreCatalogReader, ObjectStoreCatalogWriter, PruneQuery,
-    Resolution,
+    CatalogError, CatalogReader, CatalogRefreshConfig, CatalogView, CatalogWriter, CommitRequest,
+    CompactionCommit, FileDescriptor, ObjectStoreCatalogConfig, ObjectStoreCatalogReader,
+    ObjectStoreCatalogWriter, PruneQuery, Resolution, run_catalog_refresh,
 };
 use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
+use tokio::sync::{Notify, watch};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -539,6 +541,32 @@ async fn compaction_rejects_mixed_tenant_or_resolution() {
     assert_eq!(reader.retired_files().await.unwrap().len(), 0);
 }
 
+#[derive(Debug)]
+struct Gate {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl Gate {
+    fn new() -> (Self, Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        (
+            Self {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+            entered,
+            release,
+        )
+    }
+
+    async fn wait(self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+}
+
 #[derive(Default, Debug)]
 struct Faults {
     /// When true, `PutMode::Create` writes to `.commit.json` persist to `inner` and then return
@@ -550,6 +578,16 @@ struct Faults {
     hidden_list_calls: Option<usize>,
     /// Optional path prefix for which `put_opts` fails with a generic store error.
     fail_put_prefix: Option<String>,
+    /// When true, every `list` / `list_with_offset` yields a generic store error.
+    fail_list: bool,
+    /// One-shot gate pausing the next `list` / `list_with_offset` before listing `inner`.
+    gate_list_once: Option<Gate>,
+    /// One-shot gate pausing the next `list` / `list_with_offset` after capturing `inner` items.
+    capture_then_gate_list_once: Option<Gate>,
+    /// One-shot gate pausing the next `put_opts` for an exact object path before writing.
+    gate_put_path_once: Option<(String, Gate)>,
+    /// One-shot gate pausing the next `get_opts` matching a prefix before reading.
+    gate_get_prefix_once: Option<(String, Gate)>,
 }
 
 #[derive(Debug)]
@@ -557,6 +595,8 @@ struct FaultStore {
     inner: Arc<dyn ObjectStore>,
     faults: Mutex<Faults>,
     commit_get_calls: AtomicU64,
+    list_calls: AtomicUsize,
+    range_gets: Mutex<Vec<(String, Option<GetRange>)>>,
 }
 
 impl FaultStore {
@@ -565,6 +605,8 @@ impl FaultStore {
             inner,
             faults: Mutex::new(faults),
             commit_get_calls: AtomicU64::new(0),
+            list_calls: AtomicUsize::new(0),
+            range_gets: Mutex::new(Vec::new()),
         }
     }
 
@@ -579,6 +621,76 @@ impl FaultStore {
             *rem -= 1;
         }
         Some(path)
+    }
+
+    fn take_put_gate(&self, path: &ObjectPath) -> Option<Gate> {
+        let mut f = self.faults.lock().unwrap();
+        let matches = f
+            .gate_put_path_once
+            .as_ref()
+            .is_some_and(|(p, _)| p.as_str() == path.as_ref());
+        matches
+            .then(|| f.gate_put_path_once.take().map(|(_, g)| g))
+            .flatten()
+    }
+
+    fn take_get_gate(&self, path: &ObjectPath) -> Option<Gate> {
+        let mut f = self.faults.lock().unwrap();
+        let matches = f
+            .gate_get_prefix_once
+            .as_ref()
+            .is_some_and(|(p, _)| path.as_ref().starts_with(p.as_str()));
+        matches
+            .then(|| f.gate_get_prefix_once.take().map(|(_, g)| g))
+            .flatten()
+    }
+
+    fn wrap_list(
+        &self,
+        make_stream: impl FnOnce(
+            &dyn ObjectStore,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>>
+        + Send
+        + 'static,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        let hidden = self.take_hidden_path();
+        let (fail_list, gate_before, gate_after) = {
+            let mut f = self.faults.lock().unwrap();
+            (
+                f.fail_list,
+                f.gate_list_once.take(),
+                f.capture_then_gate_list_once.take(),
+            )
+        };
+        let inner = Arc::clone(&self.inner);
+        stream::once(async move {
+            if let Some(gate) = gate_before {
+                gate.wait().await;
+            }
+            if fail_list {
+                return vec![Err(object_store::Error::Generic {
+                    store: "FaultStore",
+                    source: Box::new(std::io::Error::other("injected list failure")),
+                })];
+            }
+            let items: Vec<_> = make_stream(inner.as_ref())
+                .filter(move |item| {
+                    let keep = match (item, &hidden) {
+                        (Ok(meta), Some(h)) => meta.location.as_ref() != h.as_str(),
+                        _ => true,
+                    };
+                    future::ready(keep)
+                })
+                .collect()
+                .await;
+            if let Some(gate) = gate_after {
+                gate.wait().await;
+            }
+            items
+        })
+        .flat_map(stream::iter)
+        .boxed()
     }
 }
 
@@ -596,6 +708,9 @@ impl ObjectStore for FaultStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if let Some(gate) = self.take_put_gate(location) {
+            gate.wait().await;
+        }
         let (fail_put, fake_exists) = {
             let f = self.faults.lock().unwrap();
             let fail = f
@@ -642,8 +757,17 @@ impl ObjectStore for FaultStore {
         location: &ObjectPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        if let Some(gate) = self.take_get_gate(location) {
+            gate.wait().await;
+        }
         if location.as_ref().ends_with(".commit.json") {
             self.commit_get_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        if options.range.is_some() {
+            self.range_gets
+                .lock()
+                .unwrap()
+                .push((location.as_ref().to_owned(), options.range.clone()));
         }
         self.inner.get_opts(location, options).await
     }
@@ -659,17 +783,8 @@ impl ObjectStore for FaultStore {
         &self,
         prefix: Option<&ObjectPath>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let hidden = self.take_hidden_path();
-        self.inner
-            .list(prefix)
-            .filter(move |item| {
-                let keep = match (item, &hidden) {
-                    (Ok(meta), Some(h)) => meta.location.as_ref() != h.as_str(),
-                    _ => true,
-                };
-                future::ready(keep)
-            })
-            .boxed()
+        let prefix = prefix.cloned();
+        self.wrap_list(move |store| store.list(prefix.as_ref()))
     }
 
     fn list_with_offset(
@@ -677,17 +792,9 @@ impl ObjectStore for FaultStore {
         prefix: Option<&ObjectPath>,
         offset: &ObjectPath,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let hidden = self.take_hidden_path();
-        self.inner
-            .list_with_offset(prefix, offset)
-            .filter(move |item| {
-                let keep = match (item, &hidden) {
-                    (Ok(meta), Some(h)) => meta.location.as_ref() != h.as_str(),
-                    _ => true,
-                };
-                future::ready(keep)
-            })
-            .boxed()
+        let prefix = prefix.cloned();
+        let offset = offset.clone();
+        self.wrap_list(move |store| store.list_with_offset(prefix.as_ref(), &offset))
     }
 
     async fn list_with_delimiter(
@@ -1036,4 +1143,673 @@ async fn register_l0_skips_checkpoints_and_compaction_checkpoints_on_version_del
             .is_ok()
     );
     assert_eq!(ingester_store.commit_get_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn catalog_view_serves_cached_snapshot_within_max_staleness_and_refreshes_after() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f1",
+            "t1",
+            0,
+            100,
+            200,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let reader =
+        ObjectStoreCatalogReader::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap();
+    let view = CatalogView::new(reader, Duration::from_millis(80));
+    assert!(view.current().is_none());
+
+    // First read lazily loads version 1.
+    let active = view
+        .prune_files(&PruneQuery::new("t1", 0, 1_000))
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].file_id, "f1");
+    assert_eq!(view.current().unwrap().version(), 1);
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 1);
+
+    // Compact to version 2; reads within `max_staleness` serve version 1 with zero extra listings.
+    writer
+        .commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec!["f1".to_owned()],
+            new_outputs: vec![descriptor("l1", "t1", 1, 100, 200, &["up"])],
+            retired_at_ms: 5_000,
+        }))
+        .await
+        .unwrap();
+
+    faulty.list_calls.store(0, Ordering::SeqCst);
+    for _ in 0..5 {
+        let active = view
+            .prune_files(&PruneQuery::new("t1", 0, 1_000))
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].file_id, "f1");
+        assert!(view.retired_files().await.unwrap().is_empty());
+    }
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 0);
+
+    // Waiting past `max_staleness` triggers a single refresh on the next read.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let active = view
+        .prune_files(&PruneQuery::new("t1", 0, 1_000))
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].file_id, "l1");
+    assert_eq!(view.retired_files().await.unwrap().len(), 1);
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn catalog_view_concurrent_refreshes_coalesce_into_one_listing() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f1",
+            "t1",
+            0,
+            100,
+            200,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let reader =
+        ObjectStoreCatalogReader::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap();
+    let view = Arc::new(CatalogView::new(reader, Duration::from_secs(30)));
+    assert_eq!(view.refresh().await.unwrap().version(), 1);
+
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f2",
+            "t1",
+            0,
+            200,
+            300,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+
+    let (gate, entered, release) = Gate::new();
+    faulty.faults.lock().unwrap().gate_list_once = Some(gate);
+    faulty.list_calls.store(0, Ordering::SeqCst);
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let v = Arc::clone(&view);
+        handles.push(tokio::spawn(async move { v.refresh().await }));
+    }
+
+    entered.notified().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 1);
+
+    release.notify_one();
+    for h in handles {
+        assert_eq!(h.await.unwrap().unwrap().version(), 2);
+    }
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn catalog_view_cancelled_and_failed_refreshes_release_leadership() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f1",
+            "t1",
+            0,
+            100,
+            200,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let reader =
+        ObjectStoreCatalogReader::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap();
+    let view = Arc::new(CatalogView::new(reader, Duration::from_secs(30)));
+    assert_eq!(view.refresh().await.unwrap().version(), 1);
+
+    // Cancelled leader hands off cleanly to the waiting caller.
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f2",
+            "t1",
+            0,
+            200,
+            300,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+    let (gate, entered, _release) = Gate::new();
+    faulty.faults.lock().unwrap().gate_list_once = Some(gate);
+
+    let r1 = {
+        let v = Arc::clone(&view);
+        tokio::spawn(async move { v.refresh().await })
+    };
+    entered.notified().await;
+    let r2 = {
+        let v = Arc::clone(&view);
+        tokio::spawn(async move { v.refresh().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    r1.abort();
+    assert_eq!(r2.await.unwrap().unwrap().version(), 2);
+
+    // Failed leader hands off cleanly without leaving `generation` bumped.
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f3",
+            "t1",
+            0,
+            300,
+            400,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f4",
+            "t1",
+            0,
+            400,
+            500,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+    let (gate, entered, release) = Gate::new();
+    {
+        let mut f = faulty.faults.lock().unwrap();
+        f.hidden_list_path = Some("v1/catalog/commits/00000000000000000003.commit.json".to_owned());
+        f.hidden_list_calls = Some(2);
+        f.gate_list_once = Some(gate);
+    }
+
+    let leader = {
+        let v = Arc::clone(&view);
+        tokio::spawn(async move { v.refresh().await })
+    };
+    entered.notified().await;
+    let waiter = {
+        let v = Arc::clone(&view);
+        tokio::spawn(async move { v.refresh().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    release.notify_one();
+
+    let err = leader.await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CatalogError::MissingCommit {
+                expected: 3,
+                found: 4
+            }
+        ),
+        "expected MissingCommit(3, 4), got {err:?}"
+    );
+    assert_eq!(waiter.await.unwrap().unwrap().version(), 4);
+}
+
+#[tokio::test]
+async fn catalog_view_reads_do_not_block_during_in_flight_refresh() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f1",
+            "t1",
+            0,
+            100,
+            200,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let reader =
+        ObjectStoreCatalogReader::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap();
+    let view = Arc::new(CatalogView::new(reader, Duration::from_secs(60)));
+    assert_eq!(view.refresh().await.unwrap().version(), 1);
+
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f2",
+            "t1",
+            0,
+            200,
+            300,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+
+    let (gate, entered, release) = Gate::new();
+    faulty.faults.lock().unwrap().gate_list_once = Some(gate);
+
+    let refresh_task = {
+        let v = Arc::clone(&view);
+        tokio::spawn(async move { v.refresh().await })
+    };
+    entered.notified().await;
+
+    let cached = tokio::time::timeout(
+        Duration::from_secs(1),
+        view.prune_files(&PruneQuery::new("t1", 0, 1_000)),
+    )
+    .await
+    .expect("prune_files must not wait on in-flight refresh I/O")
+    .unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].file_id, "f1");
+
+    release.notify_one();
+    assert_eq!(refresh_task.await.unwrap().unwrap().version(), 2);
+    assert_eq!(
+        view.prune_files(&PruneQuery::new("t1", 0, 1_000))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn catalog_view_publish_is_forward_only() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), fast_config(10)).unwrap();
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f1",
+            "t1",
+            0,
+            100,
+            200,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+
+    let reader = ObjectStoreCatalogReader::new(Arc::clone(&store), fast_config(10)).unwrap();
+    let view = CatalogView::new(reader, Duration::from_secs(30));
+
+    let older_v1 = view.observe().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let newer_v1 = view.refresh().await.unwrap();
+    assert_eq!(newer_v1.version(), 1);
+    assert!(!view.publish(older_v1.clone()));
+    assert_eq!(
+        view.current().unwrap().fetched_at(),
+        newer_v1.fetched_at(),
+        "older timestamp at same version must not overwrite newer observation"
+    );
+
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f2",
+            "t1",
+            0,
+            200,
+            300,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let v2 = view.observe().await.unwrap();
+    assert_eq!(v2.version(), 2);
+    assert!(view.publish(v2));
+    assert!(!view.publish(newer_v1));
+    assert_eq!(view.current().unwrap().version(), 2);
+}
+
+#[tokio::test]
+async fn compaction_retry_is_isolated_from_stale_catalog_view_refresh() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let external = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    external
+        .commit(CommitRequest::RegisterL0(vec![
+            descriptor("a", "t1", 0, 100, 200, &["up"]),
+            descriptor("b", "t1", 0, 200, 300, &["up"]),
+            descriptor("c", "t1", 0, 300, 400, &["cpu"]),
+            descriptor("d", "t1", 0, 400, 500, &["cpu"]),
+        ]))
+        .await
+        .unwrap();
+
+    let view_store = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let view = Arc::new(CatalogView::new(
+        ObjectStoreCatalogReader::new(
+            Arc::clone(&view_store) as Arc<dyn ObjectStore>,
+            fast_config(10),
+        )
+        .unwrap(),
+        Duration::from_secs(30),
+    ));
+    assert_eq!(view.refresh().await.unwrap().version(), 1);
+
+    let writer_store = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    // Allow only 2 attempts (initial try + 1 retry) so a stale retry would hit RetriesExhausted.
+    let mut cfg = fast_config(10);
+    cfg.max_commit_retries = 2;
+    let writer = Arc::new(
+        ObjectStoreCatalogWriter::new(Arc::clone(&writer_store) as Arc<dyn ObjectStore>, cfg)
+            .unwrap(),
+    );
+
+    let (put_gate, put_entered, put_release) = Gate::new();
+    writer_store.faults.lock().unwrap().gate_put_path_once = Some((
+        "v1/catalog/commits/00000000000000000002.commit.json".to_owned(),
+        put_gate,
+    ));
+
+    let compact_task = {
+        let w = Arc::clone(&writer);
+        tokio::spawn(async move {
+            w.commit(CommitRequest::Compact(CompactionCommit {
+                expected_active_inputs: vec!["a".to_owned(), "b".to_owned()],
+                new_outputs: vec![descriptor("l1-ab", "t1", 1, 100, 300, &["up"])],
+                retired_at_ms: 5_000,
+            }))
+            .await
+        })
+    };
+    put_entered.notified().await;
+
+    // Pause a `CatalogView` refresh on a stale listing of version 1.
+    let (list_gate, list_entered, list_release) = Gate::new();
+    view_store
+        .faults
+        .lock()
+        .unwrap()
+        .capture_then_gate_list_once = Some(list_gate);
+    let stale_refresh = {
+        let v = Arc::clone(&view);
+        tokio::spawn(async move { v.refresh().await })
+    };
+    list_entered.notified().await;
+
+    // Land a disjoint compaction at version 2 after the stale listing ran.
+    assert_eq!(
+        external
+            .commit(CommitRequest::Compact(CompactionCommit {
+                expected_active_inputs: vec!["c".to_owned(), "d".to_owned()],
+                new_outputs: vec![descriptor("l1-cd", "t1", 1, 300, 500, &["cpu"])],
+                retired_at_ms: 5_000,
+            }))
+            .await
+            .unwrap(),
+        2
+    );
+
+    // Writer retries and commits version 3 without waiting on or reusing the stale view refresh.
+    put_release.notify_one();
+    assert_eq!(compact_task.await.unwrap().unwrap(), 3);
+
+    list_release.notify_one();
+    assert_eq!(stale_refresh.await.unwrap().unwrap().version(), 1);
+}
+
+#[tokio::test]
+async fn run_catalog_refresh_prewarms_added_tails_and_publishes() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();
+
+    let mut f1 = descriptor("f1", "t1", 0, 100, 200, &["up"]);
+    f1.size_bytes = 100;
+    let mut f2 = descriptor("f2", "t1", 0, 200, 300, &["up"]);
+    f2.size_bytes = 100;
+    let mut f3 = descriptor("f3", "t1", 0, 300, 400, &["up"]);
+    f3.size_bytes = 16;
+
+    for f in [&f1, &f2, &f3] {
+        inner
+            .put(
+                &ObjectPath::from(f.path.as_str()),
+                PutPayload::from(vec![0u8; f.size_bytes as usize]),
+            )
+            .await
+            .unwrap();
+    }
+
+    writer
+        .commit(CommitRequest::RegisterL0(vec![f1]))
+        .await
+        .unwrap();
+
+    let reader = ObjectStoreCatalogReader::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    let view = Arc::new(CatalogView::new(reader, Duration::from_millis(200)));
+    assert_eq!(view.refresh().await.unwrap().version(), 1);
+
+    let prewarm_store = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let (get_gate, get_entered, get_release) = Gate::new();
+    prewarm_store.faults.lock().unwrap().gate_get_prefix_once =
+        Some(("v1/data/".to_owned(), get_gate));
+
+    writer
+        .commit(CommitRequest::RegisterL0(vec![f2.clone(), f3.clone()]))
+        .await
+        .unwrap();
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let task = tokio::spawn(run_catalog_refresh(
+        Arc::clone(&view),
+        CatalogRefreshConfig {
+            interval: Some(Duration::from_millis(20)),
+            prewarm_store: Some(Arc::clone(&prewarm_store) as Arc<dyn ObjectStore>),
+            prewarm_tail_bytes: 32,
+            prewarm_concurrency: 2,
+            max_prewarm_files: None,
+            prewarm_timeout: Some(Duration::from_secs(2)),
+        },
+        cancel_rx,
+    ));
+
+    // While prewarming is in flight, `view` remains on version 1.
+    get_entered.notified().await;
+    assert_eq!(view.current().unwrap().version(), 1);
+
+    get_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if view.current().is_some_and(|o| o.version() == 2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("refresh loop should publish version 2 after prewarming");
+
+    cancel_tx.send(true).unwrap();
+    task.await.unwrap();
+
+    // Only newly added `f2` (68..100) and `f3` (0..16, clamped) were fetched; `f1` was skipped.
+    let mut gets = prewarm_store.range_gets.lock().unwrap().clone();
+    gets.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        gets,
+        vec![
+            (f2.path, Some(GetRange::Bounded(68..100))),
+            (f3.path, Some(GetRange::Bounded(0..16))),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();
+
+    let files = vec![
+        descriptor("f1", "t1", 0, 100, 200, &["up"]),
+        descriptor("f2", "t1", 0, 200, 300, &["up"]),
+        descriptor("f3", "t1", 0, 300, 400, &["up"]),
+    ];
+    for f in &files {
+        inner
+            .put(
+                &ObjectPath::from(f.path.as_str()),
+                PutPayload::from(vec![0u8; f.size_bytes as usize]),
+            )
+            .await
+            .unwrap();
+    }
+    writer
+        .commit(CommitRequest::RegisterL0(files))
+        .await
+        .unwrap();
+
+    let prewarm_store = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let (get_gate, _get_entered, _get_release) = Gate::new();
+    prewarm_store.faults.lock().unwrap().gate_get_prefix_once =
+        Some(("v1/data/".to_owned(), get_gate));
+
+    let reader = ObjectStoreCatalogReader::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    let view = Arc::new(CatalogView::new(reader, Duration::from_secs(5)));
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let task = tokio::spawn(run_catalog_refresh(
+        Arc::clone(&view),
+        CatalogRefreshConfig {
+            interval: Some(Duration::from_millis(20)),
+            prewarm_store: Some(Arc::clone(&prewarm_store) as Arc<dyn ObjectStore>),
+            prewarm_tail_bytes: 64,
+            prewarm_concurrency: 1,
+            max_prewarm_files: Some(2),
+            prewarm_timeout: Some(Duration::from_millis(30)),
+        },
+        cancel_rx,
+    ));
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if view.current().is_some_and(|o| o.version() == 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("refresh loop must publish even when prewarming times out");
+
+    cancel_tx.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(prewarm_store.range_gets.lock().unwrap().len(), 0);
+
+    // Without a stall, `max_prewarm_files` caps the number of tail GETs per tick.
+    let capped_view = Arc::new(CatalogView::new(
+        ObjectStoreCatalogReader::new(inner, fast_config(10)).unwrap(),
+        Duration::from_secs(5),
+    ));
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let task = tokio::spawn(run_catalog_refresh(
+        Arc::clone(&capped_view),
+        CatalogRefreshConfig {
+            interval: Some(Duration::from_millis(20)),
+            prewarm_store: Some(Arc::clone(&prewarm_store) as Arc<dyn ObjectStore>),
+            prewarm_tail_bytes: 64,
+            prewarm_concurrency: 2,
+            max_prewarm_files: Some(2),
+            prewarm_timeout: Some(Duration::from_secs(2)),
+        },
+        cancel_rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if capped_view.current().is_some_and(|o| o.version() == 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("capped refresh loop should publish version 1");
+    cancel_tx.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(prewarm_store.range_gets.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn run_catalog_refresh_counts_failures_and_skips_zero_period() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let faulty = Arc::new(FaultStore::new(
+        Arc::clone(&inner),
+        Faults {
+            fail_list: true,
+            ..Faults::default()
+        },
+    ));
+    let reader =
+        ObjectStoreCatalogReader::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap();
+    let view = Arc::new(CatalogView::new(reader, Duration::from_secs(1)));
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let task = tokio::spawn(run_catalog_refresh(
+        Arc::clone(&view),
+        CatalogRefreshConfig {
+            interval: Some(Duration::from_millis(10)),
+            ..CatalogRefreshConfig::default()
+        },
+        cancel_rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if view.refresh_failures() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("refresh loop should count failed observations");
+    cancel_tx.send(true).unwrap();
+    task.await.unwrap();
+
+    // Zero effective period waits idly until cancellation without listing.
+    let idle_store = Arc::new(FaultStore::new(inner, Faults::default()));
+    let idle_reader = ObjectStoreCatalogReader::new(
+        Arc::clone(&idle_store) as Arc<dyn ObjectStore>,
+        fast_config(10),
+    )
+    .unwrap();
+    let idle_view = Arc::new(CatalogView::new(idle_reader, Duration::ZERO));
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let idle_task = tokio::spawn(run_catalog_refresh(
+        idle_view,
+        CatalogRefreshConfig::default(),
+        cancel_rx,
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(idle_store.list_calls.load(Ordering::SeqCst), 0);
+    cancel_tx.send(true).unwrap();
+    idle_task.await.unwrap();
 }

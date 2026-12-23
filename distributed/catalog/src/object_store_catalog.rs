@@ -398,7 +398,8 @@ impl CommitLog {
 ///
 /// Keeps a private incremental snapshot behind a single mutex so each call tails only new commits
 /// via `list_with_offset` without re-downloading prior checkpoints. Use directly in
-/// `prom-compactor` (planning and GC).
+/// `prom-compactor` (planning and GC), and wrap in [`crate::CatalogView`] for bounded-staleness
+/// query reads in `prom-querier` or `prom-ruler`.
 #[derive(Debug)]
 pub struct ObjectStoreCatalogReader {
     log: CommitLog,
