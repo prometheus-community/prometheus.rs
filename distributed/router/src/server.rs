@@ -24,11 +24,12 @@ use arrow_flight::{
     SchemaResult, Ticket,
 };
 use axum::Router as AxumRouter;
-use axum::body::Body;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use futures_util::StreamExt;
 use prometheus_ingest::{
     DEFAULT_TENANT_ID, IngestError, IngestStats, OtapBatchSink, OtapConfig, OtapFlightService,
     PromBatch, Rw2Config, Rw2Decoder, Rw2ResponseHeaders, TENANT_HEADER,
@@ -121,15 +122,9 @@ async fn rw2_write_handler(
     };
 
     let max_bytes = state.rw2_config.max_compressed_bytes();
-    let raw_body = match axum::body::to_bytes(body, max_bytes).await {
+    let raw_body = match read_bounded_body(body, max_bytes).await {
         Ok(bytes) => bytes,
-        Err(_) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("request body exceeds maximum compressed size of {max_bytes} bytes"),
-            )
-                .into_response();
-        }
+        Err((status, msg)) => return (status, msg).into_response(),
     };
 
     let mut decoder = Rw2Decoder::new(state.rw2_config.clone());
@@ -175,6 +170,47 @@ async fn rw2_write_handler(
             resp
         }
     }
+}
+
+async fn read_bounded_body(body: Body, max_bytes: usize) -> Result<Bytes, (StatusCode, String)> {
+    // Reject bodies whose known lower bound already exceeds the limit before reading frames.
+    if body.size_hint().lower() > max_bytes as u64 {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds maximum compressed size of {max_bytes} bytes"),
+        ));
+    }
+    let mut stream = body.into_data_stream();
+    let mut first: Option<Bytes> = None;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("failed reading request body: {err}"),
+            )
+        })?;
+        if chunk.is_empty() {
+            continue;
+        }
+        let current_len = first.as_ref().map_or(buf.len(), Bytes::len);
+        if current_len.saturating_add(chunk.len()) > max_bytes {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("request body exceeds maximum compressed size of {max_bytes} bytes"),
+            ));
+        }
+        if first.is_none() && buf.is_empty() {
+            first = Some(chunk);
+        } else {
+            if let Some(prev) = first.take() {
+                buf.reserve(prev.len().saturating_add(chunk.len()));
+                buf.extend_from_slice(&prev);
+            }
+            buf.extend_from_slice(&chunk);
+        }
+    }
+    Ok(first.unwrap_or_else(|| Bytes::from(buf)))
 }
 
 fn validate_tenant_value(raw: &str) -> Result<&str, &'static str> {
@@ -470,5 +506,54 @@ mod tests {
         dup.append(TENANT_HEADER, HeaderValue::from_static("team-a"));
         dup.append(TENANT_HEADER, HeaderValue::from_static("team-b"));
         assert!(extract_http_tenant(&dup).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_distinguishes_size_limit_from_stream_errors() {
+        // Single-chunk and multi-chunk bodies within the limit succeed.
+        assert_eq!(
+            read_bounded_body(Body::from("hello"), 5).await.unwrap(),
+            Bytes::from_static(b"hello")
+        );
+        let chunks = futures_util::stream::iter(vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"he")),
+            Ok(Bytes::new()),
+            Ok(Bytes::from_static(b"llo")),
+        ]);
+        assert_eq!(
+            read_bounded_body(Body::from_stream(chunks), 5)
+                .await
+                .unwrap(),
+            Bytes::from_static(b"hello")
+        );
+
+        // Fixed-length and streamed oversized bodies return 413 Payload Too Large.
+        let (status, _) = read_bounded_body(Body::from("too big"), 4)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let oversized_stream = futures_util::stream::iter(vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"abc")),
+            Ok(Bytes::from_static(b"de")),
+        ]);
+        let (status, _) = read_bounded_body(Body::from_stream(oversized_stream), 4)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Stream/transport read failures return 400 Bad Request, not 413.
+        let broken_stream = futures_util::stream::iter(vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"ab")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "malformed chunked body",
+            )),
+        ]);
+        let (status, msg) = read_bounded_body(Body::from_stream(broken_stream), 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("malformed chunked body"), "got: {msg}");
     }
 }
