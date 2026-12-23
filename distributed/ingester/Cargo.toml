@@ -22,7 +22,7 @@ prometheus-schema.workspace = true
 prometheus-storage.workspace = true
 prometheus-vortex.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 arrow-array.workspace = true
