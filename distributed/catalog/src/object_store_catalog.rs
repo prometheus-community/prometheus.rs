@@ -62,8 +62,12 @@ fn next_commit_id() -> String {
 pub struct ObjectStoreCatalogConfig {
     /// Prefix under which commits (`commits/`) and checkpoints (`checkpoints/`) are stored.
     pub prefix: String,
-    /// Write a compacted JSON checkpoint whenever `version % checkpoint_interval == 0`.
+    /// Write a compacted JSON checkpoint after `commit_compaction` whenever
+    /// `version - last_checkpoint >= checkpoint_interval`.
     /// Set to `0` to disable automatic checkpoints.
+    ///
+    /// `register_l0` stays blind-append and never triggers automatic checkpoints; callers without
+    /// a compactor can call [`ObjectStoreCatalog::write_checkpoint`] explicitly.
     pub checkpoint_interval: u64,
     /// Maximum optimistic `PutMode::Create` attempts on `AlreadyExists` contention.
     pub max_commit_retries: usize,
@@ -168,6 +172,8 @@ pub struct ObjectStoreCatalog {
     snapshot: RwLock<CatalogSnapshot>,
     /// Highest commit version known to blind-append writers (`register_l0`), avoiding full replay.
     latest_known_version: RwLock<u64>,
+    /// Highest checkpoint version observed in storage or written by this instance.
+    last_checkpoint_version: AtomicU64,
     /// Number of best-effort automatic checkpoints that failed after a commit succeeded.
     checkpoint_failures: AtomicU64,
 }
@@ -183,6 +189,7 @@ impl ObjectStoreCatalog {
             config,
             snapshot: RwLock::new(CatalogSnapshot::default()),
             latest_known_version: RwLock::new(0),
+            last_checkpoint_version: AtomicU64::new(0),
             checkpoint_failures: AtomicU64::new(0),
         })
     }
@@ -260,6 +267,8 @@ impl ObjectStoreCatalog {
             Ok(resp) => {
                 let bytes = resp.bytes().await?;
                 let cp: LastCheckpoint = serde_json::from_slice(&bytes)?;
+                self.last_checkpoint_version
+                    .fetch_max(cp.version, Ordering::Relaxed);
                 Ok(Some(cp))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
@@ -449,20 +458,38 @@ impl ObjectStoreCatalog {
             self.store
                 .put(&self.last_checkpoint_path(), PutPayload::from(ptr_bytes))
                 .await?;
+            self.last_checkpoint_version
+                .fetch_max(version, Ordering::Relaxed);
         }
         Ok(version)
     }
 
     async fn maybe_checkpoint(&self, committed_version: u64) {
-        if self.config.checkpoint_interval > 0
-            && committed_version.is_multiple_of(self.config.checkpoint_interval)
-        {
-            // Checkpointing is a read optimization; never fail an already-committed log write if
-            // the best-effort checkpoint races or hits a transient error, but count the failure so
-            // callers can surface persistent write errors (for example via metrics or alerts).
-            if self.write_checkpoint().await.is_err() {
-                self.checkpoint_failures.fetch_add(1, Ordering::Relaxed);
+        let interval = self.config.checkpoint_interval;
+        if interval == 0 {
+            return;
+        }
+        let known_cp = self.last_checkpoint_version.load(Ordering::Relaxed);
+        if committed_version.saturating_sub(known_cp) < interval {
+            return;
+        }
+        // Re-check `_last_checkpoint` before writing so a recent checkpoint from another compactor
+        // suppresses a duplicate checkpoint here.
+        match self.read_last_checkpoint().await {
+            Ok(Some(existing)) if committed_version.saturating_sub(existing.version) < interval => {
+                return;
             }
+            Ok(_) => {}
+            Err(_) => {
+                self.checkpoint_failures.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        // Checkpointing is a read optimization; never fail an already-committed log write if the
+        // best-effort checkpoint races or hits a transient error, but count the failure so callers
+        // can surface persistent write errors (for example via metrics or alerts).
+        if self.write_checkpoint().await.is_err() {
+            self.checkpoint_failures.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -512,7 +539,6 @@ impl Catalog for ObjectStoreCatalog {
             };
             if self.put_commit_idempotent(&entry).await? {
                 self.advance_latest_known_version(next_version).await;
-                self.maybe_checkpoint(next_version).await;
                 return Ok(next_version);
             }
             last_err = format!("commit version {next_version} already exists");
