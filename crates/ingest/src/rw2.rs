@@ -263,12 +263,18 @@ impl Rw2Scratch {
         }
     }
 
-    fn decode_protobuf_bytes(
+    /// Decodes an uncompressed protobuf `io.prometheus.write.v2.Request`, invoking `on_series`
+    /// for each validated non-empty float series.
+    fn decode_protobuf_with<F>(
         &mut self,
         ingest: &IngestConfig,
         max_expanded_label_bytes: usize,
         raw: &[u8],
-    ) -> Result<IngestBatch, IngestError> {
+        mut on_series: F,
+    ) -> Result<IngestStats, IngestError>
+    where
+        F: FnMut(&str, &wire::SymbolArena, &[(u32, u32)], &[Sample]) -> Result<(), IngestError>,
+    {
         self.symbols.prepare();
         self.ts_spans.clear();
         wire::scan_request(raw, &mut self.symbols, &mut self.ts_spans)?;
@@ -287,7 +293,6 @@ impl Rw2Scratch {
             series: self.ts_spans.len() as u64,
             ..IngestStats::default()
         };
-        let mut builder = ChunkBatchBuilder::new(ingest.schema().clone());
         let chunk_cap = ingest.schema().max_samples_per_chunk();
         let mut expanded_label_bytes = 0usize;
 
@@ -345,17 +350,34 @@ impl Rw2Scratch {
             }
 
             let name = self.symbols.get(name_sym as usize);
-            builder.push_series(
-                name,
-                self.label_pairs.iter().map(|&(k_sym, v_sym)| {
-                    (
-                        self.symbols.get(k_sym as usize),
-                        self.symbols.get(v_sym as usize),
-                    )
-                }),
-                self.samples.iter().copied(),
-            )?;
+            on_series(name, &self.symbols, &self.label_pairs, &self.samples)?;
         }
+
+        Ok(stats)
+    }
+
+    fn decode_protobuf_bytes(
+        &mut self,
+        ingest: &IngestConfig,
+        max_expanded_label_bytes: usize,
+        raw: &[u8],
+    ) -> Result<IngestBatch, IngestError> {
+        let mut builder = ChunkBatchBuilder::new(ingest.schema().clone());
+        let mut stats = self.decode_protobuf_with(
+            ingest,
+            max_expanded_label_bytes,
+            raw,
+            |name, symbols, label_pairs, samples| {
+                builder.push_series(
+                    name,
+                    label_pairs.iter().map(|&(k_sym, v_sym)| {
+                        (symbols.get(k_sym as usize), symbols.get(v_sym as usize))
+                    }),
+                    samples.iter().copied(),
+                )?;
+                Ok(())
+            },
+        )?;
 
         let built = builder.finish()?;
         // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
@@ -599,6 +621,78 @@ impl Rw2Decoder {
         self.scratch.reset();
         result
     }
+
+    /// Decodes and validates an uncompressed RW 2.0 protobuf payload without building Arrow
+    /// batches, folding all resolved labels and samples into a [`WireDecodeSummary`].
+    ///
+    /// Hidden helper for parser microbenchmarks (`benches/rw2_wire_vs_prost.rs`) so wire-only
+    /// benchmarks execute the exact production decoding and validation path.
+    #[doc(hidden)]
+    pub fn decode_protobuf_wire_only(
+        &mut self,
+        protobuf: &[u8],
+    ) -> Result<WireDecodeSummary, IngestError> {
+        if protobuf.len() > self.config.max_decoded_bytes {
+            return Err(IngestError::PayloadTooLarge {
+                limit: self.config.max_decoded_bytes,
+            });
+        }
+        let mut summary = WireDecodeSummary::default();
+        let res = self.scratch.decode_protobuf_with(
+            &self.config.ingest,
+            self.config.max_expanded_label_bytes,
+            protobuf,
+            |name, symbols, label_pairs, samples| {
+                summary.label_bytes += name.len() as u64;
+                summary.checksum = fold_wire_str(summary.checksum, name);
+                for &(k_sym, v_sym) in label_pairs {
+                    let k = symbols.get(k_sym as usize);
+                    let v = symbols.get(v_sym as usize);
+                    summary.label_bytes += (k.len() + v.len()) as u64;
+                    summary.checksum = fold_wire_str(summary.checksum, k);
+                    summary.checksum = fold_wire_str(summary.checksum, v);
+                }
+                for s in samples {
+                    summary.samples += 1;
+                    summary.checksum ^= (s.timestamp_ms as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        ^ s.value.to_bits();
+                }
+                Ok(())
+            },
+        );
+        self.scratch.reset();
+        let stats = res?;
+        summary.series = stats.series;
+        summary.skipped_histograms = stats.skipped_histograms;
+        summary.skipped_exemplars = stats.skipped_exemplars;
+        Ok(summary)
+    }
+}
+
+/// Summary folded by [`Rw2Decoder::decode_protobuf_wire_only`] for parser microbenchmarks.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WireDecodeSummary {
+    /// Number of incoming `TimeSeries` entries parsed from the request.
+    pub series: u64,
+    /// Number of float64 samples visited across all series.
+    pub samples: u64,
+    /// Number of native histograms wire-validated and counted as skipped.
+    pub skipped_histograms: u64,
+    /// Number of exemplars wire-validated and counted as skipped.
+    pub skipped_exemplars: u64,
+    /// Total byte length of resolved metric names and non-stripped label keys/values visited.
+    pub label_bytes: u64,
+    /// Deterministic checksum folding every resolved label string and sample `(timestamp, value)`.
+    pub checksum: u64,
+}
+
+#[inline]
+fn fold_wire_str(acc: u64, s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let first = u64::from(bytes.first().copied().unwrap_or(0));
+    let last = u64::from(bytes.last().copied().unwrap_or(0));
+    acc.rotate_left(5) ^ ((bytes.len() as u64) << 16) ^ (first << 8) ^ last
 }
 
 fn validate_metadata_refs(
@@ -1964,5 +2058,68 @@ mod tests {
             assert!(matches!(err, IngestError::InvalidConfig(_)), "got: {err:?}");
             assert_eq!(err.http_status_code(), 500);
         }
+    }
+
+    #[test]
+    fn decode_protobuf_wire_only_matches_stats_and_enforces_limits() {
+        let req = make_req(
+            &[
+                "",
+                "__name__",
+                "http_requests_total",
+                "job",
+                "api",
+                "replica",
+                "ha-0",
+            ],
+            vec![TestTimeSeries {
+                labels_refs: vec![1, 2, 3, 4, 5, 6],
+                samples: vec![
+                    TestSample {
+                        value: 1.5,
+                        timestamp: 1_700_000_000_000,
+                        start_timestamp: 0,
+                    },
+                    TestSample {
+                        value: 2.5,
+                        timestamp: 1_700_000_015_000,
+                        start_timestamp: 0,
+                    },
+                ],
+                histograms: vec![TestHistogram::default()],
+                exemplars: vec![TestExemplar {
+                    labels_refs: vec![3, 4],
+                    value: 0.5,
+                    timestamp: 1_700_000_015_000,
+                }],
+                metadata: None,
+            }],
+        );
+        let wire = req.encode_to_vec();
+        let cfg = Rw2Config::default().with_ingest(
+            IngestConfig::default()
+                .with_replica_labels(["replica"])
+                .unwrap(),
+        );
+        let mut dec = Rw2Decoder::new(cfg);
+
+        let batch = dec.decode_protobuf(&wire).unwrap();
+        let summary = dec.decode_protobuf_wire_only(&wire).unwrap();
+        assert_eq!(summary.series, batch.stats.series);
+        assert_eq!(summary.samples, batch.stats.written_samples);
+        assert_eq!(summary.skipped_histograms, batch.stats.skipped_histograms);
+        assert_eq!(summary.skipped_exemplars, batch.stats.skipped_exemplars);
+        // "http_requests_total" (19) + "job" (3) + "api" (3) = 25 ("replica" stripped).
+        assert_eq!(summary.label_bytes, 25);
+        assert_ne!(summary.checksum, 0);
+
+        let limited_cfg = Rw2Config::default()
+            .with_max_decoded_bytes(wire.len() - 1)
+            .unwrap();
+        let mut limited = Rw2Decoder::new(limited_cfg);
+        assert!(matches!(
+            limited.decode_protobuf_wire_only(&wire),
+            Err(IngestError::PayloadTooLarge { .. })
+        ));
     }
 }
