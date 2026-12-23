@@ -83,8 +83,7 @@ fn input_bytes(series: &[Series], num_samples: usize) -> u64 {
         .sum()
 }
 
-fn push_all(config: &SchemaConfig, series: &[Series], samples: &[Sample]) -> ChunkBatchBuilder {
-    let mut builder = ChunkBatchBuilder::new(config.clone());
+fn push_into(builder: &mut ChunkBatchBuilder, series: &[Series], samples: &[Sample]) {
     for s in series {
         builder
             .push_series(
@@ -94,6 +93,11 @@ fn push_all(config: &SchemaConfig, series: &[Series], samples: &[Sample]) -> Chu
             )
             .expect("push series");
     }
+}
+
+fn push_all(config: &SchemaConfig, series: &[Series], samples: &[Sample]) -> ChunkBatchBuilder {
+    let mut builder = ChunkBatchBuilder::new(config.clone());
+    push_into(&mut builder, series, samples);
     builder
 }
 
@@ -136,6 +140,23 @@ fn main() {
                 }
             });
         }
+
+        // Steady-state reuse across batches with warmed backing capacities.
+        suite = suite.bench(
+            format!("ChunkBatchBuilder/case={case}/op=build_reuse"),
+            move |b| {
+                let mut builder = ChunkBatchBuilder::new(config.clone());
+                push_into(&mut builder, series, &samples);
+                black_box(builder.finish_reuse().expect("warmup batch"));
+                b.report_allocs();
+                b.set_bytes(bytes);
+                b.reset_timer();
+                while b.keep_running() {
+                    push_into(&mut builder, series, &samples);
+                    black_box(builder.finish_reuse().expect("finish_reuse batch"));
+                }
+            },
+        );
     }
 
     suite.run();

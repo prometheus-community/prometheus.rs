@@ -65,11 +65,11 @@ pub struct BuiltBatch {
 #[derive(Debug)]
 struct PendingSeries {
     series_id: u64,
-    /// Samples of all chunks, sorted by unique timestamp.
-    samples: Vec<Sample>,
+    /// Range of all chunks' samples in [`ChunkBatchBuilder::samples`], sorted by unique timestamp.
+    samples: Range<usize>,
 }
 
-/// One output row: a range of a pending series' samples.
+/// One output row: a range of samples in [`ChunkBatchBuilder::samples`].
 #[derive(Debug)]
 struct PendingChunk {
     series: usize,
@@ -83,6 +83,8 @@ struct PendingChunk {
 pub struct ChunkBatchBuilder {
     config: SchemaConfig,
     labels: PendingLabels,
+    /// Flat arena holding all pending samples to avoid one `Vec` allocation per series.
+    samples: Vec<Sample>,
     series: Vec<PendingSeries>,
     chunks: Vec<PendingChunk>,
 }
@@ -93,9 +95,18 @@ impl ChunkBatchBuilder {
         Self {
             config,
             labels: PendingLabels::default(),
+            samples: Vec::new(),
             series: Vec::new(),
             chunks: Vec::new(),
         }
+    }
+
+    /// Removes all accumulated series and chunks while retaining allocated buffer capacities.
+    pub fn clear(&mut self) {
+        self.labels.clear();
+        self.samples.clear();
+        self.series.clear();
+        self.chunks.clear();
     }
 
     /// Returns the builder's [`SchemaConfig`].
@@ -121,29 +132,34 @@ impl ChunkBatchBuilder {
             ));
         }
 
-        let mut samples: Vec<Sample> = samples.into_iter().collect();
-        if samples.is_empty() {
+        let sample_start = self.samples.len();
+        self.samples.extend(samples);
+        if self.samples.len() == sample_start {
             return Err(Error::InvalidData(format!(
                 "series `{name}` must contain at least one sample"
             )));
         }
-        sort_keep_last(&mut samples, 0, |s| s.timestamp_ms);
-        // The builder keeps this allocation until the series is built.
-        samples.shrink_to_fit();
+        sort_keep_last(&mut self.samples, sample_start, |s| s.timestamp_ms);
+        let sample_end = self.samples.len();
 
         let series = self.labels.push(name, labels, self.config.hot_labels());
         let series_id = hash_sorted_labels(name, self.labels.labels(series).iter());
 
-        let total = samples.len();
+        let total = sample_end - sample_start;
         let chunk_cap = self.config.max_samples_per_chunk().unwrap_or(total);
-        for start in (0..total).step_by(chunk_cap) {
+        for offset in (0..total).step_by(chunk_cap) {
+            let start = sample_start + offset;
+            let end = sample_end.min(start.saturating_add(chunk_cap));
             self.chunks.push(PendingChunk {
                 series,
-                samples: start..total.min(start.saturating_add(chunk_cap)),
-                min_ts: samples[start].timestamp_ms,
+                samples: start..end,
+                min_ts: self.samples[start].timestamp_ms,
             });
         }
-        self.series.push(PendingSeries { series_id, samples });
+        self.series.push(PendingSeries {
+            series_id,
+            samples: sample_start..sample_end,
+        });
         Ok(())
     }
 
@@ -151,6 +167,21 @@ impl ChunkBatchBuilder {
     ///
     /// Enforces sort order `(__name__ ASC, [hot_labels ASC], series_id ASC, min_ts ASC)`.
     pub fn finish(mut self) -> Result<BuiltBatch> {
+        self.finish_inner(true)
+    }
+
+    /// Finalizes the accumulated chunks into a canonically sorted [`BuiltBatch`] and resets the
+    /// builder so its backing buffers can be reused for the next batch.
+    ///
+    /// On error, the accumulated (now sorted) data remains in the builder until [`Self::clear`] is
+    /// called or the builder is dropped.
+    pub fn finish_reuse(&mut self) -> Result<BuiltBatch> {
+        let built = self.finish_inner(false)?;
+        self.clear();
+        Ok(built)
+    }
+
+    fn finish_inner(&mut self, release_buffers: bool) -> Result<BuiltBatch> {
         // Canonical sort order for optimal Vortex RLE/Dict compression and contiguous series scans.
         let (labels, series) = (&self.labels, &self.series);
         self.chunks.sort_by(|a, b| {
@@ -168,7 +199,10 @@ impl ChunkBatchBuilder {
 
         let meta = self.file_meta();
         let num_rows = self.chunks.len();
-        let num_samples: usize = self.chunks.iter().map(|c| c.samples.len()).sum();
+        let num_samples: usize = self
+            .chunks
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.samples.len()));
         if i32::try_from(num_samples).is_err() {
             return Err(Error::InvalidData(
                 "total samples in a single batch exceed i32::MAX".to_owned(),
@@ -187,7 +221,7 @@ impl ChunkBatchBuilder {
 
         for chunk in &self.chunks {
             let series = &self.series[chunk.series];
-            let samples = &series.samples[chunk.samples.clone()];
+            let samples = &self.samples[chunk.samples.clone()];
             names.append_value(self.labels.name(chunk.series));
             series_ids.push(series.series_id);
             min_ts.push(chunk.min_ts);
@@ -198,8 +232,12 @@ impl ChunkBatchBuilder {
             // Cannot truncate: `num_samples` fits in an i32.
             offsets.push(sample_ts.len() as i32);
         }
-        // The samples are copied, so free them before building the labels.
-        drop(self.series);
+        if release_buffers {
+            // The samples and indices are copied, so free them before building the labels.
+            self.samples = Vec::new();
+            self.series = Vec::new();
+            self.chunks = Vec::new();
+        }
 
         let schema = hot_variant_schema(&self.config);
         let labels = build_labels_column(schema.field_with_name(COL_LABELS)?, &labels)?;
@@ -239,9 +277,10 @@ impl ChunkBatchBuilder {
         let mut sample_count = 0;
         for series in &self.series {
             // `push_series` rejects series without samples.
-            min_ts = min_ts.min(series.samples[0].timestamp_ms);
-            max_ts = max_ts.max(series.samples[series.samples.len() - 1].timestamp_ms);
-            sample_count += series.samples.len() as u64;
+            let samples = &self.samples[series.samples.clone()];
+            min_ts = min_ts.min(samples[0].timestamp_ms);
+            max_ts = max_ts.max(samples[samples.len() - 1].timestamp_ms);
+            sample_count += samples.len() as u64;
         }
 
         let hot_labels = self.config.hot_labels();
@@ -612,5 +651,71 @@ mod tests {
             matches!(&err, Error::InvalidData(msg) if msg.contains("i32::MAX")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn finish_reuse_and_clear_retain_capacity_and_reset_state() {
+        let cfg = SchemaConfig::default()
+            .with_max_samples_per_chunk(Some(2))
+            .unwrap();
+        let mut reusable = ChunkBatchBuilder::new(cfg.clone());
+        let mut fresh = ChunkBatchBuilder::new(cfg);
+
+        for builder in [&mut reusable, &mut fresh] {
+            builder
+                .push_series(
+                    "http_requests",
+                    [("job", "api"), ("handler", "/a")],
+                    [
+                        Sample::new(3000, 3.0),
+                        Sample::new(1000, 1.0),
+                        Sample::new(2000, 2.0),
+                    ],
+                )
+                .unwrap();
+        }
+        let first = reusable.finish_reuse().unwrap();
+        let expected = fresh.finish().unwrap();
+        assert_eq!(first.batch, expected.batch);
+        assert_eq!(first.meta.sample_count, expected.meta.sample_count);
+        assert!(reusable.samples.capacity() >= 3);
+
+        // Immediately finishing again yields an empty batch.
+        let empty = reusable.finish_reuse().unwrap();
+        assert_eq!(empty.batch.num_rows(), 0);
+
+        // `clear` discards staged rows without leaking into the next batch.
+        reusable
+            .push_series("discarded", [("job", "tmp")], [Sample::new(999, 9.0)])
+            .unwrap();
+        reusable.clear();
+        reusable
+            .push_series(
+                "up",
+                [("job", "web"), ("zone", "eu")],
+                [Sample::new(500, 1.0)],
+            )
+            .unwrap();
+        let second = reusable.finish_reuse().unwrap();
+        assert_eq!(second.meta.metric_names, vec!["up"]);
+        assert_eq!(
+            decode_labels(&second.batch),
+            [pairs(&[("job", "web"), ("zone", "eu")])]
+        );
+
+        // A failed `finish_reuse` can be recovered with `clear`.
+        for name in ["a", "b"] {
+            reusable
+                .push_series(name, [], [Sample::new(1000, 1.0)])
+                .unwrap();
+        }
+        reusable.chunks[0].samples = 0..i32::MAX as usize;
+        assert!(reusable.finish_reuse().is_err());
+        reusable.clear();
+        reusable
+            .push_series("recovered", [], [Sample::new(2000, 4.0)])
+            .unwrap();
+        let third = reusable.finish_reuse().unwrap();
+        assert_eq!(third.meta.metric_names, vec!["recovered"]);
     }
 }
