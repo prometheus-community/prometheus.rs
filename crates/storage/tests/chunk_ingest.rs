@@ -911,3 +911,51 @@ fn append_chunk_batch_resolves_rows_by_labels_whatever_their_series_id() {
     assert_eq!(table.series_bytes(), series_bytes, "registered a series");
     assert_eq!(samples(&table), expected);
 }
+
+#[test]
+fn append_chunk_batch_registers_new_rows_between_known_ones() {
+    let cfg = SchemaConfig::default();
+    let mut builder = ChunkBatchBuilder::new(cfg.clone());
+    for (i, job) in ["api", "web", "db", "cache"].into_iter().enumerate() {
+        let samples = [Sample::new(1_000, i as f64)];
+        builder.push_series("up", [("job", job)], samples).unwrap();
+    }
+    let batch = builder.finish().unwrap().batch;
+    // Rows in the order of the batch, which the builder sorts.
+    let rows = decode_series(&batch);
+    let table = MemTable::new(cfg, default_limits());
+    let register = |row: usize| {
+        let (name, labels) = &rows[row];
+        let labels = labels.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        table.register(name, labels).unwrap()
+    };
+    // Rows 1 and 3 are new. Row 2 comes after the first new row, so it is found while the registry
+    // is locked for writing, and its wrong `series_id` makes the lookup miss it.
+    let known = (register(0), register(2));
+    let ids = batch.column_by_name(COL_SERIES_ID).unwrap();
+    let mut ids = ids.as_primitive::<UInt64Type>().values().to_vec();
+    ids[2] ^= 1;
+    let batch = with_series_ids(&batch, ids);
+
+    let mut app = table.appender();
+    assert_eq!(app.append_chunk_batch(&batch).unwrap(), 4);
+    // The registry is not locked any more while the appender is still open.
+    assert_eq!(register(0), known.0);
+    app.commit();
+
+    let series_bytes = table.series_bytes();
+    assert_eq!((register(0), register(2)), known);
+    register(1);
+    register(3);
+    assert_eq!(
+        table.series_bytes(),
+        series_bytes,
+        "a row was not registered"
+    );
+
+    assert!(table.rotate());
+    let sealed = table.next_flush().unwrap();
+    let built = sealed.build().unwrap();
+    sealed.finish();
+    assert_eq!(decode_series(&built.batch), rows);
+}

@@ -574,7 +574,9 @@ impl Appender<'_> {
     /// Rows of registered series are found by their `series_id` and compared label by label, which
     /// needs no allocation and no hashing. The batch's `series_id` is not trusted otherwise: rows
     /// that this does not find, such as new series or rows whose `series_id` does not match their
-    /// labels, go through [`MemTable::register`], which hashes the labels and detects collisions.
+    /// labels, are registered like in [`MemTable::register`], which hashes the labels and detects
+    /// collisions. They are all registered under one write lock on the registry, so other writers
+    /// wait for all of them rather than between rows.
     pub fn append_chunk_batch(&mut self, batch: &RecordBatch) -> Result<usize> {
         let Some(chunks) = ChunkBatch::open(batch)? else {
             return Ok(0);
@@ -590,11 +592,18 @@ impl Appender<'_> {
                 let found = registry.get_by_id(series_id, name, labels, now_ms);
                 found.map(|(index, _)| index)
             },
-            |name, labels| {
-                // This reference needs no check: while this appender runs, the slot is not freed.
-                table
-                    .register(name, labels.iter().copied())
-                    .map(|series| series.index)
+            // Takes the write lock at the first row that `lookup` did not find, and holds it until
+            // `resolve` returns. Locking once per row would wait each time for the read locks that
+            // other appenders hold through their whole `lookup` pass.
+            {
+                let mut registry = None;
+                move |name, labels| {
+                    let labels = CanonicalLabels::new(name, labels.iter().copied())?;
+                    let registry = registry.get_or_insert_with(|| table.registry_mut());
+                    // This index needs no check: while this appender runs, the slot is not freed.
+                    let (index, _) = registry.get_or_insert(&labels, now_ms)?;
+                    Ok(index)
+                }
             },
         )?;
         self.stage(
