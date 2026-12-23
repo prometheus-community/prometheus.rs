@@ -203,14 +203,13 @@ pub fn encode_ingest_flight_data(
     let (encoded_dicts, encoded_batch) = generator
         .encode(batch, &mut dict_tracker, &write_options, &mut write_context)
         .map_err(|e| IngestError::Schema(e.into()))?;
-
-    let mut out = Vec::with_capacity(2 + encoded_dicts.len());
-    out.push(schema_flight);
-    for dict in encoded_dicts {
-        out.push(FlightData::from(dict));
+    if !encoded_dicts.is_empty() {
+        return Err(IngestError::InvalidRequest(
+            "IngestAPI does not support dictionary-encoded Arrow columns".to_owned(),
+        ));
     }
-    out.push(FlightData::from(encoded_batch));
-    Ok(out)
+
+    Ok(vec![schema_flight, FlightData::from(encoded_batch)])
 }
 
 /// Decodes a sequence of `IngestAPI` `FlightData` messages into validated [`IngestRequest`]s.
@@ -363,7 +362,6 @@ struct IngestStreamDecoder {
     header_tenant: Option<String>,
     active_tenant: Option<String>,
     active_schema: Option<SchemaRef>,
-    dictionaries_by_id: HashMap<i64, ArrayRef>,
     buffered_bytes: usize,
 }
 
@@ -379,7 +377,6 @@ impl IngestStreamDecoder {
             header_tenant,
             active_tenant: None,
             active_schema: None,
-            dictionaries_by_id: HashMap::new(),
             buffered_bytes: 0,
         }
     }
@@ -451,43 +448,6 @@ impl IngestStreamDecoder {
                     self.active_tenant = Some(tenant);
                 }
                 self.active_schema = Some(schema);
-                self.dictionaries_by_id.clear();
-                Ok(None)
-            }
-            arrow_ipc::MessageHeader::DictionaryBatch => {
-                let schema = self.active_schema.as_ref().ok_or_else(|| {
-                    IngestError::InvalidRequest(
-                        "received Flight DictionaryBatch before schema message".to_owned(),
-                    )
-                })?;
-                let dict_batch = message.header_as_dictionary_batch().ok_or_else(|| {
-                    IngestError::InvalidRequest("missing IPC dictionary batch header".to_owned())
-                })?;
-                if dict_batch.isDelta() {
-                    return Err(IngestError::InvalidRequest(
-                        "delta IPC dictionary batches are not supported".to_owned(),
-                    ));
-                }
-                let dict_data = dict_batch.data().ok_or_else(|| {
-                    IngestError::InvalidRequest("missing IPC dictionary batch data".to_owned())
-                })?;
-                if dict_data.compression().is_some() {
-                    return Err(IngestError::InvalidRequest(
-                        "compressed IPC dictionary batches are not supported".to_owned(),
-                    ));
-                }
-                validate_ipc_buffers(dict_data, msg.data_body.len())?;
-                let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
-                arrow_ipc::reader::read_dictionary(
-                    &body,
-                    dict_batch,
-                    schema,
-                    &mut self.dictionaries_by_id,
-                    &message.version(),
-                )
-                .map_err(|e| {
-                    IngestError::InvalidRequest(format!("failed to decode IPC dictionary: {e}"))
-                })?;
                 Ok(None)
             }
             arrow_ipc::MessageHeader::RecordBatch => {
@@ -506,11 +466,13 @@ impl IngestStreamDecoder {
                 }
                 validate_ipc_buffers(rb_header, msg.data_body.len())?;
                 let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
+                // `chunk_hot_variant_v1` has no dictionary columns; pass an empty map (no alloc).
+                let empty_dicts = HashMap::new();
                 let batch = arrow_ipc::reader::read_record_batch(
                     &body,
                     rb_header,
                     Arc::clone(schema),
-                    &self.dictionaries_by_id,
+                    &empty_dicts,
                     None,
                     &message.version(),
                 )
@@ -1068,6 +1030,38 @@ mod tests {
         });
         let err = decode_ingest_flight_data(&[bad_schema_frame], DEFAULT_MAX_INGEST_BATCH_BYTES)
             .unwrap_err();
+        assert!(matches!(err, IngestError::InvalidRequest(_)), "got {err:?}");
+
+        // `chunk_hot_variant_v1` has no dictionary columns; IPC DictionaryBatch frames are rejected.
+        let dict_array: arrow_array::DictionaryArray<arrow_array::types::Int32Type> =
+            ["a"].into_iter().collect();
+        let dict_schema = Arc::new(Schema::new(vec![arrow_schema::Field::new_dictionary(
+            "k",
+            DataType::Int32,
+            DataType::Utf8,
+            false,
+        )]));
+        let dict_batch =
+            RecordBatch::try_new(Arc::clone(&dict_schema), vec![Arc::new(dict_array)]).unwrap();
+        let mut dict_tracker = DictionaryTracker::new(false);
+        let write_opts = IpcWriteOptions::default();
+        let generator = IpcDataGenerator::default();
+        let _ = generator.schema_to_bytes_with_dictionary_tracker(
+            &dict_schema,
+            &mut dict_tracker,
+            &write_opts,
+        );
+        let mut write_ctx = IpcWriteContext::default();
+        let (encoded_dicts, _) = generator
+            .encode(&dict_batch, &mut dict_tracker, &write_opts, &mut write_ctx)
+            .unwrap();
+        assert_eq!(encoded_dicts.len(), 1);
+        let dict_frame = FlightData::from(encoded_dicts.into_iter().next().unwrap());
+        let err = decode_ingest_flight_data(
+            &[frames[0].clone(), dict_frame],
+            DEFAULT_MAX_INGEST_BATCH_BYTES,
+        )
+        .unwrap_err();
         assert!(matches!(err, IngestError::InvalidRequest(_)), "got {err:?}");
     }
 
