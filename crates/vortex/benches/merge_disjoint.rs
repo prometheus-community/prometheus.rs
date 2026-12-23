@@ -36,13 +36,20 @@ const METRICS_PER_SHARD: usize = 5;
 const SERIES_PER_METRIC: usize = 100;
 const SAMPLES_PER_SERIES: usize = 20;
 
+struct ShardFixture {
+    shards: Vec<(ByteBuffer, SchemaRef)>,
+    expected_rows: usize,
+    input_bytes: u64,
+}
+
 async fn build_shards(
     session: &VortexSession,
     config: &SchemaConfig,
     preset: CompressionPreset,
-) -> (Vec<(ByteBuffer, SchemaRef)>, usize) {
+) -> ShardFixture {
     let mut shards = Vec::with_capacity(NUM_SHARDS);
     let mut total_rows = 0usize;
+    let mut input_bytes = 0u64;
 
     for shard_idx in 0..NUM_SHARDS {
         let mut builder = ChunkBatchBuilder::new(config.clone());
@@ -81,6 +88,9 @@ async fn build_shards(
             }
         }
         let built = builder.finish().expect("finish shard");
+        // Measure throughput against uncompressed Arrow input bytes so `MB/s` stays comparable
+        // across compression presets and future compression-ratio changes.
+        input_bytes += built.batch.get_array_memory_size() as u64;
         let schema = built.batch.schema();
         let (bytes, _) = write_vortex_bytes(session, &built, preset)
             .await
@@ -88,7 +98,11 @@ async fn build_shards(
         shards.push((bytes, schema));
     }
 
-    (shards, total_rows)
+    ShardFixture {
+        shards,
+        expected_rows: total_rows,
+        input_bytes,
+    }
 }
 
 fn main() {
@@ -111,8 +125,7 @@ fn main() {
 
     for (labels_mode, config) in configs {
         for preset in [CompressionPreset::Default, CompressionPreset::Compact] {
-            let (shards, expected_rows) = rt.block_on(build_shards(&session, &config, preset));
-            let input_bytes: u64 = shards.iter().map(|(buf, _)| buf.len() as u64).sum();
+            let fixture = rt.block_on(build_shards(&session, &config, preset));
             let name = format!(
                 "MergeDisjoint/labels={labels_mode}/preset={}",
                 preset.as_str()
@@ -121,13 +134,13 @@ fn main() {
             let sess_ref = &session;
             suite = suite.bench(name, move |b| {
                 b.report_allocs();
-                b.set_bytes(input_bytes);
+                b.set_bytes(fixture.input_bytes);
                 b.reset_timer();
                 while b.keep_running() {
                     let (out, rows) = rt_ref
-                        .block_on(merge_disjoint(sess_ref, &shards, preset))
+                        .block_on(merge_disjoint(sess_ref, &fixture.shards, preset))
                         .expect("merge disjoint");
-                    assert_eq!(rows, expected_rows);
+                    assert_eq!(rows, fixture.expected_rows);
                     black_box((out, rows));
                 }
             });
