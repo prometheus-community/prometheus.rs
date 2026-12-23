@@ -2472,6 +2472,25 @@ impl OtapNormalizer {
                     "duplicate NumberDataPoints id {id} at row {row}"
                 )));
             }
+
+            // Resolve new metric IDs before touching the active series run so delta-temporality
+            // metrics are skipped individually without dropping cumulative metrics in the same
+            // batch (matching Go `metrics_to_prw.go`).
+            let new_metric = if pending_metric_id == Some(metric_id) {
+                None
+            } else {
+                let metric = metrics_by_id.get(metric_id).ok_or_else(|| {
+                    IngestError::InvalidRequest(format!(
+                        "NumberDataPoints row {row} references unknown metric parent_id {metric_id}"
+                    ))
+                })?;
+                if metric.is_delta_temporality {
+                    stats.skipped_delta_samples += 1;
+                    continue;
+                }
+                Some(metric)
+            };
+
             let attr_slice = match dp_id {
                 Some(id) => dp_attr_lookup.lookup(id, &self.dp_attr_index)?,
                 None => AttrSlice::Empty,
@@ -2495,7 +2514,7 @@ impl OtapNormalizer {
 
             // Fast path: consecutive data points for the same metric with identical raw attributes
             // append directly to the current chunk without re-merging, sorting, or hashing labels.
-            if pending_metric_id == Some(metric_id)
+            if new_metric.is_none()
                 && dp_attr_lookup.same_attrs(pending_attr_slice, attr_slice, &self.dp_attr_index)
             {
                 self.pending_samples.push(sample);
@@ -2513,17 +2532,12 @@ impl OtapNormalizer {
                 stats.series += 1;
             }
 
-            let metric = metrics_by_id.get(metric_id).ok_or_else(|| {
-                IngestError::InvalidRequest(format!(
-                    "NumberDataPoints row {row} references unknown metric parent_id {metric_id}"
-                ))
-            })?;
-            if metric.is_delta_temporality {
-                return Err(IngestError::InvalidRequest(format!(
-                    "metric {:?} uses unsupported DELTA aggregation temporality",
-                    metric.name
-                )));
-            }
+            let metric = match new_metric {
+                Some(m) => m,
+                None => metrics_by_id
+                    .get(metric_id)
+                    .expect("active pending_metric_id already resolved"),
+            };
 
             self.fmt_buf.clear();
             pending_labels.clear();
@@ -3317,7 +3331,7 @@ mod tests {
             OtapMetricBatch::default().with_table(OtapPayloadType::HistogramDataPoints, hist),
         );
 
-        // 3. UnivariateMetrics missing `id` or `name`, null/empty name, duplicate id, delta temporality.
+        // 3. UnivariateMetrics missing `id` or `name`, null/empty name, duplicate id.
         assert_400(
             "metrics missing id",
             OtapMetricBatch::default()
@@ -3427,31 +3441,6 @@ mod tests {
                     simple_dp(&[0], &[0], &[0], &[1.0]),
                 ),
         );
-        assert_400(
-            "delta aggregation temporality",
-            OtapMetricBatch::default()
-                .with_table(
-                    OtapPayloadType::UnivariateMetrics,
-                    RecordBatch::try_new(
-                        Arc::new(Schema::new(vec![
-                            Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
-                            Field::new("name", DataType::Utf8, false),
-                            Field::new("aggregation_temporality", DataType::Int32, true),
-                        ])),
-                        vec![
-                            Arc::new(UInt16Array::from(vec![0u16])),
-                            Arc::new(StringArray::from(vec!["delta_sum"])),
-                            Arc::new(Int32Array::from(vec![Some(AGGREGATION_TEMPORALITY_DELTA)])),
-                        ],
-                    )
-                    .unwrap(),
-                )
-                .with_table(
-                    OtapPayloadType::NumberDataPoints,
-                    simple_dp(&[0], &[0], &[0], &[1.0]),
-                ),
-        );
-
         // 4. Unknown metric parent_id and duplicate NumberDataPoints.id.
         assert_400(
             "unknown metric parent_id",
@@ -4142,5 +4131,76 @@ mod tests {
             );
         let (_, reused_stats) = norm.normalize(&good).unwrap();
         assert_eq!(reused_stats.written_samples, 1);
+    }
+
+    #[test]
+    fn skips_delta_temporality_metrics_and_preserves_cumulative_metrics() {
+        let mut norm = OtapNormalizer::default();
+
+        // Delta-only batch returns an empty PromBatch and counts skipped_delta_samples.
+        let delta_only_metrics = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("name", DataType::Utf8, false),
+                Field::new("aggregation_temporality", DataType::Int32, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(StringArray::from(vec!["delta_sum"])),
+                Arc::new(Int32Array::from(vec![Some(AGGREGATION_TEMPORALITY_DELTA)])),
+            ],
+        )
+        .unwrap();
+        let delta_only = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, delta_only_metrics)
+            .with_table(
+                OtapPayloadType::NumberDataPoints,
+                simple_dp(&[0, 1], &[0, 0], &[1_000_000, 2_000_000], &[1.0, 2.0]),
+            );
+        let (out, stats) = norm.normalize(&delta_only).unwrap();
+        assert_eq!(out.batch.num_rows(), 0);
+        assert_eq!(stats.written_samples, 0);
+        assert_eq!(stats.series, 0);
+        assert_eq!(stats.skipped_delta_samples, 2);
+
+        // Mixed batch: one delta metric interspersed with cumulative metrics must drop only the
+        // delta points and preserve all cumulative samples.
+        let mixed_metrics = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("name", DataType::Utf8, false),
+                Field::new("aggregation_temporality", DataType::Int32, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16, 1, 2])),
+                Arc::new(StringArray::from(vec![
+                    "cum_requests_total",
+                    "delta_sum",
+                    "gauge_temp",
+                ])),
+                Arc::new(Int32Array::from(vec![
+                    Some(2), // CUMULATIVE
+                    Some(AGGREGATION_TEMPORALITY_DELTA),
+                    None, // Gauge has no temporality
+                ])),
+            ],
+        )
+        .unwrap();
+        let mixed_dp = simple_dp(
+            &[0, 1, 2, 3, 4],
+            &[0, 1, 0, 1, 2],
+            &[1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000],
+            &[10.0, 99.0, 20.0, 88.0, 36.5],
+        );
+        let mixed = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, mixed_metrics)
+            .with_table(OtapPayloadType::NumberDataPoints, mixed_dp);
+        let (out, stats) = norm.normalize(&mixed).unwrap();
+        assert_eq!(stats.written_samples, 3);
+        assert_eq!(stats.skipped_delta_samples, 2);
+        assert_eq!(out.batch.num_rows(), 2);
+        let names = out.batch.column(0).as_string_view();
+        assert_eq!(names.value(0), "cum_requests_total");
+        assert_eq!(names.value(1), "gauge_temp");
     }
 }
