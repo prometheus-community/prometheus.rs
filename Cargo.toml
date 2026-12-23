@@ -5,6 +5,7 @@ members = [
     "crates/schema",
     "crates/storage",
     "crates/vortex",
+    "distributed/ingester",
     "monolith",
 ]
 
@@ -16,6 +17,7 @@ license = "Apache-2.0"
 repository = "https://github.com/prometheus-community/prometheus.rs"
 
 [workspace.dependencies]
+prometheus-ingest = { version = "0.1.0", path = "crates/ingest" }
 prometheus-schema = { version = "0.1.0", path = "crates/schema" }
 prometheus-storage = { version = "0.1.0", path = "crates/storage" }
 prometheus-vortex = { version = "0.1.0", path = "crates/vortex" }

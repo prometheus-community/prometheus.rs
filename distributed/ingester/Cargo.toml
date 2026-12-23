@@ -1,0 +1,38 @@
+[package]
+name = "prometheus-ingester"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WAL-less Remote Write 2.0 ingester that cuts in-memory samples into local .vortex parts for Distributed Prometheus.rs"
+readme = "README.md"
+keywords = ["prometheus", "ingester", "remote-write", "distributed"]
+categories = ["database-implementations"]
+
+[[bin]]
+name = "prom-ingester"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+prometheus-ingest.workspace = true
+prometheus-schema.workspace = true
+prometheus-storage.workspace = true
+prometheus-vortex.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "sync", "time"] }
+
+[dev-dependencies]
+arrow-array.workspace = true
+benchfmt.workspace = true
+snap.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
+
+[[bench]]
+name = "push"
+harness = false
+
+[lints]
+workspace = true

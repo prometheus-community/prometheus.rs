@@ -1,0 +1,54 @@
+# prometheus-ingester
+
+WAL-less ingester (`prom-ingester`) for Distributed Prometheus.rs (#23, part of #17).
+
+```text
+POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / MemTable
+                                                             │ every --ingester.part-interval
+                                                             ▼
+                                   <storage.path>/parts/<tenant_id>/<seq>.vortex
+```
+
+- Remote Write 2.0 bodies are decoded straight into `chunk_hot_variant_v1` Arrow batches and
+  committed to one in-memory `MemTable` per tenant (`X-Scope-OrgID`, default `anonymous`).
+- Every part interval (default 10s), committed samples are cut into an immutable local `.vortex`
+  part with `write`, `fsync`, and rename. Samples leave memory only once their part is durable,
+  so there is no separate WAL: a crash loses at most one part interval of acknowledged samples.
+- On restart, parts left on disk are found again and temporary files of interrupted writes are
+  removed. Parts are never replayed into memory.
+- Memory and local disk are bounded. Full memory (`--ingester.max-memory-bytes`) or full local
+  parts (`--ingester.max-local-bytes`) return HTTP 429, so senders retry. Tables that fill up
+  between ticks, or tenants at half their memory, are written right away instead of at the next
+  tick. A request larger than one table returns 413.
+- At most `IngesterConfig::max_inflight_requests` (twice the cores) requests are read and decoded
+  at once; the rest wait before their body is read.
+- `--ingester.replica-label` drops HA replica labels, so that the samples of all replicas of a
+  series land in one series and duplicate timestamps are kept once.
+- A lock file keeps two ingesters off one data directory.
+- On `SIGTERM` or `SIGINT` the ingester stops accepting writes, waits up to 20s for in-flight ones,
+  and cuts a last part before it exits.
+- The ingester never serves queries.
+
+## Not done yet
+
+Tracked in #23:
+
+- Merging parts into L0 files, uploading them to object storage, and registering them through
+  the catalog (#46). Until then, parts stay on local disk until something removes them
+  (`Ingester::remove_part`).
+- Receiving `PromBatch`es from `prom-router` over the Arrow Flight `IngestAPI` (#47) and OTAP (#31).
+- A disk watermark based on filesystem capacity instead of a byte budget.
+
+## Run
+
+```sh
+mise exec -- cargo run -p prometheus-ingester -- --storage.path=data/ --web.listen-address=127.0.0.1:9090
+```
+
+`GET /-/healthy` and `GET /-/ready` follow Prometheus.
+
+## Benchmarks
+
+```sh
+mise run bench -p prometheus-ingester --bench push -- -- -benchtime 500ms -count 6 | tee push.txt
+```

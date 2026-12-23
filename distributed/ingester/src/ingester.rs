@@ -1,0 +1,294 @@
+// Copyright The Prometheus Authors
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The [`Ingester`]: Remote Write into memory, memory into local parts.
+
+use std::sync::{Mutex, PoisonError};
+
+use prometheus_ingest::{Rw2Decoder, Rw2ResponseHeaders};
+use prometheus_storage::{MemTable, Tenants};
+use prometheus_vortex::{VortexSession, default_session, write_vortex_file};
+
+use crate::parts::LocalParts;
+use crate::{Error, IngesterConfig, Part, Result, validate_tenant_id};
+
+/// What one [`Ingester::cut_parts`] call wrote.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CutReport {
+    /// Parts written.
+    pub parts: usize,
+    /// Samples in those parts.
+    pub samples: u64,
+    /// Bytes of those parts on disk.
+    pub bytes: u64,
+    /// Samples given up because their table could not be built into a batch, which retrying
+    /// cannot fix. See [`SealedTable::build`](prometheus_storage::SealedTable::build).
+    pub dropped_samples: u64,
+}
+
+/// Accepts Remote Write 2.0 requests and cuts their samples into local `.vortex` parts.
+///
+/// All methods take `&self`, so it can be shared in an [`Arc`](std::sync::Arc) between the HTTP
+/// server and the background loop of [`run_ingester_cut`](crate::run_ingester_cut).
+///
+/// # Durability
+///
+/// [`push_rw2`](Self::push_rw2) acknowledges a request once its samples are committed to memory.
+/// [`cut_parts`](Self::cut_parts) writes every committed sample to a part with `write`, `fsync`,
+/// and rename before releasing it from memory, so a crash loses only what was committed since the
+/// last cut. [`open`](Self::open) recovers the parts on disk. They are never replayed into memory;
+/// they wait on disk for the uploader that ships them to object storage.
+pub struct Ingester {
+    config: IngesterConfig,
+    tenants: Tenants,
+    parts: LocalParts,
+    session: VortexSession,
+    /// Idle decoders, at most [`IngesterConfig::max_inflight_requests`]. Each keeps scratch buffers
+    /// sized by recent requests and trims them after spikes.
+    decoders: Mutex<Vec<Rw2Decoder>>,
+    /// Woken when sealed tables are waiting or memory runs low, so that they are written before the
+    /// next tick.
+    flush_needed: tokio::sync::Notify,
+    /// Serializes cuts so that sequence numbers follow the order in which tables were sealed.
+    cut: tokio::sync::Mutex<()>,
+}
+
+impl std::fmt::Debug for Ingester {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ingester")
+            .field("config", &self.config)
+            .field("parts", &self.parts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Ingester {
+    /// Opens the data directory of `config` and recovers the parts left in it.
+    ///
+    /// Must not be called while another ingester uses the same data directory.
+    pub fn open(config: IngesterConfig) -> Result<Self> {
+        config.validate()?;
+        let parts = LocalParts::open(&config.data_dir)?;
+        let tenants = Tenants::new(config.rw2.ingest().schema().clone(), config.limits);
+        Ok(Self {
+            config,
+            tenants,
+            parts,
+            session: default_session(),
+            decoders: Mutex::default(),
+            flush_needed: tokio::sync::Notify::new(),
+            cut: tokio::sync::Mutex::const_new(()),
+        })
+    }
+
+    /// Returns the configuration.
+    #[must_use]
+    pub fn config(&self) -> &IngesterConfig {
+        &self.config
+    }
+
+    /// Decodes a Remote Write 2.0 HTTP request body and commits its samples for `tenant_id`.
+    ///
+    /// `content_type` and `content_encodings` are the values of the request's `Content-Type` and
+    /// `Content-Encoding` headers. This decodes and copies the whole request on the calling
+    /// thread, so async callers should run it with [`tokio::task::spawn_blocking`].
+    ///
+    /// Commits all samples of the request or none. Fails with [`Error::LocalPartsFull`] when local
+    /// parts reach [`IngesterConfig::max_local_bytes`], and with a storage error when memory is
+    /// full; [`Error::http_status_code`] maps both to 429 so that senders retry.
+    pub fn push_rw2<'a>(
+        &self,
+        tenant_id: &str,
+        content_type: &str,
+        content_encodings: impl IntoIterator<Item = &'a str>,
+        body: &[u8],
+    ) -> Result<Rw2ResponseHeaders> {
+        validate_tenant_id(tenant_id)?;
+        // Reject before decoding when there is no room, so that a backlog costs no CPU.
+        let used = self.parts.bytes();
+        if used >= self.config.max_local_bytes {
+            return Err(Error::LocalPartsFull {
+                used,
+                limit: self.config.max_local_bytes,
+            });
+        }
+        if self.tenants.total_bytes() >= self.config.limits.max_total_bytes {
+            self.flush_needed.notify_one();
+            return Err(prometheus_storage::Error::TotalFull.into());
+        }
+
+        let mut decoder = self
+            .decoders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Rw2Decoder::new(self.config.rw2.clone()));
+        let decoded = decoder.decode_http(content_type, content_encodings, body);
+        {
+            let mut pool = self.decoders.lock().unwrap_or_else(PoisonError::into_inner);
+            if pool.len() < self.config.max_inflight_requests {
+                pool.push(decoder);
+            }
+        }
+        let (batch, stats) = decoded?;
+
+        if batch.batch.num_rows() > 0 {
+            let table = self.tenants.table(tenant_id)?;
+            let mut appender = table.appender();
+            if let Err(e) = appender.append_chunk_batch(&batch.batch) {
+                if matches!(
+                    e,
+                    prometheus_storage::Error::SamplesFull | prometheus_storage::Error::TotalFull
+                ) {
+                    self.flush_needed.notify_one();
+                }
+                return Err(e.into());
+            }
+            appender.commit();
+            self.maybe_request_flush(&table);
+        }
+        Ok(Rw2ResponseHeaders::from(stats))
+    }
+
+    /// Wakes the cut loop if `table` holds a full table's worth of samples, which means a table
+    /// was sealed by size, or half of its sample memory.
+    fn maybe_request_flush(&self, table: &MemTable) {
+        let limits = &self.config.limits.per_tenant;
+        if table.len() >= limits.max_table_samples
+            || table.sample_bytes() >= limits.max_sample_bytes / 2
+        {
+            self.flush_needed.notify_one();
+        }
+    }
+
+    /// Waits until a push asks for sealed tables to be written early, see
+    /// [`flush_sealed`](Self::flush_sealed).
+    pub(crate) async fn flush_requested(&self) {
+        self.flush_needed.notified().await;
+    }
+
+    /// Seals the samples committed so far and writes them to local parts, one per sealed table.
+    ///
+    /// Samples leave memory only after their part is durable. If writing a part fails, its table
+    /// stays in memory and is written by a later call; other tenants are still cut, and the first
+    /// error is returned. Cancelling the future is safe in the same way.
+    ///
+    /// A table that cannot be built into a batch at all, because its labels exceed what one batch
+    /// holds, would fail on every retry. Its samples are dropped and counted in
+    /// [`CutReport::dropped_samples`].
+    pub async fn cut_parts(&self) -> Result<CutReport> {
+        self.cut(true).await
+    }
+
+    /// Like [`cut_parts`](Self::cut_parts), but writes only tables that are already sealed, for
+    /// example because they reached [`Limits::max_table_samples`](prometheus_storage::Limits),
+    /// and seals active tables only where memory is at least half full. This avoids cutting
+    /// small parts.
+    pub async fn flush_sealed(&self) -> Result<CutReport> {
+        self.cut(false).await
+    }
+
+    async fn cut(&self, rotate_all: bool) -> Result<CutReport> {
+        let _cutting = self.cut.lock().await;
+        let mut report = CutReport::default();
+        let mut first_error = None;
+        let limits = &self.config.limits;
+        // Memory can run out before any table is full enough to be sealed by size. Then seal the
+        // active tables early, because nothing else frees memory.
+        let total_low = self.tenants.total_bytes() >= limits.max_total_bytes / 2;
+        for (tenant_id, table) in self.tenants.tables() {
+            if rotate_all
+                || total_low
+                || table.sample_bytes() >= limits.per_tenant.max_sample_bytes / 2
+            {
+                table.rotate();
+            }
+            if let Err(e) = self.cut_tenant(&tenant_id, &table, &mut report).await {
+                first_error.get_or_insert(e);
+            }
+        }
+        self.tenants.remove_unused();
+        first_error.map_or(Ok(report), Err)
+    }
+
+    async fn cut_tenant(
+        &self,
+        tenant_id: &str,
+        table: &MemTable,
+        report: &mut CutReport,
+    ) -> Result<()> {
+        while let Some(sealed) = table.next_flush() {
+            // Building copies and sorts the whole table, so keep it off the async workers.
+            let (sealed, built) = tokio::task::spawn_blocking(move || {
+                let built = sealed.build();
+                (sealed, built)
+            })
+            .await?;
+            let built = match built {
+                Ok(built) => built,
+                Err(e) => {
+                    // The table fails the same way on every retry and would block the tables
+                    // behind it forever, so give up its samples.
+                    eprintln!(
+                        "error: dropping {} samples of tenant {tenant_id}: {e}",
+                        sealed.sample_count()
+                    );
+                    report.dropped_samples += sealed.sample_count() as u64;
+                    sealed.finish();
+                    continue;
+                }
+            };
+            let (_, path) = self.parts.next(tenant_id)?;
+            let meta =
+                match write_vortex_file(&self.session, &path, &built, self.config.preset).await {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        // A failed directory `fsync` after the rename leaves a file that may not be
+                        // durable. Remove it, so that the retry writes the table into a new part.
+                        let _ = std::fs::remove_file(&path);
+                        return Err(e.into());
+                    }
+                };
+            self.parts.added(meta.size_bytes);
+            sealed.finish();
+            report.parts += 1;
+            report.samples += meta.sample_count;
+            report.bytes += meta.size_bytes;
+        }
+        Ok(())
+    }
+
+    /// Returns all local parts, sorted by tenant and then by sequence number.
+    pub fn list_parts(&self) -> Result<Vec<Part>> {
+        self.parts.list()
+    }
+
+    /// Deletes a local part, for example once it is uploaded. Deleting a part that is already gone
+    /// succeeds.
+    pub fn remove_part(&self, part: &Part) -> Result<()> {
+        self.parts.remove(part)
+    }
+
+    /// Returns the bytes local parts take up on disk.
+    #[must_use]
+    pub fn local_bytes(&self) -> u64 {
+        self.parts.bytes()
+    }
+
+    /// Returns the memory used by the samples and series of all tenants.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.tenants.total_bytes()
+    }
+}
