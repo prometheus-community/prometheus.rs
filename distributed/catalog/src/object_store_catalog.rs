@@ -242,8 +242,8 @@ impl CatalogSnapshot {
         self.version = entry.version;
     }
 
-    pub(crate) fn prune(&self, query: &PruneQuery) -> Vec<FileDescriptor> {
-        let mut matched: Vec<FileDescriptor> = self
+    pub(crate) fn prune(&self, query: &PruneQuery) -> Vec<Arc<FileDescriptor>> {
+        let mut matched: Vec<Arc<FileDescriptor>> = self
             .active
             .values()
             .filter(|f| {
@@ -265,7 +265,7 @@ impl CatalogSnapshot {
                 }
                 true
             })
-            .map(|f| (**f).clone())
+            .cloned()
             .collect();
         matched.sort_by(|a, b| {
             a.min_ts
@@ -531,7 +531,7 @@ impl ObjectStoreCatalogReader {
 
 #[async_trait]
 impl CatalogReader for ObjectStoreCatalogReader {
-    async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<FileDescriptor>> {
+    async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<Arc<FileDescriptor>>> {
         if !validate_prune_query(query)? {
             return Ok(Vec::new());
         }

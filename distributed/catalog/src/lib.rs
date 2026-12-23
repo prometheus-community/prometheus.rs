@@ -30,6 +30,8 @@ pub use view::{
     run_catalog_refresh,
 };
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use object_store::path::Path as ObjectPath;
 use prometheus_schema::FileMeta;
@@ -367,7 +369,7 @@ pub(crate) fn validate_prune_query(query: &PruneQuery) -> Result<bool> {
 #[async_trait]
 pub trait CatalogReader: Send + Sync {
     /// Returns active file descriptors overlapping `query`.
-    async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<FileDescriptor>>;
+    async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<Arc<FileDescriptor>>>;
 
     /// Returns retired file tombstones for garbage collection.
     async fn retired_files(&self) -> Result<Vec<RetiredFile>>;

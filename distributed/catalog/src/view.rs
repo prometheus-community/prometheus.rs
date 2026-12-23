@@ -56,14 +56,9 @@ impl CatalogObservation {
 
     /// Returns active files present in this observation that were not active in `previous`.
     #[must_use]
-    pub fn added_since(&self, previous: Option<&Self>) -> Vec<FileDescriptor> {
+    pub fn added_since(&self, previous: Option<&Self>) -> Vec<Arc<FileDescriptor>> {
         let Some(prev) = previous else {
-            return self
-                .snapshot
-                .active
-                .values()
-                .map(|file| (**file).clone())
-                .collect();
+            return self.snapshot.active.values().cloned().collect();
         };
         if prev.snapshot.version == self.snapshot.version {
             return Vec::new();
@@ -72,7 +67,7 @@ impl CatalogObservation {
             .active
             .iter()
             .filter(|(id, _)| !prev.snapshot.active.contains_key(*id))
-            .map(|(_, file)| (**file).clone())
+            .map(|(_, file)| Arc::clone(file))
             .collect()
     }
 
@@ -236,7 +231,7 @@ impl CatalogView {
 
 #[async_trait]
 impl CatalogReader for CatalogView {
-    async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<FileDescriptor>> {
+    async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<Arc<FileDescriptor>>> {
         if !validate_prune_query(query)? {
             return Ok(Vec::new());
         }
@@ -370,7 +365,7 @@ async fn refresh_once(
 
 async fn prewarm_tails(
     store: &dyn ObjectStore,
-    files: &[FileDescriptor],
+    files: &[Arc<FileDescriptor>],
     tail_bytes: u64,
     concurrency: usize,
     max_files: Option<usize>,

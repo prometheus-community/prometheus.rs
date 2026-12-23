@@ -590,7 +590,7 @@ async fn register_l0_rejects_nonzero_level_and_preserves_existing_active_descrip
         .await
         .unwrap();
     assert_eq!(active.len(), 1);
-    assert_eq!(active[0], original_l1);
+    assert_eq!(active[0].as_ref(), &original_l1);
 }
 
 #[tokio::test]
@@ -1340,7 +1340,7 @@ async fn sync_stops_at_missing_commit_and_recovers() {
         .await
         .unwrap()
         .into_iter()
-        .map(|f| f.file_id)
+        .map(|f| f.file_id.clone())
         .collect();
     assert_eq!(ids, vec!["f1", "f2", "f3"]);
 
@@ -1601,12 +1601,13 @@ async fn catalog_view_serves_cached_snapshot_within_max_staleness_and_refreshes_
 
     faulty.list_calls.store(0, Ordering::SeqCst);
     for _ in 0..5 {
-        let active = view
+        let cached = view
             .prune_files(&PruneQuery::new("t1", 0, 1_000))
             .await
             .unwrap();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].file_id, "f1");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].file_id, "f1");
+        assert!(Arc::ptr_eq(&active[0], &cached[0]));
         assert!(view.retired_files().await.unwrap().is_empty());
     }
     assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 0);
