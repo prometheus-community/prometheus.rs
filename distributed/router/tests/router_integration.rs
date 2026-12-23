@@ -201,6 +201,19 @@ fn tcp_incoming(
     })
 }
 
+fn counting_tcp_incoming(
+    listener: tokio::net::TcpListener,
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+) -> impl Stream<Item = Result<tokio::net::TcpStream, std::io::Error>> {
+    futures_util::stream::unfold((listener, accepted), |(l, count)| async move {
+        let res = l.accept().await.map(|(s, _)| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            s
+        });
+        Some((res, (l, count)))
+    })
+}
+
 async fn spawn_mock_ingester_with_max_bytes(
     id: &str,
     max_batch_bytes: usize,
@@ -1079,4 +1092,141 @@ async fn ingester_internal_error_maps_to_http_500_and_grpc_internal() {
     assert_eq!(ingest_err.grpc_status().code(), tonic::Code::Internal);
 
     h0.abort();
+}
+
+#[tokio::test]
+async fn forwarder_reuses_single_connection_across_concurrent_timeouts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let sink = Arc::new(MockIngester::new());
+    let svc = CanonicalFlightService::new(Arc::clone(&sink)).into_server();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted_srv = Arc::clone(&accepted);
+    let handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(counting_tcp_incoming(listener, accepted_srv))
+            .await;
+    });
+
+    let peer = Peer::new("ingester-0", format!("http://{addr}"));
+    let forwarder = Arc::new(FlightForwarder::new(Duration::from_millis(150)));
+    let router = Arc::new(Router::with_components(
+        Arc::new(StaticDiscovery::new(vec![peer])),
+        Arc::new(RendezvousRouter),
+        forwarder,
+        ShardByLabels::default(),
+    ));
+
+    let body = encode_rw2_snappy(&[("up", "api", "pod-1", &[(1_000, 1.0)])]);
+    let mut decoder = prometheus_ingest::Rw2Decoder::new(Rw2Config::default());
+    let decoded = decoder
+        .decode_http(RW2_CONTENT_TYPE, ["snappy"], &body)
+        .unwrap();
+
+    // Warm up with concurrent healthy writes: single-flight channel creation opens 1 connection.
+    let warmup =
+        futures_util::future::join_all((0..5).map(|_| router.route_batch("prod", &decoded.batch)))
+            .await;
+    for res in warmup {
+        assert!(res.is_ok(), "unexpected warmup error: {res:?}");
+    }
+    assert_eq!(accepted.load(Ordering::Relaxed), 1);
+
+    // Hang the sink and send 3 rounds of 20 concurrent calls that all time out. Because channels
+    // are not evicted on timeout, no new connections should be opened.
+    sink.set_hang(true);
+    for _ in 0..3 {
+        let results = futures_util::future::join_all(
+            (0..20).map(|_| router.route_batch("prod", &decoded.batch)),
+        )
+        .await;
+        for res in results {
+            assert_eq!(res.unwrap_err().http_status_code(), 503);
+        }
+    }
+    assert_eq!(
+        accepted.load(Ordering::Relaxed),
+        1,
+        "concurrent timeouts must not burst new TCP connections"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn forwarder_reconnects_automatically_after_ingester_restart() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let sink1 = Arc::new(MockIngester::new());
+    let svc1 = CanonicalFlightService::new(Arc::clone(&sink1)).into_server();
+    let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener1.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let accepted1 = Arc::clone(&accepted);
+    let handle1 = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(svc1)
+            .serve_with_incoming_shutdown(counting_tcp_incoming(listener1, accepted1), async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let peer = Peer::new("ingester-0", format!("http://{addr}"));
+    let router = Arc::new(Router::with_components(
+        Arc::new(StaticDiscovery::new(vec![peer])),
+        Arc::new(RendezvousRouter),
+        Arc::new(FlightForwarder::new(Duration::from_secs(2))),
+        ShardByLabels::default(),
+    ));
+
+    let body = encode_rw2_snappy(&[("up", "api", "pod-1", &[(1_000, 1.0)])]);
+    let mut decoder = prometheus_ingest::Rw2Decoder::new(Rw2Config::default());
+    let decoded = decoder
+        .decode_http(RW2_CONTENT_TYPE, ["snappy"], &body)
+        .unwrap();
+
+    assert_eq!(
+        router
+            .route_batch("prod", &decoded.batch)
+            .await
+            .unwrap()
+            .written_samples,
+        1
+    );
+    assert_eq!(accepted.load(Ordering::Relaxed), 1);
+
+    // Stop the ingester cleanly; calls while down must return 503 Unavailable.
+    let _ = shutdown_tx.send(());
+    handle1.await.unwrap();
+    for _ in 0..2 {
+        let err = router
+            .route_batch("prod", &decoded.batch)
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status_code(), 503);
+    }
+
+    // Restart an ingester on the same address: tonic's Channel reconnects with one new connection.
+    let sink2 = Arc::new(MockIngester::new());
+    let svc2 = CanonicalFlightService::new(Arc::clone(&sink2)).into_server();
+    let listener2 = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let accepted2 = Arc::clone(&accepted);
+    let handle2 = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(svc2)
+            .serve_with_incoming(counting_tcp_incoming(listener2, accepted2))
+            .await;
+    });
+
+    let outcome = router.route_batch("prod", &decoded.batch).await.unwrap();
+    assert_eq!(outcome.written_samples, 1);
+    assert_eq!(sink2.total_samples(), 1);
+    assert_eq!(accepted.load(Ordering::Relaxed), 2);
+
+    handle2.abort();
 }

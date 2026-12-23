@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
@@ -25,7 +26,6 @@ use prometheus_ingest::{
     DEFAULT_MAX_CANONICAL_BATCH_BYTES, IngestError, TENANT_HEADER, compact_record_batch,
     encode_canonical_flight_data,
 };
-use tokio::sync::RwLock;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
 
@@ -95,8 +95,14 @@ impl FlightForwarder {
         Ok(self)
     }
 
-    async fn channel(&self, endpoint: &str) -> Result<Channel, IngestError> {
-        if let Some(ch) = self.channels.read().await.get(endpoint).cloned() {
+    fn channel(&self, endpoint: &str) -> Result<Channel, IngestError> {
+        if let Some(ch) = self
+            .channels
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(endpoint)
+            .cloned()
+        {
             return Ok(ch);
         }
 
@@ -109,16 +115,18 @@ impl FlightForwarder {
             .http2_keep_alive_interval(DEFAULT_HTTP2_KEEPALIVE_INTERVAL)
             .keep_alive_timeout(DEFAULT_HTTP2_KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true);
-        let ch = ep.connect().await.map_err(|e| {
-            IngestError::Unavailable(format!("failed to connect to ingester {endpoint}: {e}"))
-        })?;
 
-        let mut map = self.channels.write().await;
-        Ok(map.entry(endpoint.to_owned()).or_insert(ch).clone())
-    }
-
-    async fn evict(&self, endpoint: &str) {
-        self.channels.write().await.remove(endpoint);
+        // Create one lazy `Channel` under the write lock so concurrent callers share a single
+        // dial instead of bursting connections; tonic's `Channel` reconnects automatically on
+        // transport errors without needing eager eviction.
+        let mut map = self
+            .channels
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(map
+            .entry(endpoint.to_owned())
+            .or_insert_with(|| ep.connect_lazy())
+            .clone())
     }
 }
 
@@ -131,12 +139,12 @@ impl ShardForwarder for FlightForwarder {
     ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + 'a>> {
         Box::pin(async move {
             let frames = encode_bounded_flight_chunks(tenant_id, &batch, self.max_batch_bytes)?;
-            let channel = self.channel(&peer.endpoint).await?;
+            let channel = self.channel(&peer.endpoint)?;
             let mut client = FlightServiceClient::new(channel);
             // `Endpoint::timeout` only bounds waiting for initial response headers, whereas
             // `CanonicalFlightService::do_put` returns headers immediately and runs ingestion while
             // the client drains the ack stream. Wrap the whole call to bound stuck ingesters.
-            let res = match tokio::time::timeout(
+            match tokio::time::timeout(
                 self.timeout,
                 send_flight_frames(
                     &mut client,
@@ -153,16 +161,6 @@ impl ShardForwarder for FlightForwarder {
                     "forwarding to ingester {} ({}) timed out after {:?}",
                     peer.id, peer.endpoint, self.timeout
                 ))),
-            };
-            match res {
-                Ok(written) => Ok(written),
-                Err(err) => {
-                    // Evict broken transport channels so subsequent writes reconnect cleanly.
-                    if matches!(err, IngestError::Unavailable(_)) {
-                        self.evict(&peer.endpoint).await;
-                    }
-                    Err(err)
-                }
             }
         })
     }
