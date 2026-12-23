@@ -28,6 +28,9 @@ use prometheus_vortex::{
     write_vortex_bytes,
 };
 
+// Vortex runs write compression on Tokio worker threads, so use `ProcessAlloc` to count Rust
+// allocations across all threads. `vortex-zstd` links C `libzstd`, whose `malloc` calls bypass
+// `#[global_allocator]`, so `preset=compact` `B/op` excludes C `libzstd` allocations.
 #[global_allocator]
 static ALLOC: ProcessAlloc = ProcessAlloc::new();
 
