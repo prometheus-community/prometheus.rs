@@ -1728,6 +1728,167 @@ mod tests {
         server.abort();
     }
 
+    #[derive(serde::Deserialize)]
+    struct WireFixtureFrame {
+        descriptor_type: Option<i32>,
+        descriptor_path: Vec<String>,
+        data_header_hex: String,
+        data_body_hex: String,
+        app_metadata_hex: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct WireFixture {
+        tenant_id: String,
+        sample_count: u64,
+        ack_le_hex: String,
+        frames: Vec<WireFixtureFrame>,
+    }
+
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        let (pairs, rem) = hex.as_bytes().as_chunks::<2>();
+        assert!(rem.is_empty(), "odd hex length");
+        pairs
+            .iter()
+            .map(|pair| {
+                let s = std::str::from_utf8(pair).unwrap();
+                u8::from_str_radix(s, 16).unwrap()
+            })
+            .collect()
+    }
+
+    struct FixedAckSink(u64);
+
+    impl IngestSink for FixedAckSink {
+        fn ingest(
+            &self,
+            _request: IngestRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>> {
+            let written = self.0;
+            Box::pin(async move { Ok(written) })
+        }
+    }
+
+    #[tokio::test]
+    async fn decodes_frozen_ingest_api_v1_wire_and_ack_fixture() {
+        let fixture: WireFixture =
+            serde_json::from_str(include_str!("../tests/fixtures/ingest_api_v1.json")).unwrap();
+        let fixture_frames: Vec<FlightData> = fixture
+            .frames
+            .iter()
+            .map(|f| FlightData {
+                flight_descriptor: f.descriptor_type.map(|r#type| FlightDescriptor {
+                    r#type,
+                    cmd: Vec::new().into(),
+                    path: f.descriptor_path.clone(),
+                }),
+                data_header: decode_hex(&f.data_header_hex).into(),
+                data_body: decode_hex(&f.data_body_hex).into(),
+                app_metadata: decode_hex(&f.app_metadata_hex).into(),
+            })
+            .collect();
+        let expected_ack = decode_hex(&fixture.ack_le_hex);
+
+        // Build the expected batch independently without calling `encode_ingest_flight_data`.
+        let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+        builder
+            .push_series(
+                "http_requests_total",
+                [("job", "api"), ("namespace", "prod"), ("extra", "v1")],
+                [
+                    Sample::new(1_700_000_000_000, 42.5),
+                    Sample::new(1_700_000_015_000, STALE_NAN),
+                ],
+            )
+            .unwrap();
+        let expected_batch = builder.finish().unwrap().batch;
+
+        // Decode the checked-in v1 wire stream directly.
+        let decoded =
+            decode_ingest_flight_data(&fixture_frames, DEFAULT_MAX_INGEST_BATCH_BYTES).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].tenant_id, fixture.tenant_id);
+        assert_eq!(decoded[0].sample_count, fixture.sample_count);
+        assert_eq!(decoded[0].batch, expected_batch);
+        let values = decoded[0]
+            .batch
+            .column_by_name(COL_SAMPLES)
+            .unwrap()
+            .as_list::<i32>()
+            .values()
+            .as_struct()
+            .column(1)
+            .as_primitive::<arrow_array::types::Float64Type>()
+            .values();
+        assert_eq!(values[0], 42.5);
+        assert_eq!(values[1].to_bits(), STALE_NAN_BITS);
+
+        // Stream the frozen v1 frames to a live server and check the exact wire ack bytes.
+        let sink = Arc::new(RecordingSink::new());
+        let (addr, server) = spawn_ingest_server(IngestFlightService::new(Arc::clone(&sink))).await;
+        let mut client = connect_ingest_client(format!("http://{addr}"))
+            .await
+            .unwrap();
+        let mut acks = client
+            .do_put(Request::new(futures_util::stream::iter(
+                fixture_frames.clone(),
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        let ack = acks.message().await.unwrap().expect("fixture ack");
+        assert!(acks.message().await.unwrap().is_none());
+        assert_eq!(ack.app_metadata.as_ref(), expected_ack.as_slice());
+        server.abort();
+
+        // Catch symmetric ack endianness flips by verifying a multi-byte LE value independently on
+        // the server encoder and client decoder.
+        const MULTI_BYTE_COUNT: u64 = 0x0102_0304_0506_0708;
+        const MULTI_BYTE_LE: [u8; 8] = [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixed_addr = listener.local_addr().unwrap();
+        let fixed_server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    IngestFlightService::new(Arc::new(FixedAckSink(MULTI_BYTE_COUNT)))
+                        .into_server(),
+                )
+                .serve_with_incoming(tokio_stream_from_listener(listener))
+                .await;
+        });
+        let mut fixed_client = connect_ingest_client(format!("http://{fixed_addr}"))
+            .await
+            .unwrap();
+        let mut fixed_acks = fixed_client
+            .do_put(Request::new(futures_util::stream::iter(fixture_frames)))
+            .await
+            .unwrap()
+            .into_inner();
+        let fixed_ack = fixed_acks.message().await.unwrap().expect("fixed ack");
+        assert_eq!(fixed_ack.app_metadata.as_ref(), &MULTI_BYTE_LE);
+        fixed_server.abort();
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(FlightServiceServer::new(MockFlightService {
+                    do_put: MockDoPut::StaticAcks(vec![MULTI_BYTE_LE.to_vec()]),
+                }))
+                .serve_with_incoming(tokio_stream_from_listener(mock_listener))
+                .await;
+        });
+        let mut mock_client = connect_ingest_client(format!("http://{mock_addr}"))
+            .await
+            .unwrap();
+        let decoded_count = send_ingest_batch(&mut mock_client, "team-fixture", &expected_batch)
+            .await
+            .unwrap();
+        assert_eq!(decoded_count, MULTI_BYTE_COUNT);
+        mock_server.abort();
+    }
+
     enum MockDoPut {
         StaticAcks(Vec<Vec<u8>>),
         NeverReturn,
