@@ -760,6 +760,17 @@ impl<S: IngestSink> FlightService for IngestFlightService<S> {
                     match st.stream.next().await {
                         Some(Err(status)) => {
                             st.done = true;
+                            // Tonic rejects frames above `max_decoding_message_size` with
+                            // `OutOfRange`; translate that to `PayloadTooLarge` (413) so callers
+                            // still get the configured limit when exceeding the 64 KiB headroom.
+                            let status = if status.code() == tonic::Code::OutOfRange {
+                                IngestError::PayloadTooLarge {
+                                    limit: st.decoder.max_batch_bytes,
+                                }
+                                .grpc_status()
+                            } else {
+                                status
+                            };
                             return Some((Err(status), st));
                         }
                         Some(Ok(msg)) => match st.decoder.push_frame(&msg) {
@@ -1595,6 +1606,36 @@ mod tests {
             "expected PayloadTooLarge {{ limit: {limit} }}, got {err:?}"
         );
         err_server.abort();
+
+        // Well over the limit (> 64 KiB past `max_batch_bytes`) hits tonic's decode cap and must
+        // still return `PayloadTooLarge` (413), not `InvalidRequest` (400).
+        let huge_batch = sample_prom_batch(&cfg, 500);
+        let huge_frames = encode_ingest_flight_data("tenant-a", &huge_batch).unwrap();
+        let huge_frame_bytes = huge_frames
+            .iter()
+            .map(|f| f.data_header.len() + f.data_body.len())
+            .max()
+            .unwrap();
+        let small_limit = 16 * 1024usize;
+        assert!(
+            huge_frame_bytes > small_limit + 64 * 1024,
+            "test fixture must exceed tonic's 64 KiB framing headroom (frame={huge_frame_bytes})"
+        );
+        let huge_service = IngestFlightService::new(Arc::new(RecordingSink::new()))
+            .with_max_batch_bytes(small_limit)
+            .unwrap();
+        let (huge_addr, huge_server) = spawn_ingest_server(huge_service).await;
+        let mut huge_client = connect_ingest_client(format!("http://{huge_addr}"))
+            .await
+            .unwrap();
+        let err = send_ingest_batch(&mut huge_client, "tenant-a", &huge_batch)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IngestError::PayloadTooLarge { limit: got } if got == small_limit),
+            "expected PayloadTooLarge {{ limit: {small_limit} }}, got {err:?}"
+        );
+        huge_server.abort();
     }
 
     enum MockDoPut {
