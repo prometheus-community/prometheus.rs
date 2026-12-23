@@ -341,9 +341,14 @@ fn ingest_error_from_status(status: Status) -> IngestError {
         tonic::Code::Unavailable
         | tonic::Code::DeadlineExceeded
         | tonic::Code::Aborted
-        // Tonic uses these for its own transport failures and client-side timeouts.
-        | tonic::Code::Cancelled
-        | tonic::Code::Unknown => IngestError::Unavailable(status.message().to_owned()),
+        // Tonic uses `Cancelled` for client-side request timeouts.
+        | tonic::Code::Cancelled => IngestError::Unavailable(status.message().to_owned()),
+        // Tonic wraps local transport and HTTP/2 failures as `Code::Unknown` with an underlying
+        // source error; a remote server returning `Code::Unknown` over the wire has no source and
+        // is treated as permanent.
+        tonic::Code::Unknown if std::error::Error::source(&status).is_some() => {
+            IngestError::Unavailable(status.message().to_owned())
+        }
         tonic::Code::InvalidArgument => IngestError::InvalidRequest(status.message().to_owned()),
         tonic::Code::OutOfRange
         | tonic::Code::FailedPrecondition
@@ -1521,7 +1526,6 @@ mod tests {
             Code::DeadlineExceeded,
             Code::Aborted,
             Code::Cancelled,
-            Code::Unknown,
         ] {
             assert!(
                 matches!(
@@ -1531,6 +1535,13 @@ mod tests {
                 "expected Unavailable for {code:?}"
             );
         }
+        // Tonic-originated transport errors carry a source error on `Code::Unknown` and are transient.
+        let transport_unknown = Status::from_error(Box::new(std::io::Error::other("transport")));
+        assert_eq!(transport_unknown.code(), Code::Unknown);
+        assert!(matches!(
+            ingest_error_from_status(transport_unknown),
+            IngestError::Unavailable(_)
+        ));
         for code in [
             Code::InvalidArgument,
             Code::OutOfRange,
@@ -1552,6 +1563,7 @@ mod tests {
             Code::Unauthenticated,
             Code::Internal,
             Code::DataLoss,
+            Code::Unknown,
         ] {
             assert!(
                 matches!(
@@ -1641,6 +1653,7 @@ mod tests {
     enum MockDoPut {
         StaticAcks(Vec<Vec<u8>>),
         NeverReturn,
+        ReturnError(Status),
     }
 
     struct MockFlightService {
@@ -1696,6 +1709,7 @@ mod tests {
         ) -> Result<Response<Self::DoPutStream>, Status> {
             match &self.do_put {
                 MockDoPut::NeverReturn => std::future::pending().await,
+                MockDoPut::ReturnError(status) => Err(status.clone()),
                 MockDoPut::StaticAcks(acks) => {
                     let incoming = request.into_inner();
                     let acks = std::collections::VecDeque::from(acks.clone());
@@ -1921,5 +1935,30 @@ mod tests {
             "expected dropped-socket transport error to map to Unavailable, got {err:?}"
         );
         drop_peer.await.unwrap();
+
+        // Case 3: a remote server returning `Code::Unknown` over the wire has no local source
+        // error and must map to permanent `Internal`, not retryable `Unavailable`.
+        let unk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unk_addr = unk_listener.local_addr().unwrap();
+        let unk_incoming = tokio_stream_from_listener(unk_listener);
+        let unk_server = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(FlightServiceServer::new(MockFlightService {
+                    do_put: MockDoPut::ReturnError(Status::unknown("unexpected handler panic")),
+                }))
+                .serve_with_incoming(unk_incoming)
+                .await;
+        });
+        let mut unk_client = connect_ingest_client(format!("http://{unk_addr}"))
+            .await
+            .unwrap();
+        let err = send_ingest_batch(&mut unk_client, "tenant-a", &batch)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, IngestError::Internal(_)),
+            "expected remote Code::Unknown to map to Internal, got {err:?}"
+        );
+        unk_server.abort();
     }
 }
