@@ -104,6 +104,17 @@ impl IngesterConfig {
                 "max_local_bytes must be greater than zero".to_owned(),
             ));
         }
+        let per_tenant = &self.limits.per_tenant;
+        let tenant_bytes = per_tenant
+            .max_sample_bytes
+            .saturating_add(per_tenant.max_series_bytes);
+        if tenant_bytes > self.limits.max_total_bytes {
+            return Err(Error::InvalidConfig(format!(
+                "the samples and series of one tenant may use {tenant_bytes} bytes, more than the \
+                 {} bytes of all tenants",
+                self.limits.max_total_bytes
+            )));
+        }
         validate_tenant_id(&self.default_tenant_id)
             .map_err(|e| Error::InvalidConfig(format!("default_tenant_id: {e}")))
     }
@@ -134,12 +145,15 @@ mod tests {
         zero_inflight.max_inflight_requests = 0;
         let mut bad_tenant = IngesterConfig::new("data");
         bad_tenant.default_tenant_id = "a/b".to_owned();
+        let mut tenant_over_total = IngesterConfig::new("data");
+        tenant_over_total.limits.max_total_bytes = 512 << 20;
         for config in [
             empty_dir,
             zero_interval,
             zero_bytes,
             zero_inflight,
             bad_tenant,
+            tenant_over_total,
         ] {
             assert!(
                 matches!(config.validate(), Err(Error::InvalidConfig(_))),

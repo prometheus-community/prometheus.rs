@@ -15,10 +15,17 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::{CutReport, Ingester, Result};
+
+/// How often the last cut before exit is tried.
+const LAST_CUT_ATTEMPTS: u32 = 3;
+/// Wait between attempts of the last cut. With [`LAST_CUT_ATTEMPTS`], it fits in the time that
+/// `prom-ingester` leaves after draining requests within Kubernetes' default grace period.
+const LAST_CUT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Cuts parts every [`IngesterConfig::part_interval`](crate::IngesterConfig::part_interval) until
 /// `shutdown` completes, then cuts one last time so that no committed sample stays only in memory.
@@ -29,7 +36,13 @@ use crate::{CutReport, Ingester, Result};
 /// Errors are printed to stderr and retried later, since samples whose part could not be written
 /// stay in memory. Stop accepting writes before `shutdown` completes, or samples committed after
 /// the last cut are lost.
-pub async fn run_ingester_cut(ingester: Arc<Ingester>, shutdown: impl Future<Output = ()>) {
+///
+/// The last cut is tried up to three times, a second apart. Its error is returned, because the samples
+/// still in memory are lost once the process exits.
+pub async fn run_ingester_cut(
+    ingester: Arc<Ingester>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<CutReport> {
     let period = ingester.config().part_interval;
     let mut ticks = tokio::time::interval_at(Instant::now() + period, period);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -47,7 +60,21 @@ pub async fn run_ingester_cut(ingester: Arc<Ingester>, shutdown: impl Future<Out
             }
         }
     }
-    report(ingester.cut_parts().await);
+    let mut attempt = 1;
+    loop {
+        match ingester.cut_parts().await {
+            Ok(cut) => return Ok(cut),
+            Err(e) if attempt < LAST_CUT_ATTEMPTS => {
+                eprintln!(
+                    "error: cutting local parts before exit (attempt {attempt} of \
+                     {LAST_CUT_ATTEMPTS}): {e}"
+                );
+                tokio::time::sleep(LAST_CUT_RETRY_DELAY).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Prints problems and returns whether the cut succeeded.

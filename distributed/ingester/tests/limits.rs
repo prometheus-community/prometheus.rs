@@ -116,7 +116,7 @@ async fn cut_loop_flushes_sealed_tables_before_the_next_tick() {
     assert!(ingester.list_parts().unwrap().len() >= 8);
 
     stop.send(()).unwrap();
-    cutter.await.unwrap();
+    cutter.await.unwrap().unwrap();
     let parts = ingester.list_parts().unwrap();
     let mut samples = 0;
     for part in &parts {

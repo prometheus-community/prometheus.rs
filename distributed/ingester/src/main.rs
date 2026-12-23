@@ -37,7 +37,9 @@ flags:
   --storage.path=<dir>                  directory for local parts (default data/)
   --ingester.part-interval=<duration>   how often samples are cut into a part (default 10s)
   --ingester.max-local-bytes=<bytes>    reject writes with 429 once parts take this much (default 10GiB)
-  --ingester.max-memory-bytes=<bytes>   memory for samples and series of all tenants (default 1GiB)
+  --ingester.max-memory-bytes=<bytes>   memory for samples and series of all tenants (default 1GiB);
+                                        one tenant gets up to half of it for samples and
+                                        a quarter for series
   --ingester.default-tenant=<id>        tenant of writes without X-Scope-OrgID (default anonymous)
   --ingester.replica-label=<name>       HA replica label to drop, so that the samples of all
                                         replicas of a series are deduplicated; repeatable
@@ -143,7 +145,13 @@ async fn serve(
     };
 
     let _ = stop_cutting.send(());
-    cutter.await?;
+    // Losing samples is worse than a server error, so report the cut first.
+    if let Err(e) = cutter.await? {
+        return Err(format!(
+            "cutting the last part failed, samples committed since the previous cut are lost: {e}"
+        )
+        .into());
+    }
     result?;
     Ok(())
 }
@@ -247,6 +255,9 @@ impl Flags {
         config.part_interval = self.part_interval;
         config.max_local_bytes = self.max_local_bytes;
         config.limits.max_total_bytes = self.max_memory_bytes;
+        // Keep the default split, so that a single tenant can use most of the memory.
+        config.limits.per_tenant.max_sample_bytes = self.max_memory_bytes / 2;
+        config.limits.per_tenant.max_series_bytes = self.max_memory_bytes / 4;
         config.default_tenant_id.clone_from(&self.default_tenant_id);
         Ok(config)
     }
@@ -334,6 +345,9 @@ mod tests {
         );
         let config = flags.config().unwrap();
         assert_eq!(config.limits.max_total_bytes, 256 << 20);
+        assert_eq!(config.limits.per_tenant.max_sample_bytes, 128 << 20);
+        assert_eq!(config.limits.per_tenant.max_series_bytes, 64 << 20);
+        config.validate().unwrap();
         assert_eq!(
             config.rw2.ingest().replica_labels(),
             ["__replica__", "replica"]

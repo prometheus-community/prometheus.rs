@@ -304,6 +304,12 @@ impl MemTable {
         self.len() == 0
     }
 
+    /// Returns the samples after which a table is sealed: [`Limits::max_table_samples`] after
+    /// rounding and capping. A [`len`](Self::len) of at least this means a table is sealed.
+    pub fn max_table_samples(&self) -> usize {
+        self.inner.max_table_segments * SEGMENT_LEN
+    }
+
     /// Returns the memory used by samples, including those staged in appenders or held by snapshots.
     /// Never exceeds [`Limits::max_sample_bytes`].
     pub fn sample_bytes(&self) -> usize {
@@ -923,6 +929,7 @@ mod tests {
             ..LIMITS
         });
         let max = 2 * SEGMENT_LEN;
+        assert_eq!(table.max_table_samples(), max);
         let up = table.register("up", []).unwrap();
         let mut appender = table.appender();
         let (staged, err) = fill(&mut appender, up);
@@ -946,7 +953,7 @@ mod tests {
                 max_table_samples,
                 ..LIMITS
             });
-            let max = table.inner.max_table_segments * SEGMENT_LEN;
+            let max = table.max_table_samples();
             assert!(i32::try_from(max).is_ok());
             assert!(i32::try_from(max + SEGMENT_LEN).is_err());
         }
