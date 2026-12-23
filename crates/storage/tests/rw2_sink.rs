@@ -158,12 +158,17 @@ fn replicas_duplicates_and_stale_markers_build_the_same_batch() {
 
 #[test]
 fn requests_that_do_not_fit_stage_no_samples() {
-    let symbols = ["", "__name__", "up", "job", "api"];
+    let symbols = ["", "__name__", "up", "job", "api", "web"];
     let samples: Vec<_> = (0..2_000).map(|ts| (ts, 1.0)).collect();
-    let request = request(&symbols, &[(&[1, 2, 3, 4], &samples)]);
+    // The first series fits on its own. The second needs a second segment, for which there is no
+    // room.
+    let request = request(
+        &symbols,
+        &[(&[1, 2, 3, 5], &[(1, 1.0)]), (&[1, 2, 3, 4], &samples)],
+    );
     let table = MemTable::new(
         SchemaConfig::default(),
-        Limits::new(1 << 10, 65_536, 4 << 20),
+        Limits::new(30_000, 65_536, 4 << 20),
     );
     let mut decoder = decoder();
     let decoded = decoder.decode_protobuf_series(&request).unwrap();
