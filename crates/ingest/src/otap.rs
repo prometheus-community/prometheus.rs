@@ -39,6 +39,7 @@ use prometheus_schema::{COL_NAME, ChunkBatchBuilder, PromBatch, STALE_NAN, Sampl
 
 use crate::decompress::DEFAULT_MAX_BODY_BYTES;
 use crate::error::IngestError;
+use crate::rw2::DEFAULT_MAX_EXPANDED_LABEL_BYTES;
 use crate::schema::{IngestConfig, IngestStats};
 
 /// Default maximum scalar data points accepted in a single OTAP batch.
@@ -381,6 +382,8 @@ pub struct OtapConfig {
     max_labels_per_series: usize,
     /// Maximum cumulative normalized labels allowed across all series in a batch.
     max_total_labels_per_batch: usize,
+    /// Maximum total expanded label bytes across all emitted chunks in a single batch.
+    max_expanded_label_bytes: usize,
 }
 
 impl Default for OtapConfig {
@@ -395,6 +398,7 @@ impl Default for OtapConfig {
             max_samples_per_batch: DEFAULT_MAX_OTAP_SAMPLES_PER_BATCH,
             max_labels_per_series: DEFAULT_MAX_OTAP_LABELS_PER_SERIES,
             max_total_labels_per_batch: DEFAULT_MAX_OTAP_TOTAL_LABELS_PER_BATCH,
+            max_expanded_label_bytes: DEFAULT_MAX_EXPANDED_LABEL_BYTES,
         }
     }
 }
@@ -579,6 +583,24 @@ impl OtapConfig {
     #[must_use]
     pub const fn max_total_labels_per_batch(&self) -> usize {
         self.max_total_labels_per_batch
+    }
+
+    /// Sets the maximum total expanded label bytes across emitted chunks in one batch,
+    /// preventing dictionary-encoded attribute fan-out amplification.
+    pub fn with_max_expanded_label_bytes(mut self, max_bytes: usize) -> Result<Self, IngestError> {
+        if max_bytes == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_expanded_label_bytes must be greater than zero".to_owned(),
+            ));
+        }
+        self.max_expanded_label_bytes = max_bytes;
+        Ok(self)
+    }
+
+    /// Returns the maximum total expanded label bytes allowed per batch.
+    #[must_use]
+    pub const fn max_expanded_label_bytes(&self) -> usize {
+        self.max_expanded_label_bytes
     }
 
     #[inline]
@@ -2570,6 +2592,7 @@ impl OtapNormalizer {
         let mut pending_metric_name: &str = "";
         let mut pending_attr_slice = AttrSlice::Empty;
         let mut pending_labels: Vec<(&str, LabelVal<'_>)> = Vec::with_capacity(16);
+        let mut pending_label_bytes = 0usize;
         self.pending_samples.clear();
         self.fmt_buf.clear();
 
@@ -2588,7 +2611,38 @@ impl OtapNormalizer {
             } else {
                 None
             };
+        let chunk_cap = self.config.ingest.schema().max_samples_per_chunk();
+        let max_expanded_label_bytes = self.config.max_expanded_label_bytes;
+        let mut expanded_label_bytes = 0usize;
         let mut total_labels = 0usize;
+
+        let flush_series = |builder: &mut ChunkBatchBuilder,
+                            stats: &mut IngestStats,
+                            expanded_label_bytes: &mut usize,
+                            name: &str,
+                            labels: &[(&str, LabelVal<'_>)],
+                            label_bytes: usize,
+                            fmt_buf: &str,
+                            samples: &mut Vec<Sample>|
+         -> Result<(), IngestError> {
+            // Guard against dictionary-encoded label amplification (and multi-chunk fan-out)
+            // mirroring `Rw2Decoder::max_expanded_label_bytes`.
+            let chunks = chunk_cap.map_or(1, |cap| samples.len().div_ceil(cap));
+            *expanded_label_bytes =
+                expanded_label_bytes.saturating_add(label_bytes.saturating_mul(chunks));
+            if *expanded_label_bytes > max_expanded_label_bytes {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: max_expanded_label_bytes,
+                });
+            }
+            builder.push_series(
+                name,
+                labels.iter().map(|(k, v)| (*k, v.as_str(fmt_buf))),
+                samples.drain(..),
+            )?;
+            stats.series += 1;
+            Ok(())
+        };
 
         for row in 0..num_dp_rows {
             let metric_id = dp_parent_ids.next_required(row, "parent_id")?;
@@ -2653,13 +2707,16 @@ impl OtapNormalizer {
 
             // Flush previous series run before starting a new one.
             if pending_metric_id.is_some() {
-                let fmt_buf = self.fmt_buf.as_str();
-                builder.push_series(
+                flush_series(
+                    &mut builder,
+                    &mut stats,
+                    &mut expanded_label_bytes,
                     pending_metric_name,
-                    pending_labels.iter().map(|(k, v)| (*k, v.as_str(fmt_buf))),
-                    self.pending_samples.drain(..),
+                    &pending_labels,
+                    pending_label_bytes,
+                    self.fmt_buf.as_str(),
+                    &mut self.pending_samples,
                 )?;
-                stats.series += 1;
             }
 
             let metric = match new_metric {
@@ -2849,6 +2906,18 @@ impl OtapNormalizer {
                     limit: self.config.max_total_labels_per_batch,
                 });
             }
+            let fmt_buf = self.fmt_buf.as_str();
+            pending_label_bytes = metric.name.len();
+            for (k, v) in &pending_labels {
+                pending_label_bytes = pending_label_bytes
+                    .saturating_add(k.len())
+                    .saturating_add(v.as_str(fmt_buf).len());
+            }
+            if expanded_label_bytes.saturating_add(pending_label_bytes) > max_expanded_label_bytes {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: max_expanded_label_bytes,
+                });
+            }
 
             pending_metric_id = Some(metric_id);
             pending_metric_name = metric.name;
@@ -2858,13 +2927,16 @@ impl OtapNormalizer {
 
         // Flush final series run.
         if pending_metric_id.is_some() {
-            let fmt_buf = self.fmt_buf.as_str();
-            builder.push_series(
+            flush_series(
+                &mut builder,
+                &mut stats,
+                &mut expanded_label_bytes,
                 pending_metric_name,
-                pending_labels.iter().map(|(k, v)| (*k, v.as_str(fmt_buf))),
-                self.pending_samples.drain(..),
+                &pending_labels,
+                pending_label_bytes,
+                self.fmt_buf.as_str(),
+                &mut self.pending_samples,
             )?;
-            stats.series += 1;
         }
 
         let built = builder.finish()?;
@@ -3337,6 +3409,10 @@ mod tests {
             default_cfg.max_total_labels_per_batch(),
             DEFAULT_MAX_OTAP_TOTAL_LABELS_PER_BATCH
         );
+        assert_eq!(
+            default_cfg.max_expanded_label_bytes(),
+            DEFAULT_MAX_EXPANDED_LABEL_BYTES
+        );
 
         let norm = OtapNormalizer::new(default_cfg.clone());
         assert_eq!(norm.config(), &default_cfg);
@@ -3368,6 +3444,7 @@ mod tests {
             OtapConfig::default().with_max_samples_per_batch(0),
             OtapConfig::default().with_max_labels_per_series(0),
             OtapConfig::default().with_max_total_labels_per_batch(0),
+            OtapConfig::default().with_max_expanded_label_bytes(0),
         ];
         for err in bad_configs.into_iter().map(Result::unwrap_err) {
             assert_eq!(err.http_status_code(), 500, "unexpected code for {err}");
@@ -3405,7 +3482,9 @@ mod tests {
             ],
         )
         .unwrap();
-        let otap_with_attrs = otap.with_table(OtapPayloadType::NumberDpAttrs, dp_attrs);
+        let otap_with_attrs = otap
+            .clone()
+            .with_table(OtapPayloadType::NumberDpAttrs, dp_attrs);
         let mut series_cap =
             OtapNormalizer::new(OtapConfig::default().with_max_labels_per_series(1).unwrap());
         assert_eq!(
@@ -3425,6 +3504,83 @@ mod tests {
                 .normalize(&otap_with_attrs)
                 .unwrap_err()
                 .http_status_code(),
+            413
+        );
+
+        // Dictionary-encoded string amplification across alternating series must hit
+        // `max_expanded_label_bytes` with PayloadTooLarge (413).
+        let n_alt = 100usize;
+        let big_a = "a".repeat(16 * 1024);
+        let big_b = "b".repeat(16 * 1024);
+        let val_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from((0..n_alt).map(|i| (i % 2) as u8).collect::<Vec<_>>()),
+            Arc::new(StringArray::from(vec![big_a.as_str(), big_b.as_str()])),
+        )
+        .unwrap();
+        let amp_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", val_dict.data_type().clone(), true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from((0..n_alt as u32).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(vec!["blob"; n_alt])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR; n_alt])),
+                Arc::new(val_dict),
+            ],
+        )
+        .unwrap();
+        let amp_batch = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["m"]))
+            .with_table(
+                OtapPayloadType::NumberDataPoints,
+                simple_dp(
+                    &(0..n_alt as u32).collect::<Vec<_>>(),
+                    &vec![0u16; n_alt],
+                    &(0..n_alt as i64).map(|i| i * 1_000_000).collect::<Vec<_>>(),
+                    &vec![1.0; n_alt],
+                ),
+            )
+            .with_table(OtapPayloadType::NumberDpAttrs, amp_attrs);
+        let mut byte_cap = OtapNormalizer::new(
+            OtapConfig::default()
+                .with_max_expanded_label_bytes(512 * 1024)
+                .unwrap(),
+        );
+        assert_eq!(
+            byte_cap
+                .normalize(&amp_batch)
+                .unwrap_err()
+                .http_status_code(),
+            413
+        );
+        // Same batch succeeds once the budget covers the expanded bytes (~1.6 MiB).
+        let mut big_cap = OtapNormalizer::new(
+            OtapConfig::default()
+                .with_max_expanded_label_bytes(2 * 1024 * 1024)
+                .unwrap(),
+        );
+        assert_eq!(
+            big_cap.normalize(&amp_batch).unwrap().1.written_samples,
+            n_alt as u64
+        );
+
+        // Multi-chunk fan-out of one series must also multiply label bytes by chunk count.
+        let chunked_schema = prometheus_schema::SchemaConfig::default()
+            .with_max_samples_per_chunk(Some(1))
+            .unwrap();
+        let chunked_ingest = IngestConfig::default().with_schema(chunked_schema).unwrap();
+        let mut chunk_cap = OtapNormalizer::new(
+            OtapConfig::default()
+                .with_ingest(chunked_ingest)
+                .unwrap()
+                .with_max_expanded_label_bytes(1)
+                .unwrap(),
+        );
+        assert_eq!(
+            chunk_cap.normalize(&otap).unwrap_err().http_status_code(),
             413
         );
     }
