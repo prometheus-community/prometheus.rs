@@ -180,11 +180,7 @@ pub fn encode_ingest_flight_data(
     tenant_id: &str,
     batch: &RecordBatch,
 ) -> Result<Vec<FlightData>, IngestError> {
-    if tenant_id.is_empty() {
-        return Err(IngestError::InvalidRequest(
-            "tenant_id must not be empty".to_owned(),
-        ));
-    }
+    validate_tenant_id(tenant_id, "tenant_id")?;
     validate_schema(batch.schema().as_ref())?;
 
     let write_options = IpcWriteOptions::default();
@@ -569,6 +565,27 @@ fn validate_ipc_buffers(
     Ok(())
 }
 
+/// Validates a tenant identifier consistently across [`TENANT_HEADER`], `FlightDescriptor`, and
+/// [`encode_ingest_flight_data`].
+///
+/// Requires non-empty visible non-whitespace ASCII (`0x21..=0x7e`) without path separators (`/`,
+/// `\`) or `.` / `..` traversal segments so tenant IDs remain safe in gRPC headers and storage
+/// paths.
+fn validate_tenant_id(tenant_id: &str, source: &str) -> Result<(), IngestError> {
+    if tenant_id.is_empty()
+        || tenant_id == "."
+        || tenant_id == ".."
+        || !tenant_id
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b'/' && b != b'\\')
+    {
+        return Err(IngestError::InvalidRequest(format!(
+            "{source} must be non-empty printable ASCII without whitespace, `/`, `\\`, or `.`/`..`"
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_tenant(
     descriptor: Option<&FlightDescriptor>,
     header_tenant: Option<&str>,
@@ -596,11 +613,7 @@ fn resolve_tenant(
         )));
     }
     if let Some(tenant) = desc.path.get(1) {
-        if tenant.is_empty() {
-            return Err(IngestError::InvalidRequest(
-                "FlightDescriptor tenant path segment must not be empty".to_owned(),
-            ));
-        }
+        validate_tenant_id(tenant, "FlightDescriptor tenant path segment")?;
         // Reject mismatches so a caller-supplied descriptor cannot override an authenticated
         // proxy's `x-scope-orgid` header, including an explicit `anonymous` header.
         if let Some(hdr) = header_tenant
@@ -685,11 +698,8 @@ fn parse_tenant_header(metadata: &tonic::metadata::MetadataMap) -> Result<Option
             "`{TENANT_HEADER}` header must be valid visible ASCII"
         ))
     })?;
-    if tenant.is_empty() {
-        return Err(Status::invalid_argument(format!(
-            "`{TENANT_HEADER}` header must not be empty"
-        )));
-    }
+    validate_tenant_id(tenant, &format!("`{TENANT_HEADER}` header"))
+        .map_err(|e| e.grpc_status())?;
     Ok(Some(tenant.to_owned()))
 }
 
@@ -971,11 +981,18 @@ mod tests {
             .values();
         assert_eq!(values[9].to_bits(), STALE_NAN_BITS);
 
-        // Empty tenant rejected on encode.
-        assert!(matches!(
-            encode_ingest_flight_data("", &batch),
-            Err(IngestError::InvalidRequest(_))
-        ));
+        // Invalid tenant IDs rejected on encode (same rules as header and descriptor).
+        for bad_tenant in [
+            "", ".", "..", "../x", "a/b", "a\\b", "a b", "a\nb", "équipe",
+        ] {
+            assert!(
+                matches!(
+                    encode_ingest_flight_data(bad_tenant, &batch),
+                    Err(IngestError::InvalidRequest(_))
+                ),
+                "expected encode to reject tenant {bad_tenant:?}"
+            );
+        }
 
         // Oversized payload rejected on decode.
         assert!(matches!(
@@ -1158,6 +1175,17 @@ mod tests {
             Code::InvalidArgument
         );
 
+        // Path traversal, separator, and whitespace tenants must be rejected in headers too.
+        for bad in [".", "..", "../x", "a/b", "a\\b", "tenant a"] {
+            let mut bad_hdr = MetadataMap::new();
+            bad_hdr.insert(TENANT_HEADER, bad.parse().unwrap());
+            assert_eq!(
+                parse_tenant_header(&bad_hdr).unwrap_err().code(),
+                Code::InvalidArgument,
+                "expected InvalidArgument for header tenant {bad:?}"
+            );
+        }
+
         // Simulate raw HTTP/2 obs-text bytes (for example `équipe`) arriving without silent fallback.
         let mut raw_headers = MetadataMap::new().into_headers();
         raw_headers.insert(
@@ -1247,6 +1275,21 @@ mod tests {
             resolve_tenant(Some(&desc("tenant-b")), Some(DEFAULT_TENANT_ID)),
             Err(IngestError::InvalidRequest(_))
         ));
+        for bad in [
+            "", ".", "..", "../x", "a/b", "a\\b", "a b", "a\x07b", "équipe",
+        ] {
+            assert!(
+                matches!(
+                    resolve_tenant(Some(&desc(bad)), None),
+                    Err(IngestError::InvalidRequest(_))
+                ),
+                "expected InvalidRequest for descriptor tenant {bad:?}"
+            );
+        }
+        assert_eq!(
+            resolve_tenant(Some(&desc("team.prod_1:a")), None).unwrap(),
+            "team.prod_1:a"
+        );
     }
 
     #[test]
