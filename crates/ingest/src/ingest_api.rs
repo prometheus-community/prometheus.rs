@@ -439,7 +439,17 @@ impl IngestStreamDecoder {
                     msg.flight_descriptor.as_ref(),
                     self.header_tenant.as_deref(),
                 )?;
-                self.active_tenant = Some(tenant);
+                // Lock the stream's tenant on the first Schema frame so a later Schema frame cannot
+                // silently switch tenants or fall back to `anonymous` mid-stream.
+                if let Some(active) = &self.active_tenant {
+                    if active != &tenant {
+                        return Err(IngestError::InvalidRequest(format!(
+                            "IngestAPI stream tenant changed from {active:?} to {tenant:?}"
+                        )));
+                    }
+                } else {
+                    self.active_tenant = Some(tenant);
+                }
                 self.active_schema = Some(schema);
                 self.dictionaries_by_id.clear();
                 Ok(None)
@@ -1290,6 +1300,66 @@ mod tests {
             resolve_tenant(Some(&desc("team.prod_1:a")), None).unwrap(),
             "team.prod_1:a"
         );
+    }
+
+    #[test]
+    fn decoder_locks_stream_tenant_on_first_schema_frame() {
+        let cfg = SchemaConfig::default();
+        let batch = sample_prom_batch(&cfg, 1);
+        let frames_a = encode_ingest_flight_data("tenant-a", &batch).unwrap();
+        let frames_b = encode_ingest_flight_data("tenant-b", &batch).unwrap();
+
+        let mut frames_anon = encode_ingest_flight_data("tenant-a", &batch).unwrap();
+        frames_anon[0].flight_descriptor = Some(FlightDescriptor {
+            r#type: DescriptorType::Path as i32,
+            cmd: Vec::new().into(),
+            path: vec![INGEST_API_PATH.to_owned()],
+        });
+
+        // Repeated Schema frame for the same tenant succeeds.
+        let same_tenant: Vec<FlightData> =
+            frames_a.iter().chain(frames_a.iter()).cloned().collect();
+        let decoded =
+            decode_ingest_flight_data(&same_tenant, DEFAULT_MAX_INGEST_BATCH_BYTES).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].tenant_id, "tenant-a");
+        assert_eq!(decoded[1].tenant_id, "tenant-a");
+
+        // Switching to a different tenant, dropping tenant to `anonymous`, or elevating from
+        // `anonymous` mid-stream must all fail with `InvalidRequest`.
+        for (case, stream) in [
+            (
+                "tenant_a_to_b",
+                frames_a
+                    .iter()
+                    .chain(frames_b.iter())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "tenant_a_to_anonymous",
+                frames_a
+                    .iter()
+                    .chain(frames_anon.iter())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "anonymous_to_tenant_a",
+                frames_anon
+                    .iter()
+                    .chain(frames_a.iter())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            let err =
+                decode_ingest_flight_data(&stream, DEFAULT_MAX_INGEST_BATCH_BYTES).unwrap_err();
+            assert!(
+                matches!(err, IngestError::InvalidRequest(_)),
+                "case={case}: expected InvalidRequest, got {err:?}"
+            );
+        }
     }
 
     #[test]
