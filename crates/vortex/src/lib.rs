@@ -85,7 +85,7 @@ pub enum Error {
     InvalidMerge(String),
 }
 
-/// Convenience result alias for [`Error`].
+/// Convenience result alias for [`enum@Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Validates that `candidate` conforms to `chunk_hot_variant_v1` and matches `target` on hot

@@ -62,6 +62,16 @@ run = "mbx build --locked --all-features --benches"
 description = "Run benchmarks; extra arguments go to cargo, so -p and --bench can narrow the run"
 run = "mbx bench --locked --all-features"
 
+[tasks.doc]
+description = "Check rustdoc with all features and warnings denied; extra arguments go to cargo"
+env = { RUSTDOCFLAGS = "--deny warnings" }
+run = "mbx doc --locked --no-deps --all-features"
+
+[tasks.doc-no-default]
+description = "Check rustdoc without default features and warnings denied; extra arguments go to cargo"
+env = { RUSTDOCFLAGS = "--deny warnings" }
+run = "mbx doc --locked --no-deps --no-default-features"
+
 [tasks.fmt]
 description = "Format the workspace in place"
 run = "cargo fmt --all"
@@ -81,6 +91,8 @@ run = [
     # features, so a feature only a dev-dependency enables still compiles. A
     # plain build is what catches that leak.
     "mise run build",
+    "mise run doc",
+    "mise run doc-no-default",
     "mise run test",
     "mise run test-no-default",
     "mise run check-deps",
