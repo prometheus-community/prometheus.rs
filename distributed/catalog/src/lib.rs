@@ -44,7 +44,10 @@ pub enum CatalogError {
     InvalidInput(String),
 
     /// Optimistic compare-and-swap failed because one or more expected active inputs were already
-    /// retired or missing.
+    /// retired or missing and this compaction's outputs were not activated.
+    ///
+    /// Callers may safely delete their unreferenced compaction output objects only on this error.
+    /// Any other error means the commit outcome is unknown and outputs must not be deleted.
     #[error(
         "compaction conflict: expected active inputs missing or retired: {missing_or_retired:?}"
     )]
@@ -341,7 +344,15 @@ pub trait CatalogReader: Send + Sync {
 pub trait CatalogWriter: Send + Sync {
     /// Applies `request` to the catalog and returns the committed log sequence version.
     ///
-    /// For [`CommitRequest::Compact`], returns [`CatalogError::Conflict`] if any expected input was
-    /// already retired or missing, or [`CatalogError::InvalidInput`] if invariants are violated.
+    /// For [`CommitRequest::Compact`]:
+    /// - Returns [`CatalogError::Conflict`] only when one or more expected inputs were already
+    ///   retired or missing and this compaction's `new_outputs` were not activated; only then may
+    ///   the caller delete its unreferenced output objects.
+    /// - If a prior attempt already landed before a client timeout or transient I/O error, retrying
+    ///   the same [`CompactionCommit`] (with non-empty `new_outputs`) succeeds idempotently once
+    ///   all expected inputs are retired and all outputs are already active or retired.
+    /// - Any error other than [`CatalogError::Conflict`] or [`CatalogError::InvalidInput`] (or a
+    ///   caller-side timeout cancelling the future) means the commit outcome is unknown: the write
+    ///   may have persisted, so callers must not delete output objects and should retry instead.
     async fn commit(&self, request: CommitRequest) -> Result<u64>;
 }

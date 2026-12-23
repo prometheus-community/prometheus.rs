@@ -572,6 +572,9 @@ struct Faults {
     /// When true, `PutMode::Create` writes to `.commit.json` persist to `inner` and then return
     /// `AlreadyExists`, simulating an `object_store` retry after a 5xx on a persisted write.
     persist_then_already_exists_commits: bool,
+    /// When true, the next `PutMode::Create` write to `.commit.json` persists to `inner` and then
+    /// returns a generic `object_store::Error`, simulating a client timeout after persist.
+    persist_then_error_commit_once: bool,
     /// Optional object path omitted from `list` / `list_with_offset` results.
     hidden_list_path: Option<String>,
     /// Optional countdown of listing calls during which `hidden_list_path` stays hidden.
@@ -711,16 +714,22 @@ impl ObjectStore for FaultStore {
         if let Some(gate) = self.take_put_gate(location) {
             gate.wait().await;
         }
-        let (fail_put, fake_exists) = {
-            let f = self.faults.lock().unwrap();
+        let (fail_put, fake_exists, fake_timeout) = {
+            let mut f = self.faults.lock().unwrap();
             let fail = f
                 .fail_put_prefix
                 .as_deref()
                 .is_some_and(|p| location.as_ref().starts_with(p));
-            let exists = matches!(opts.mode, PutMode::Create)
-                && location.as_ref().ends_with(".commit.json")
-                && f.persist_then_already_exists_commits;
-            (fail, exists)
+            let is_commit_create =
+                matches!(opts.mode, PutMode::Create) && location.as_ref().ends_with(".commit.json");
+            let exists = is_commit_create && f.persist_then_already_exists_commits;
+            let timeout = if is_commit_create && f.persist_then_error_commit_once {
+                f.persist_then_error_commit_once = false;
+                true
+            } else {
+                false
+            };
+            (fail, exists, timeout)
         };
         if fail_put {
             return Err(object_store::Error::Generic {
@@ -738,6 +747,15 @@ impl ObjectStore for FaultStore {
                 source: Box::new(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     "injected already exists after persist",
+                )),
+            });
+        }
+        if fake_timeout {
+            return Err(object_store::Error::Generic {
+                store: "FaultStore",
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timeout after persist",
                 )),
             });
         }
@@ -859,6 +877,142 @@ async fn already_exists_after_own_write_persisted_succeeds() {
         .unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].file_id, "l1");
+}
+
+#[tokio::test]
+async fn compaction_retry_after_timeout_or_slow_checkpoint_succeeds_idempotently() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let writer =
+        ObjectStoreCatalogWriter::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap();
+    let reader = ObjectStoreCatalogReader::new(Arc::clone(&inner), fast_config(10)).unwrap();
+
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "a",
+            "t1",
+            0,
+            1_000,
+            2_000,
+            &["up"],
+        )]))
+        .await
+        .unwrap();
+
+    // First attempt persists commit 2 (`a` -> `l1`), then fails with an unknown transport error.
+    let compaction = CompactionCommit {
+        expected_active_inputs: vec!["a".to_owned()],
+        new_outputs: vec![descriptor("l1", "t1", 1, 1_000, 2_000, &["up"])],
+        retired_at_ms: 5_000,
+    };
+    faulty.faults.lock().unwrap().persist_then_error_commit_once = true;
+    let first = writer
+        .commit(CommitRequest::Compact(compaction.clone()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(first, CatalogError::ObjectStore(_)),
+        "expected ObjectStore error, got {first:?}"
+    );
+
+    // Caller retries with a new `commit_id` (and even a newer `retired_at_ms`): must succeed
+    // idempotently rather than returning `Conflict` and causing the caller to delete live `l1`.
+    let mut retry_req = compaction.clone();
+    retry_req.retired_at_ms = 6_000;
+    assert_eq!(
+        writer
+            .commit(CommitRequest::Compact(retry_req))
+            .await
+            .unwrap(),
+        2
+    );
+
+    // A competing compactor with a different output still gets `Conflict`.
+    let competitor = writer
+        .commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec!["a".to_owned()],
+            new_outputs: vec![descriptor("l1-other", "t1", 1, 1_000, 2_000, &["up"])],
+            retired_at_ms: 6_000,
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(competitor, CatalogError::Conflict { .. }),
+        "expected Conflict for competing output, got {competitor:?}"
+    );
+
+    // A 0-output compaction over already-retired inputs must also still return `Conflict`.
+    let zero_out = writer
+        .commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec!["a".to_owned()],
+            new_outputs: Vec::new(),
+            retired_at_ms: 6_000,
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(zero_out, CatalogError::Conflict { .. }),
+        "expected Conflict for 0-output compaction, got {zero_out:?}"
+    );
+
+    // Even if `l1` was subsequently compacted into `l2` (so `l1` is now retired), retrying the
+    // original `a` -> `l1` compaction still recognizes it landed.
+    let v3 = writer
+        .commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec!["l1".to_owned()],
+            new_outputs: vec![descriptor("l2", "t1", 2, 1_000, 2_000, &["up"])],
+            retired_at_ms: 7_000,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(v3, 3);
+    assert_eq!(
+        writer
+            .commit(CommitRequest::Compact(compaction))
+            .await
+            .unwrap(),
+        3
+    );
+
+    // Caller-side timeout cancelling `commit()` during a slow automatic checkpoint also retries
+    // cleanly without false `Conflict`.
+    let cp_writer = Arc::new(
+        ObjectStoreCatalogWriter::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(1))
+            .unwrap(),
+    );
+    let (cp_gate, cp_entered, _cp_release) = Gate::new();
+    faulty.faults.lock().unwrap().gate_put_path_once = Some((
+        "v1/catalog/checkpoints/00000000000000000004.checkpoint.json".to_owned(),
+        cp_gate,
+    ));
+    let l2_to_l3 = CompactionCommit {
+        expected_active_inputs: vec!["l2".to_owned()],
+        new_outputs: vec![descriptor("l3", "t1", 3, 1_000, 2_000, &["up"])],
+        retired_at_ms: 8_000,
+    };
+    let in_flight = {
+        let w = Arc::clone(&cp_writer);
+        let req = l2_to_l3.clone();
+        tokio::spawn(async move { w.commit(CommitRequest::Compact(req)).await })
+    };
+    cp_entered.notified().await;
+    in_flight.abort();
+    let _ = in_flight.await;
+    assert_eq!(
+        cp_writer
+            .commit(CommitRequest::Compact(l2_to_l3))
+            .await
+            .unwrap(),
+        4
+    );
+
+    let active = reader
+        .prune_files(&PruneQuery::new("t1", 0, 10_000))
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].file_id, "l3");
 }
 
 #[tokio::test]

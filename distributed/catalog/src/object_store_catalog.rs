@@ -772,6 +772,9 @@ impl ObjectStoreCatalogWriter {
             }
 
             if !missing_or_retired.is_empty() {
+                if compaction_already_landed(&snap, &commit) {
+                    return Ok(current_version);
+                }
                 return Err(CatalogError::Conflict { missing_or_retired });
             }
             if let Some(reason) = invalid_reason {
@@ -805,6 +808,46 @@ impl ObjectStoreCatalogWriter {
             last_error: last_err,
         })
     }
+}
+
+/// Returns `true` when `snap` already reflects that `commit` landed: `new_outputs` is non-empty
+/// and shares one `(tenant_id, resolution)`, every expected input is retired under that tenant,
+/// and every output is already active (with matching metadata) or retired (with matching path and
+/// tenant).
+///
+/// This makes caller-level compaction retries idempotent after a timeout or transport error that
+/// occurred after the conditional PUT persisted, so callers never receive a false
+/// [`CatalogError::Conflict`] and delete live output files.
+fn compaction_already_landed(snap: &CatalogSnapshot, commit: &CompactionCommit) -> bool {
+    let Some(first_output) = commit.new_outputs.first() else {
+        return false;
+    };
+    let expected_tenant = first_output.tenant_id.as_str();
+    let expected_res = first_output.resolution;
+    if !commit
+        .new_outputs
+        .iter()
+        .all(|o| o.tenant_id == expected_tenant && o.resolution == expected_res)
+    {
+        return false;
+    }
+    let all_inputs_retired = commit.expected_active_inputs.iter().all(|id| {
+        !snap.active.contains_key(id)
+            && snap
+                .retired
+                .get(id)
+                .is_some_and(|r| r.tenant_id == expected_tenant)
+    });
+    if !all_inputs_retired {
+        return false;
+    }
+    commit.new_outputs.iter().all(|o| {
+        snap.active.get(&o.file_id).is_some_and(|cur| cur == o)
+            || snap
+                .retired
+                .get(&o.file_id)
+                .is_some_and(|r| r.path == o.path && r.tenant_id == o.tenant_id)
+    })
 }
 
 #[async_trait]
