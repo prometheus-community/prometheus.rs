@@ -843,3 +843,52 @@ fn append_chunk_batch_series_full_releases_reserved_samples() {
     app.commit();
     assert_eq!(table.len(), 0);
 }
+
+#[test]
+fn append_chunk_batch_partial_stages_the_series_that_fit() {
+    // Room for a few series only, so registration fails partway through the batch.
+    let limits = Limits::new(4 << 20, 65_536, 2 << 10);
+    let cfg = SchemaConfig::default();
+    let mut b = ChunkBatchBuilder::new(cfg.clone());
+    for row in 0..100 {
+        let instance = format!("pod-{row:03}");
+        b.push_series(
+            "up",
+            [("instance", instance.as_str())],
+            [Sample::new(1, 1.0), Sample::new(2, row as f64)],
+        )
+        .unwrap();
+    }
+    let batch = b.finish().unwrap().batch;
+
+    let table = MemTable::new(cfg, limits);
+    let mut app = table.appender();
+    let staged = app.append_chunk_batch_partial(&batch).unwrap();
+    assert!(staged.rejected_series > 0 && staged.rejected_series < 100);
+    assert_eq!(staged.rejected_samples, 2 * staged.rejected_series);
+    assert_eq!(staged.samples + staged.rejected_samples, 200);
+    assert_eq!(app.len(), staged.samples);
+    app.commit();
+
+    // Only the series that fit are in the table, each with both of its samples.
+    table.rotate();
+    let sealed = table.next_flush().unwrap();
+    let built = sealed.build().unwrap().batch;
+    let accepted = 100 - staged.rejected_series;
+    assert_eq!(built.num_rows(), accepted);
+    let samples = built.column_by_name(COL_SAMPLES).unwrap().as_list::<i32>();
+    let values = samples
+        .values()
+        .as_struct()
+        .column(1)
+        .as_primitive::<Float64Type>();
+    for row in 0..accepted {
+        assert_eq!(samples.value_length(row), 2);
+        let start = samples.value_offsets()[row] as usize;
+        assert_eq!(values.value(start), 1.0);
+        assert_eq!(values.value(start + 1), row as f64);
+    }
+    sealed.finish();
+    // The segments reserved for the rejected samples were released.
+    assert_eq!(table.sample_bytes(), 0);
+}

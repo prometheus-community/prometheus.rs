@@ -123,6 +123,37 @@ async fn write_maps_errors_to_remote_write_status_codes() {
 }
 
 #[tokio::test]
+async fn write_over_the_series_limit_returns_400_with_what_was_written() {
+    let dir = TempDir::new("http-series-limit");
+    let (state, _) = setup(&dir, |c| c.limits.per_tenant.max_series_bytes = 2 << 10);
+    let app = router(state);
+    let pods: Vec<String> = (0..100).map(|i| format!("pod-{i:03}")).collect();
+    let labels: Vec<[(&str, &str); 2]> = pods
+        .iter()
+        .map(|pod| [("__name__", "up"), ("pod", pod.as_str())])
+        .collect();
+    let series: Vec<Series<'_>> = labels
+        .iter()
+        .map(|labels| Series {
+            labels,
+            samples: &[(1_000, 1.0)],
+        })
+        .collect();
+    let (status, headers) = send(
+        &app,
+        write_request(None, RW2_CONTENT_TYPE, rw2_body(&series)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let written: u64 = headers["x-prometheus-remote-write-samples-written"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(written > 0 && written < 100, "{written}");
+}
+
+#[tokio::test]
 async fn write_rejects_bodies_over_the_limit() {
     let dir = TempDir::new("http-limit");
     let (state, _) = setup(&dir, |c| {

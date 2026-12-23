@@ -19,8 +19,10 @@
 //! write, `fsync`, and rename. The parts are the only durable copy of the data; there is no
 //! separate write-ahead log. After a crash, [`Ingester::open`] finds the parts left on disk.
 //!
-//! Samples that are acknowledged but not yet cut live only in memory, so a crash loses at most
-//! one part interval of them.
+//! Samples that are acknowledged but not yet cut live only in memory, so a crash loses them. While
+//! cuts keep up, that is at most one part interval. When they fail or fall behind, a tenant's
+//! writes are rejected with 503 and `/-/ready` fails once its samples have waited
+//! [`IngesterConfig::unflushed_age_limit`], so that the loss stays bounded.
 //!
 //! The ingester never serves queries. Uploading parts to object storage and registering them in
 //! the catalog follow in later changes ([#23]); until then parts accumulate on local disk, and
@@ -38,8 +40,9 @@ mod parts;
 mod tenant;
 
 pub use config::{
-    BUILD_BYTES_PER_SAMPLE, DECODER_RETAINED_BYTES, DEFAULT_BODY_TIMEOUT, DEFAULT_MEMORY_BYTES,
-    DEFAULT_QUEUE_TIMEOUT, IngesterConfig,
+    BUILD_BYTES_PER_SAMPLE, DECODER_RETAINED_BYTES, DEFAULT_BODY_TIMEOUT,
+    DEFAULT_MAX_CONCURRENT_CUTS, DEFAULT_MAX_TENANTS, DEFAULT_MEMORY_BYTES, DEFAULT_QUEUE_TIMEOUT,
+    IngesterConfig,
 };
 pub use cut::run_ingester_cut;
 pub use error::{Error, Result};

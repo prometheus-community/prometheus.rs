@@ -172,6 +172,17 @@ impl Tenants {
             .collect()
     }
 
+    /// Returns the number of tenants.
+    pub fn len(&self) -> usize {
+        let tables = self.tables.read().unwrap_or_else(PoisonError::into_inner);
+        tables.by_tenant.len()
+    }
+
+    /// Returns `true` if there are no tenants.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Returns the memory used by the samples and series of all tenants. Never exceeds
     /// [`TenantLimits::max_total_bytes`].
     pub fn total_bytes(&self) -> usize {
@@ -250,6 +261,7 @@ mod tests {
         ));
         assert!(matches!(fill(&b, up_b), (4, Error::SamplesFull)));
         assert!(matches!(tenants.table("c"), Err(Error::TooManyTenants)));
+        assert_eq!(tenants.len(), 2);
         assert!(Arc::ptr_eq(&tenants.table("a").unwrap(), &a));
         assert_eq!(
             tenants.total_bytes(),

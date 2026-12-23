@@ -64,7 +64,8 @@ impl AppState {
 ///
 /// A write goes through these steps, each of which can reject it before the next costs anything:
 ///
-/// 1. Its headers are checked, and it returns 429 if memory or local parts are full.
+/// 1. Its headers are checked, and it returns 429 if memory or local parts are full, or 503 if the
+///    tenant's samples wait too long for a part.
 /// 2. It reserves its `Content-Length`, or [`Rw2Config::max_compressed_bytes`] without one, from
 ///    [`IngesterConfig::max_request_bytes`](crate::IngesterConfig::max_request_bytes), and returns
 ///    413 for a larger body.
@@ -89,12 +90,18 @@ async fn healthy() -> &'static str {
     "Prometheus Ingester is Healthy.\n"
 }
 
+/// Fails while writes are not accepted, and while cuts fall behind, so that writes go to other
+/// ingesters instead of piling up samples that a crash would lose.
 async fn ready(State(state): State<Arc<AppState>>) -> Response {
-    if state.is_ready() {
-        "Prometheus Ingester is Ready.\n".into_response()
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n").into_response()
+    if !state.is_ready() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n").into_response();
     }
+    if state.ingester.is_flush_behind() {
+        let age = state.ingester.unflushed_age();
+        let message = format!("samples have waited {age:?} to be written to local parts\n");
+        return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
+    }
+    "Prometheus Ingester is Ready.\n".into_response()
 }
 
 /// The headers of a write that decoding needs.
@@ -165,7 +172,7 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
             parse_content_encoding(headers.content_encodings.iter().map(String::as_str))
                 .map_err(Error::from)
         })
-        .and_then(|encoding| ingester.check_room().map(|()| encoding))
+        .and_then(|encoding| ingester.check_room(&headers.tenant_id).map(|()| encoding))
     {
         Ok(encoding) => encoding,
         Err(e) => return error_response(&e),
@@ -268,6 +275,11 @@ async fn read_body(mut body: Body, limit: usize) -> Result<Bytes, Error> {
 
 fn written_response(written: prometheus_ingest::Rw2ResponseHeaders) -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
+    add_written_headers(&mut response, written);
+    response
+}
+
+fn add_written_headers(response: &mut Response, written: prometheus_ingest::Rw2ResponseHeaders) {
     for (name, value) in written.header_pairs() {
         // `from_bytes` lowercases the mixed-case names.
         if let (Ok(name), Ok(value)) = (
@@ -277,13 +289,18 @@ fn written_response(written: prometheus_ingest::Rw2ResponseHeaders) -> Response 
             response.headers_mut().insert(name, value);
         }
     }
-    response
 }
 
+/// Answers with the status of `e`, and with the written counts of a request that was committed in
+/// part.
 fn error_response(e: &Error) -> Response {
     let status =
         StatusCode::from_u16(e.http_status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, format!("{e}\n")).into_response()
+    let mut response = (status, format!("{e}\n")).into_response();
+    if let Some(written) = e.written() {
+        add_written_headers(&mut response, written);
+    }
+    response
 }
 
 fn bad_request(message: String) -> Response {

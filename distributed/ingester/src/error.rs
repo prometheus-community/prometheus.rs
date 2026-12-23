@@ -14,8 +14,9 @@
 //! Ingester errors and their HTTP status codes.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use prometheus_ingest::IngestError;
+use prometheus_ingest::{IngestError, Rw2ResponseHeaders};
 use thiserror::Error;
 
 /// Errors returned by [`Ingester`](crate::Ingester).
@@ -42,6 +43,55 @@ pub enum Error {
         used: u64,
         /// The configured limit.
         limit: u64,
+    },
+    /// Tables use three quarters of
+    /// [`TenantLimits::max_total_bytes`](prometheus_storage::TenantLimits::max_total_bytes), and
+    /// this tenant uses more than an equal share of it, so it is rejected before tenants that use
+    /// less.
+    #[error(
+        "memory is low and tenant {tenant_id:?} uses {used} bytes, more than its share of \
+         {share} bytes, retry later"
+    )]
+    TenantOverShare {
+        /// The tenant.
+        tenant_id: String,
+        /// Bytes of samples and series the tenant uses.
+        used: usize,
+        /// Bytes of an equal share.
+        share: usize,
+    },
+    /// Some of the tenant's samples were acknowledged longer ago than
+    /// [`IngesterConfig::unflushed_age_limit`](crate::IngesterConfig::unflushed_age_limit) and
+    /// are still not in a part, so new ones are rejected until cuts catch up.
+    #[error(
+        "samples of tenant {tenant_id:?} have waited {age:?} to be written to a part, more than \
+         {limit:?}, retry later"
+    )]
+    FlushBehind {
+        /// The tenant.
+        tenant_id: String,
+        /// How long the oldest unwritten samples may have waited.
+        age: Duration,
+        /// The configured limit.
+        limit: Duration,
+    },
+    /// Some series of a request are new and do not fit in the tenant's
+    /// [`Limits::max_series_bytes`](prometheus_storage::Limits::max_series_bytes). The samples
+    /// of the other series were committed, as `written` says.
+    #[error(
+        "{rejected_series} series of tenant {tenant_id:?} with {rejected_samples} samples were \
+         rejected because the tenant reached its series memory limit; the other samples were \
+         written"
+    )]
+    SeriesLimit {
+        /// The tenant.
+        tenant_id: String,
+        /// Series rejected.
+        rejected_series: usize,
+        /// Samples of those series.
+        rejected_samples: usize,
+        /// What was written, for the Remote Write 2.0 response headers.
+        written: Rw2ResponseHeaders,
     },
     /// Write requests hold all of
     /// [`IngesterConfig::max_request_bytes`](crate::IngesterConfig::max_request_bytes), and none
@@ -117,7 +167,11 @@ impl Error {
     /// Remote Write senders retry 5xx and 429 responses and drop the request on other 4xx
     /// responses. Running out of memory, decode slots, or local disk is temporary, so it returns
     /// 429. A body that took too long to arrive returns 503, so that a congested sender retries
-    /// instead of dropping the samples.
+    /// instead of dropping the samples, and so do cuts that fell behind, so that the sender or a
+    /// distributor writes elsewhere.
+    ///
+    /// A tenant's series limit returns 400, like Mimir's: retrying cannot help until series go
+    /// idle, and would stall the sender's whole queue.
     #[must_use]
     pub fn http_status_code(&self) -> u16 {
         use prometheus_storage::Error as S;
@@ -127,21 +181,31 @@ impl Error {
             | Self::TenantRequestMemoryFull { .. }
             | Self::DecodersBusy => 429,
             Self::RequestTooLarge { .. } => 413,
-            Self::BodyTimeout(_) => 503,
+            Self::BodyTimeout(_) | Self::FlushBehind { .. } => 503,
+            Self::TenantOverShare { .. } => 429,
+            Self::SeriesLimit { .. } => 400,
             Self::Ingest(e) => e.http_status_code(),
             Self::LocalPartsFull { .. } => 429,
             Self::Storage(e) => match e {
-                S::SamplesFull
-                | S::SeriesFull
-                | S::TotalFull
-                | S::TooManyTenants
-                | S::LimitExceeded(_) => 429,
+                S::SamplesFull | S::TotalFull | S::TooManyTenants | S::LimitExceeded(_) => 429,
                 // One request has more samples than a table can hold, so retrying cannot help.
                 S::AppenderFull => 413,
-                S::EmptyMetricName | S::InvalidBatch(_) | S::SeriesIdCollision { .. } => 400,
+                S::SeriesFull
+                | S::EmptyMetricName
+                | S::InvalidBatch(_)
+                | S::SeriesIdCollision { .. } => 400,
                 _ => 500,
             },
             _ => 500,
+        }
+    }
+
+    /// Returns what was written despite the error, for the Remote Write 2.0 response headers.
+    #[must_use]
+    pub fn written(&self) -> Option<Rw2ResponseHeaders> {
+        match self {
+            Self::SeriesLimit { written, .. } => Some(*written),
+            _ => None,
         }
     }
 }
@@ -177,10 +241,35 @@ mod tests {
             ),
             (Error::DecodersBusy, 429),
             (Error::RequestTooLarge { bytes: 2, limit: 1 }, 413),
-            (Error::BodyTimeout(std::time::Duration::from_secs(1)), 503),
+            (Error::BodyTimeout(Duration::from_secs(1)), 503),
             (Error::BodyRead("x".into()), 400),
             (Error::Storage(S::SamplesFull), 429),
-            (Error::Storage(S::SeriesFull), 429),
+            (Error::Storage(S::SeriesFull), 400),
+            (
+                Error::TenantOverShare {
+                    tenant_id: "a".into(),
+                    used: 2,
+                    share: 1,
+                },
+                429,
+            ),
+            (
+                Error::FlushBehind {
+                    tenant_id: "a".into(),
+                    age: Duration::from_secs(60),
+                    limit: Duration::from_secs(30),
+                },
+                503,
+            ),
+            (
+                Error::SeriesLimit {
+                    tenant_id: "a".into(),
+                    rejected_series: 1,
+                    rejected_samples: 1,
+                    written: Rw2ResponseHeaders::default(),
+                },
+                400,
+            ),
             (Error::Storage(S::TotalFull), 429),
             (Error::Storage(S::TooManyTenants), 429),
             (Error::Storage(S::AppenderFull), 413),

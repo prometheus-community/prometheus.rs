@@ -17,11 +17,17 @@
 //! 20-digit number that increases with every part across all tenants and restarts. Within a
 //! tenant, a part with a higher `<seq>` holds samples committed later, so merges that let later
 //! inputs win must read parts in `<seq>` order.
+//!
+//! Parts are removed once they are uploaded, so the parts on disk cannot tell which sequence
+//! numbers were used. `<data_dir>/next_seq` records a high-water mark instead: no part ever got a
+//! number at or above it. It is raised 1024 numbers at a time, with `write`, `fsync`, and
+//! rename, before any of them is used.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::{Error, Result, validate_tenant_id};
 
@@ -35,6 +41,12 @@ const TMP_PREFIX: &str = ".prom-vortex.tmp.";
 const SEQ_DIGITS: usize = 20;
 /// File in the data directory that one ingester at a time holds a lock on.
 const LOCK_FILE: &str = "lock";
+/// File in the data directory that holds the sequence high-water mark.
+const SEQ_FILE: &str = "next_seq";
+/// Temporary file that [`SEQ_FILE`] is written to before it is renamed into place.
+const SEQ_TMP_FILE: &str = ".next_seq.tmp";
+/// Sequence numbers reserved with one write of [`SEQ_FILE`]. A restart skips the unused ones.
+const SEQ_BLOCK: u64 = 1024;
 
 /// An immutable `.vortex` part on local disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,9 +67,18 @@ pub struct Part {
 pub(crate) struct LocalParts {
     /// Locked for as long as this exists, so that a second ingester cannot reuse sequence numbers.
     _lock: fs::File,
+    data_dir: PathBuf,
     dir: PathBuf,
-    next_seq: AtomicU64,
+    seq: Mutex<SeqRange>,
     bytes: AtomicU64,
+}
+
+/// Sequence numbers that can be used without writing [`SEQ_FILE`].
+#[derive(Debug)]
+struct SeqRange {
+    next: u64,
+    /// The high-water mark on disk.
+    end: u64,
 }
 
 impl LocalParts {
@@ -84,21 +105,24 @@ impl LocalParts {
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
         create_dir_synced(&dir)?;
-        let parts = Self {
+        let mut parts = Self {
             _lock: lock,
+            data_dir: data_dir.to_owned(),
             dir,
-            next_seq: AtomicU64::new(0),
+            seq: Mutex::new(SeqRange { next: 0, end: 0 }),
             bytes: AtomicU64::new(0),
         };
         let found = parts.scan(true)?;
-        let next = match found.iter().map(|p| p.seq).max() {
+        // Parts written by a version without the high-water mark, or one that lost it, still count.
+        let after_found = match found.iter().map(|p| p.seq).max() {
             None => 0,
             Some(max) => max.checked_add(1).ok_or_else(|| {
                 Error::UnexpectedFile(found.last().map(|p| p.path.clone()).unwrap_or_default())
             })?,
         };
+        let next = read_seq_file(&data_dir.join(SEQ_FILE))?.max(after_found);
         let bytes = found.iter().map(|p| p.size_bytes).sum();
-        parts.next_seq.store(next, Ordering::Relaxed);
+        *parts.seq.get_mut().unwrap_or_else(PoisonError::into_inner) = SeqRange { next, end: next };
         parts.bytes.store(bytes, Ordering::Relaxed);
         Ok(parts)
     }
@@ -125,8 +149,24 @@ impl LocalParts {
             })?;
             sync_dir(&self.dir)?;
         }
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = self.next_seq()?;
         Ok((seq, dir.join(part_file_name(seq))))
+    }
+
+    /// Takes the next sequence number, raising the high-water mark on disk first if needed.
+    fn next_seq(&self) -> Result<u64> {
+        let mut range = self.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        let seq = range.next;
+        let after = seq
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("part sequence numbers are exhausted"))?;
+        if seq >= range.end {
+            let end = seq.saturating_add(SEQ_BLOCK);
+            write_seq_file(&self.data_dir, end)?;
+            range.end = end;
+        }
+        range.next = after;
+        Ok(seq)
     }
 
     /// Records a part of `size_bytes` that was written to a path from [`next`](Self::next).
@@ -247,6 +287,31 @@ fn skip_not_found<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+/// Reads the high-water mark, or 0 if there is none yet.
+fn read_seq_file(path: &Path) -> Result<u64> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    text.trim()
+        .parse()
+        .map_err(|_| Error::UnexpectedFile(path.to_owned()))
+}
+
+/// Replaces the high-water mark with `end`, durably.
+fn write_seq_file(data_dir: &Path, end: u64) -> io::Result<()> {
+    use std::io::Write;
+
+    let tmp = data_dir.join(SEQ_TMP_FILE);
+    let mut file = fs::File::create(&tmp)?;
+    writeln!(file, "{end}")?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, data_dir.join(SEQ_FILE))?;
+    sync_dir(data_dir)
+}
+
 fn part_file_name(seq: u64) -> String {
     format!("{seq:0SEQ_DIGITS$}.{PART_EXTENSION}")
 }
@@ -283,6 +348,49 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sequence_numbers_keep_increasing_after_parts_are_removed() {
+        let dir = std::env::temp_dir().join(format!("prom-ingester-seq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let take = |parts: &LocalParts| {
+            let (seq, path) = parts.next("a").unwrap();
+            fs::write(&path, b"part").unwrap();
+            parts.added(4);
+            seq
+        };
+        let used = {
+            let parts = LocalParts::open(&dir).unwrap();
+            let used: Vec<_> = (0..3).map(|_| take(&parts)).collect();
+            assert_eq!(used, [0, 1, 2]);
+            for part in parts.list().unwrap() {
+                parts.remove(&part).unwrap();
+            }
+            used
+        };
+        let parts = LocalParts::open(&dir).unwrap();
+        assert!(parts.list().unwrap().is_empty());
+        let next = take(&parts);
+        assert!(next > used[2], "{next} reuses a removed part's number");
+
+        // Crossing a block raises the mark again, and a restart never goes back.
+        let mut last = next;
+        for _ in 0..SEQ_BLOCK {
+            last = take(&parts);
+        }
+        drop(parts);
+        let parts = LocalParts::open(&dir).unwrap();
+        assert!(take(&parts) > last);
+
+        // A corrupted mark is not silently replaced.
+        drop(parts);
+        fs::write(dir.join(SEQ_FILE), b"junk").unwrap();
+        assert!(matches!(
+            LocalParts::open(&dir),
+            Err(Error::UnexpectedFile(_))
+        ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn part_file_names_round_trip() {

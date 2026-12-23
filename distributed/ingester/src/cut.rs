@@ -17,21 +17,28 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::{CutReport, Ingester, Result};
+use crate::{CutReport, Error, Ingester, Result};
 
 /// How often the last cut before exit is tried.
 const LAST_CUT_ATTEMPTS: u32 = 3;
 /// Wait between attempts of the last cut. With [`LAST_CUT_ATTEMPTS`], it fits in the time that
 /// `prom-ingester` leaves after draining requests within Kubernetes' default grace period.
 const LAST_CUT_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Most cuts that run at a time before early flushes wait for one to finish. Ticks always start a
+/// cut. A cut that waits on a stuck tenant never finishes, but later cuts skip that tenant.
+const MAX_RUNNING_CUTS: usize = 4;
 
 /// Cuts parts every [`IngesterConfig::part_interval`](crate::IngesterConfig::part_interval) until
 /// `shutdown` completes, then cuts one last time so that no committed sample stays only in memory.
 ///
 /// Between ticks, it also writes tables that are sealed early, when writes fill a table or half of a
 /// tenant's sample memory, so that memory frees up without waiting for the next tick.
+///
+/// Each cut runs as a task of its own, so that a tenant whose part is large or slow to write does not
+/// hold up the next tick for the others. A cut skips tenants that an earlier one still writes.
 ///
 /// Errors are printed to stderr and retried later, since samples whose part could not be written
 /// stay in memory. Stop accepting writes before `shutdown` completes, or samples committed after
@@ -47,18 +54,31 @@ pub async fn run_ingester_cut(
     let mut ticks = tokio::time::interval_at(Instant::now() + period, period);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tokio::pin!(shutdown);
-    // After an early flush fails, wait for the next tick, so that a broken disk is not retried on
-    // every write.
+    // After a cut fails, wait for the next tick, so that a broken disk is not retried on every
+    // write.
     let mut early_flush = true;
+    let mut cuts = JoinSet::new();
+    let spawn = |cuts: &mut JoinSet<Result<CutReport>>, rotate_all| {
+        let ingester = Arc::clone(&ingester);
+        cuts.spawn(async move { ingester.cut_in_background(rotate_all).await });
+    };
     loop {
         tokio::select! {
             biased;
             () = &mut shutdown => break,
-            _ = ticks.tick() => early_flush = report(ingester.cut_parts().await),
-            () = ingester.flush_requested(), if early_flush => {
-                early_flush = report(ingester.flush_sealed().await);
+            Some(done) = cuts.join_next(), if !cuts.is_empty() => {
+                early_flush = report(done.map_err(Error::from).and_then(|cut| cut));
+            }
+            _ = ticks.tick() => spawn(&mut cuts, true),
+            () = ingester.flush_requested(), if early_flush && cuts.len() < MAX_RUNNING_CUTS => {
+                spawn(&mut cuts, false);
             }
         }
+    }
+    // Let running cuts finish first, so that they do not take over tables that the last cut
+    // seals. The last cut would wait for their tenants anyway.
+    while let Some(done) = cuts.join_next().await {
+        report(done.map_err(Error::from).and_then(|cut| cut));
     }
     let mut attempt = 1;
     loop {

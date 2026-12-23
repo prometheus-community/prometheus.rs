@@ -13,12 +13,14 @@
 
 //! The [`Ingester`]: Remote Write into memory, memory into local parts.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use prometheus_ingest::{DecodeLimits, Rw2Decoder, Rw2ResponseHeaders};
 use prometheus_storage::{MemTable, Tenants};
-use prometheus_vortex::{VortexSession, default_session, write_vortex_file};
+use prometheus_vortex::{CompressionPreset, VortexSession, default_session, write_vortex_file};
+use tokio::sync::{OwnedMutexGuard, RwLock, Semaphore};
 
 use crate::admission::RequestBudget;
 use crate::parts::LocalParts;
@@ -27,6 +29,16 @@ use crate::{Error, IngesterConfig, Part, Result, validate_tenant_id};
 /// Least time between recounts of local parts while they are at
 /// [`IngesterConfig::max_local_bytes`].
 const RECOUNT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A request is rejected before it is decoded once less than this part of a memory limit is
+/// left. Memory is reserved about 20 KiB at a time, so usage stops just below a limit and an exact
+/// comparison would almost never reject anything early.
+const HEADROOM_DIVISOR: usize = 32;
+
+/// Returns the memory below `limit` at which requests are rejected before they are decoded.
+fn headroom(limit: usize) -> usize {
+    limit / HEADROOM_DIVISOR
+}
 
 /// What one [`Ingester::cut_parts`] call wrote.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +55,15 @@ pub struct CutReport {
     pub dropped_samples: u64,
 }
 
+impl CutReport {
+    fn add(&mut self, other: Self) {
+        self.parts += other.parts;
+        self.samples += other.samples;
+        self.bytes += other.bytes;
+        self.dropped_samples += other.dropped_samples;
+    }
+}
+
 /// Accepts Remote Write 2.0 requests and cuts their samples into local `.vortex` parts.
 ///
 /// All methods take `&self`, so it can be shared in an [`Arc`](std::sync::Arc) between the HTTP
@@ -53,8 +74,17 @@ pub struct CutReport {
 /// [`push_rw2`](Self::push_rw2) acknowledges a request once its samples are committed to memory.
 /// [`cut_parts`](Self::cut_parts) writes every committed sample to a part with `write`, `fsync`,
 /// and rename before releasing it from memory, so a crash loses only what was committed since the
-/// last cut. [`open`](Self::open) recovers the parts on disk. They are never replayed into memory;
-/// they wait on disk for the uploader that ships them to object storage.
+/// last cut. Once a tenant's samples have waited longer than
+/// [`IngesterConfig::unflushed_age_limit`] for a part, because cuts fail or fall behind, its writes
+/// are rejected until they catch up, which bounds that loss. [`open`](Self::open) recovers the
+/// parts on disk. They are never replayed into memory; they wait on disk for the uploader that
+/// ships them to object storage.
+///
+/// # Tenants
+///
+/// Tenants are cut independently: each one's sealed tables are written in order by a task of its
+/// own, and up to [`IngesterConfig::max_concurrent_cuts`] tasks write at a time, so one tenant's
+/// large or slow part does not hold up the others.
 pub struct Ingester {
     config: IngesterConfig,
     tenants: Tenants,
@@ -77,9 +107,26 @@ pub struct Ingester {
     /// Woken when sealed tables are waiting or memory runs low, so that they are written before the
     /// next tick.
     flush_needed: tokio::sync::Notify,
-    /// Serializes cuts so that sequence numbers follow the order in which tables were sealed. Held
-    /// until the last part write of a cut finishes, even if the cut was cancelled.
-    cut: Arc<tokio::sync::Mutex<()>>,
+    /// The cut state of each tenant.
+    tenant_cuts: Mutex<HashMap<Arc<str>, Arc<TenantCut>>>,
+    /// One permit for each part that is built and written, see
+    /// [`IngesterConfig::max_concurrent_cuts`].
+    writers: Arc<Semaphore>,
+    /// Held for reading while a part is written, so that a recount of local parts does not run at
+    /// the same time.
+    writing: Arc<RwLock<()>>,
+}
+
+/// The cut state of one tenant.
+#[derive(Debug)]
+struct TenantCut {
+    /// Held while the tenant's sealed tables are written, so that its parts get sequence numbers in
+    /// the order in which its tables were sealed. Held until the last part write finishes, even if
+    /// the cut that started it was cancelled.
+    lock: Arc<tokio::sync::Mutex<()>>,
+    /// Every sample the tenant committed before this is in a part, or was dropped because its
+    /// table could not be built.
+    written_before: Mutex<Instant>,
 }
 
 impl std::fmt::Debug for Ingester {
@@ -101,6 +148,7 @@ impl Ingester {
         let tenants = Tenants::new(config.rw2.ingest().schema().clone(), config.limits);
         let cut_runtime = CutRuntime::new(config.cut_threads)?;
         let requests = Arc::new(RequestBudget::new(&config));
+        let writers = Arc::new(Semaphore::new(config.max_concurrent_cuts));
         Ok(Self {
             requests,
             config,
@@ -111,7 +159,9 @@ impl Ingester {
             cut_runtime,
             decoders: Mutex::default(),
             flush_needed: tokio::sync::Notify::new(),
-            cut: Arc::new(tokio::sync::Mutex::const_new(())),
+            tenant_cuts: Mutex::default(),
+            writers,
+            writing: Arc::default(),
         })
     }
 
@@ -127,9 +177,15 @@ impl Ingester {
     /// `Content-Encoding` headers. This decodes and copies the whole request on the calling
     /// thread, so async callers should run it with [`tokio::task::spawn_blocking`].
     ///
-    /// Commits all samples of the request or none. Fails with [`Error::LocalPartsFull`] when local
-    /// parts reach [`IngesterConfig::max_local_bytes`], and with a storage error when memory is
-    /// full; [`Error::http_status_code`] maps both to 429 so that senders retry.
+    /// Commits all samples of the request or none, with one exception: new series that do not fit
+    /// in the tenant's series memory are left out, the samples of the other series are committed,
+    /// and it fails with [`Error::SeriesLimit`], which says what was written.
+    ///
+    /// Fails before decoding with [`Error::LocalPartsFull`] when local parts reach
+    /// [`IngesterConfig::max_local_bytes`], with a storage error or [`Error::TenantOverShare`] when
+    /// memory is (nearly) full, and with [`Error::FlushBehind`] when the tenant's samples wait too
+    /// long for a part. [`Error::http_status_code`] maps all of them to 429 or 503, so that
+    /// senders retry.
     ///
     /// This takes no memory from [`IngesterConfig::max_request_bytes`] and no decode slot; the
     /// HTTP handler of [`http::router`](crate::http::router) does that before it calls this.
@@ -160,7 +216,7 @@ impl Ingester {
     ) -> Result<Rw2ResponseHeaders> {
         validate_tenant_id(tenant_id)?;
         // Reject before decoding when there is no room, so that a backlog costs no CPU.
-        self.check_room()?;
+        self.check_room(tenant_id)?;
 
         let mut decoder = self
             .decoders
@@ -177,28 +233,58 @@ impl Ingester {
             }
         }
         let (batch, stats) = decoded?;
+        let mut written = Rw2ResponseHeaders::from(stats);
 
         if batch.batch.num_rows() > 0 {
-            let table = self.tenants.table(tenant_id)?;
+            let table = self.table(tenant_id)?;
+            // Memory may have filled up while the request was decoded.
+            self.check_memory(tenant_id, Some(&table))?;
             let mut appender = table.appender();
-            if let Err(e) = appender.append_chunk_batch(&batch.batch) {
-                if matches!(
-                    e,
-                    prometheus_storage::Error::SamplesFull | prometheus_storage::Error::TotalFull
-                ) {
-                    self.flush_needed.notify_one();
+            let staged = match appender.append_chunk_batch_partial(&batch.batch) {
+                Ok(staged) => staged,
+                Err(e) => {
+                    if matches!(
+                        e,
+                        prometheus_storage::Error::SamplesFull
+                            | prometheus_storage::Error::TotalFull
+                    ) {
+                        self.flush_needed.notify_one();
+                    }
+                    return Err(e.into());
                 }
-                return Err(e.into());
-            }
+            };
             appender.commit();
-            self.maybe_request_flush(&table);
+            self.maybe_request_flush(tenant_id, &table);
+            if staged.rejected_series > 0 {
+                written.written_samples = staged.samples as u64;
+                return Err(Error::SeriesLimit {
+                    tenant_id: tenant_id.to_owned(),
+                    rejected_series: staged.rejected_series,
+                    rejected_samples: staged.rejected_samples,
+                    written,
+                });
+            }
         }
-        Ok(Rw2ResponseHeaders::from(stats))
+        Ok(written)
     }
 
-    /// Fails with the error that a push would return right away because local parts or the
-    /// memory of all tables are full, so that callers can reject a request before reading it.
-    pub(crate) fn check_room(&self) -> Result<()> {
+    /// Returns the table of `tenant_id`, creating it with the tenant's limits if necessary.
+    fn table(&self, tenant_id: &str) -> Result<Arc<MemTable>> {
+        if let Some(table) = self.tenants.get(tenant_id) {
+            return Ok(table);
+        }
+        let table = self
+            .tenants
+            .table_with_limits(tenant_id, self.config.limits_for(tenant_id))?;
+        // Start counting how long the new tenant's samples wait for a part.
+        self.tenant_cut(tenant_id);
+        Ok(table)
+    }
+
+    /// Fails with the error that a push would return right away because local parts or memory are
+    /// full, or because the tenant's samples wait too long for a part, so that callers can reject a
+    /// request before reading it.
+    pub(crate) fn check_room(&self, tenant_id: &str) -> Result<()> {
         let mut used = self.parts.bytes();
         if used >= self.config.max_local_bytes {
             used = self.recount_local_bytes(used);
@@ -209,9 +295,49 @@ impl Ingester {
                 limit: self.config.max_local_bytes,
             });
         }
-        if self.tenants.total_bytes() >= self.config.limits.max_total_bytes {
+        self.check_memory(tenant_id, self.tenants.get(tenant_id).as_deref())?;
+        let limit = self.config.unflushed_age_limit();
+        match self.tenant_unflushed_age(tenant_id) {
+            Some(age) if age > limit => Err(Error::FlushBehind {
+                tenant_id: tenant_id.to_owned(),
+                age,
+                limit,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fails if the memory of all tenants, or the sample memory of `tenant_id`, is within
+    /// [`headroom`] of its limit, or if memory runs low and the tenant uses more than its share.
+    fn check_memory(&self, tenant_id: &str, table: Option<&MemTable>) -> Result<()> {
+        let max_total = self.config.limits.max_total_bytes;
+        let total = self.tenants.total_bytes();
+        if total.saturating_add(headroom(max_total)) > max_total {
             self.flush_needed.notify_one();
             return Err(prometheus_storage::Error::TotalFull.into());
+        }
+        let Some(table) = table else {
+            return Ok(());
+        };
+        let max_samples = self.config.limits_for(tenant_id).max_sample_bytes;
+        let samples = table.sample_bytes();
+        if samples.saturating_add(headroom(max_samples)) > max_samples {
+            self.flush_needed.notify_one();
+            return Err(prometheus_storage::Error::SamplesFull.into());
+        }
+        // Once three quarters are used, keep the last quarter for tenants below an equal share,
+        // and reject the large tenants first.
+        if total >= max_total - max_total / 4 {
+            let share = max_total / self.tenants.len().max(1);
+            let used = samples.saturating_add(table.series_bytes());
+            if used > share {
+                self.flush_needed.notify_one();
+                return Err(Error::TenantOverShare {
+                    tenant_id: tenant_id.to_owned(),
+                    used,
+                    share,
+                });
+            }
         }
         Ok(())
     }
@@ -221,9 +347,9 @@ impl Ingester {
         &self.requests
     }
 
-    /// Recounts local parts from disk, at most once per [`RECOUNT_INTERVAL`] and never during a
-    /// cut, in case parts were deleted without [`remove_part`](Self::remove_part). Returns the
-    /// bytes they take up.
+    /// Recounts local parts from disk, at most once per [`RECOUNT_INTERVAL`] and never while a
+    /// part is written, in case parts were deleted without [`remove_part`](Self::remove_part).
+    /// Returns the bytes they take up.
     fn recount_local_bytes(&self, used: u64) -> u64 {
         {
             let mut last = self
@@ -236,8 +362,8 @@ impl Ingester {
             }
             *last = Some(now);
         }
-        // A cut adds parts while it runs, which the count could miss or count twice.
-        let Ok(_cutting) = self.cut.try_lock() else {
+        // A part written meanwhile could be missed or counted twice.
+        let Ok(_idle) = self.writing.try_write() else {
             return used;
         };
         self.parts.recount()
@@ -245,11 +371,9 @@ impl Ingester {
 
     /// Wakes the cut loop if `table` holds a full table's worth of samples, which means a table
     /// was sealed by size, or half of its sample memory.
-    fn maybe_request_flush(&self, table: &MemTable) {
-        let limits = &self.config.limits.per_tenant;
-        if table.len() >= table.max_table_samples()
-            || table.sample_bytes() >= limits.max_sample_bytes / 2
-        {
+    fn maybe_request_flush(&self, tenant_id: &str, table: &MemTable) {
+        let max_samples = self.config.limits_for(tenant_id).max_sample_bytes;
+        if table.len() >= table.max_table_samples() || table.sample_bytes() >= max_samples / 2 {
             self.flush_needed.notify_one();
         }
     }
@@ -260,18 +384,78 @@ impl Ingester {
         self.flush_needed.notified().await;
     }
 
+    /// Returns how long the oldest samples that are acknowledged but not in a part may have waited,
+    /// over all tenants, or zero if all are in parts.
+    ///
+    /// This is an upper bound: it counts from the start of the last cut that wrote all of a
+    /// tenant's samples.
+    #[must_use]
+    pub fn unflushed_age(&self) -> Duration {
+        let tenants: Vec<_> = self.lock_tenant_cuts().keys().cloned().collect();
+        tenants
+            .iter()
+            .filter_map(|tenant_id| self.tenant_unflushed_age(tenant_id))
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` if some tenant's samples have waited longer than
+    /// [`IngesterConfig::unflushed_age_limit`] for a part, so that the ingester should not get
+    /// writes.
+    #[must_use]
+    pub fn is_flush_behind(&self) -> bool {
+        self.unflushed_age() > self.config.unflushed_age_limit()
+    }
+
+    /// See [`unflushed_age`](Self::unflushed_age), for one tenant. `None` if all its samples are in
+    /// parts.
+    fn tenant_unflushed_age(&self, tenant_id: &str) -> Option<Duration> {
+        let cut = self.lock_tenant_cuts().get(tenant_id).cloned()?;
+        let table = self.tenants.get(tenant_id)?;
+        if table.is_empty() {
+            return None;
+        }
+        let written_before = *cut
+            .written_before
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Some(written_before.elapsed())
+    }
+
+    fn lock_tenant_cuts(&self) -> std::sync::MutexGuard<'_, HashMap<Arc<str>, Arc<TenantCut>>> {
+        self.tenant_cuts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns the cut state of `tenant_id`, creating it if necessary.
+    fn tenant_cut(&self, tenant_id: &str) -> Arc<TenantCut> {
+        let mut cuts = self.lock_tenant_cuts();
+        if let Some(cut) = cuts.get(tenant_id) {
+            return Arc::clone(cut);
+        }
+        let cut = Arc::new(TenantCut {
+            lock: Arc::default(),
+            written_before: Mutex::new(Instant::now()),
+        });
+        cuts.insert(tenant_id.into(), Arc::clone(&cut));
+        cut
+    }
+
     /// Seals the samples committed so far and writes them to local parts, one per sealed table.
     ///
     /// Samples leave memory only after their part is durable. If writing a part fails, its table
     /// stays in memory and is written by a later call; other tenants are still cut, and the first
-    /// error is returned. Cancelling the future is safe: a part whose write has started is still
-    /// finished and accounted for in the background, and the tables not reached yet stay in memory.
+    /// error is returned. Waits for cuts of the same tenant that are still running; those may write
+    /// some of the tables sealed by this call, which this call's report then does not count.
+    /// Cancelling the future is safe: the tenants' cuts finish in the background, and tables that were not reached
+    /// stay in memory.
     ///
     /// A table that cannot be built into a batch at all, because its labels exceed what one batch
     /// holds, would fail on every retry. Its samples are dropped and counted in
     /// [`CutReport::dropped_samples`].
     pub async fn cut_parts(&self) -> Result<CutReport> {
-        self.cut(true).await
+        self.cut(true, false).await
     }
 
     /// Like [`cut_parts`](Self::cut_parts), but writes only tables that are already sealed, for
@@ -279,96 +463,86 @@ impl Ingester {
     /// and seals active tables only where memory is at least half full. This avoids cutting
     /// small parts.
     pub async fn flush_sealed(&self) -> Result<CutReport> {
-        self.cut(false).await
+        self.cut(false, false).await
     }
 
-    async fn cut(&self, rotate_all: bool) -> Result<CutReport> {
-        let cutting = Arc::new(Arc::clone(&self.cut).lock_owned().await);
-        let mut report = CutReport::default();
-        let mut first_error = None;
-        let limits = &self.config.limits;
+    /// Like [`cut_parts`](Self::cut_parts) or [`flush_sealed`](Self::flush_sealed), but skips
+    /// tenants that an earlier cut still writes. Those cuts also write the tables sealed now.
+    pub(crate) async fn cut_in_background(&self, rotate_all: bool) -> Result<CutReport> {
+        self.cut(rotate_all, true).await
+    }
+
+    async fn cut(&self, rotate_all: bool, skip_busy: bool) -> Result<CutReport> {
+        let total_limit = self.config.limits.max_total_bytes;
         // Memory can run out before any table is full enough to be sealed by size. Then seal the
         // active tables early, because nothing else frees memory.
-        let total_low = self.tenants.total_bytes() >= limits.max_total_bytes / 2;
+        let total_low = self.tenants.total_bytes() >= total_limit / 2;
+        let mut cuts = Vec::new();
         for (tenant_id, table) in self.tenants.tables() {
-            if rotate_all
-                || total_low
-                || table.sample_bytes() >= limits.per_tenant.max_sample_bytes / 2
-            {
+            let cut = self.tenant_cut(&tenant_id);
+            let max_samples = self.config.limits_for(&tenant_id).max_sample_bytes;
+            let rotate = rotate_all || total_low || table.sample_bytes() >= max_samples / 2;
+            // Everything committed before this is sealed once the table is rotated.
+            let rotated_at = rotate.then(Instant::now);
+            if rotate {
                 table.rotate();
             }
-            if let Err(e) = self
-                .cut_tenant(&tenant_id, &table, &cutting, &mut report)
-                .await
-            {
-                first_error.get_or_insert(e);
-            }
-        }
-        self.tenants.remove_unused();
-        first_error.map_or(Ok(report), Err)
-    }
-
-    async fn cut_tenant(
-        &self,
-        tenant_id: &str,
-        table: &MemTable,
-        cutting: &Arc<tokio::sync::OwnedMutexGuard<()>>,
-        report: &mut CutReport,
-    ) -> Result<()> {
-        while let Some(sealed) = table.next_flush() {
-            // Building copies and sorts the whole table, so keep it off the async workers.
-            let (sealed, built) = tokio::task::spawn_blocking(move || {
-                let built = sealed.build();
-                (sealed, built)
-            })
-            .await?;
-            let built = match built {
-                Ok(built) => built,
-                Err(e) => {
-                    // The table fails the same way on every retry and would block the tables
-                    // behind it forever, so give up its samples.
-                    eprintln!(
-                        "error: dropping {} samples of tenant {tenant_id}: {e}",
-                        sealed.sample_count()
-                    );
-                    report.dropped_samples += sealed.sample_count() as u64;
-                    sealed.finish();
-                    continue;
+            let guard = if skip_busy {
+                match Arc::clone(&cut.lock).try_lock_owned() {
+                    Ok(guard) => Some(guard),
+                    Err(_) => continue,
                 }
+            } else {
+                None
             };
-            let (_, path) = self.parts.next(tenant_id)?;
-            let parts = Arc::clone(&self.parts);
-            let session = self.session.clone();
-            let preset = self.config.preset;
-            let cutting = Arc::clone(cutting);
-            // Write in a task of its own, so that cancelling this future cannot stop between the
-            // rename and the bookkeeping, which would write the samples into a second part.
+            let task = TenantCutTask {
+                tenant_id,
+                table,
+                cut,
+                guard,
+                rotated_at,
+                writer: self.part_writer(),
+            };
+            // A task of its own, so that cancelling this future cannot stop a cut between the
+            // rename of a part and the bookkeeping, which would write the samples into a second
+            // part. Dropping the handle detaches the task.
             //
             // The task runs on the cut runtime. `self.session` finds the runtime of the task that
             // polls the write, so vortex compresses chunks there too, instead of on the workers
             // that serve HTTP.
-            let written = self.cut_runtime.handle().spawn(async move {
-                let _cutting = cutting;
-                match write_vortex_file(&session, &path, &built, preset).await {
-                    Ok(meta) => {
-                        parts.added(meta.size_bytes);
-                        sealed.finish();
-                        Ok(meta)
-                    }
-                    Err(e) => {
-                        // A failed directory `fsync` after the rename leaves a file that may not be
-                        // durable. Remove it, so that the retry writes the table into a new part.
-                        let _ = std::fs::remove_file(&path);
-                        Err(e)
-                    }
-                }
-            });
-            let meta = written.await??;
-            report.parts += 1;
-            report.samples += meta.sample_count;
-            report.bytes += meta.size_bytes;
+            cuts.push(self.cut_runtime.handle().spawn(task.run()));
         }
-        Ok(())
+        let mut report = CutReport::default();
+        let mut first_error = None;
+        for cut in cuts {
+            match cut.await.map_err(Error::from).and_then(|cut| cut) {
+                Ok(cut) => report.add(cut),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        self.remove_unused();
+        first_error.map_or(Ok(report), Err)
+    }
+
+    fn part_writer(&self) -> PartWriter {
+        PartWriter {
+            parts: Arc::clone(&self.parts),
+            session: self.session.clone(),
+            preset: self.config.preset,
+            writers: Arc::clone(&self.writers),
+            writing: Arc::clone(&self.writing),
+        }
+    }
+
+    /// Removes tenants without samples or series, and the cut state of tenants that are gone.
+    fn remove_unused(&self) {
+        self.tenants.remove_unused();
+        // A tenant created meanwhile is found by `get`, or creates its state after this.
+        self.lock_tenant_cuts().retain(|tenant_id, cut| {
+            self.tenants.get(tenant_id).is_some() || Arc::strong_count(cut) > 1
+        });
     }
 
     /// Returns all local parts, sorted by tenant and then by sequence number.
@@ -402,6 +576,95 @@ impl Ingester {
     }
 }
 
+/// What writing parts needs, shared by the cuts of all tenants.
+struct PartWriter {
+    parts: Arc<LocalParts>,
+    session: VortexSession,
+    preset: CompressionPreset,
+    writers: Arc<Semaphore>,
+    writing: Arc<RwLock<()>>,
+}
+
+/// Writes the sealed tables of one tenant, oldest first.
+struct TenantCutTask {
+    tenant_id: Arc<str>,
+    table: Arc<MemTable>,
+    cut: Arc<TenantCut>,
+    /// The tenant's lock if already taken, or `None` to wait for it.
+    guard: Option<OwnedMutexGuard<()>>,
+    /// When the table was rotated before this task, if it was.
+    rotated_at: Option<Instant>,
+    writer: PartWriter,
+}
+
+impl TenantCutTask {
+    async fn run(self) -> Result<CutReport> {
+        let Self {
+            tenant_id,
+            table,
+            cut,
+            guard,
+            rotated_at,
+            writer,
+        } = self;
+        let _guard = match guard {
+            Some(guard) => guard,
+            None => Arc::clone(&cut.lock).lock_owned().await,
+        };
+        let mut report = CutReport::default();
+        while let Some(sealed) = table.next_flush() {
+            let Ok(_writer) = Arc::clone(&writer.writers).acquire_owned().await else {
+                unreachable!("the writer semaphore is never closed");
+            };
+            // Building copies and sorts the whole table, so keep it off the async workers.
+            let (sealed, built) = tokio::task::spawn_blocking(move || {
+                let built = sealed.build();
+                (sealed, built)
+            })
+            .await?;
+            let built = match built {
+                Ok(built) => built,
+                Err(e) => {
+                    // The table fails the same way on every retry and would block the tables
+                    // behind it forever, so give up its samples.
+                    eprintln!(
+                        "error: dropping {} samples of tenant {tenant_id}: {e}",
+                        sealed.sample_count()
+                    );
+                    report.dropped_samples += sealed.sample_count() as u64;
+                    sealed.finish();
+                    continue;
+                }
+            };
+            let _writing = Arc::clone(&writer.writing).read_owned().await;
+            let (_, path) = writer.parts.next(&tenant_id)?;
+            match write_vortex_file(&writer.session, &path, &built, writer.preset).await {
+                Ok(meta) => {
+                    writer.parts.added(meta.size_bytes);
+                    sealed.finish();
+                    report.parts += 1;
+                    report.samples += meta.sample_count;
+                    report.bytes += meta.size_bytes;
+                }
+                Err(e) => {
+                    // A failed directory `fsync` after the rename leaves a file that may not be
+                    // durable. Remove it, so that the retry writes the table into a new part.
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.into());
+                }
+            }
+        }
+        if let Some(rotated_at) = rotated_at {
+            let mut written_before = cut
+                .written_before
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *written_before = (*written_before).max(rotated_at);
+        }
+        Ok(report)
+    }
+}
+
 /// The Tokio runtime that writes parts, with a fixed number of worker threads.
 ///
 /// A plain [`Runtime`](tokio::runtime::Runtime) panics when dropped in async code, which is where
@@ -432,5 +695,117 @@ impl Drop for CutRuntime {
         if let Some(runtime) = self.0.take() {
             runtime.shutdown_background();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use prometheus_schema::Sample;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::http::{AppState, router};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("prom-ingester-unit-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Commits one sample for `tenant_id`, without going through Remote Write.
+    fn commit(ingester: &Ingester, tenant_id: &str, ts: i64) {
+        let table = ingester.table(tenant_id).unwrap();
+        let up = table.register("up", [("job", "api")]).unwrap();
+        let mut appender = table.appender();
+        appender.append(up, Sample::new(ts, 1.0)).unwrap();
+        appender.commit();
+    }
+
+    fn tenants_with_parts(ingester: &Ingester) -> Vec<String> {
+        let mut tenants: Vec<_> = ingester
+            .list_parts()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.tenant_id)
+            .collect();
+        tenants.dedup();
+        tenants
+    }
+
+    #[tokio::test]
+    async fn a_tenant_that_is_still_written_does_not_hold_up_others() {
+        let dir = TempDir::new("busy");
+        let ingester = Ingester::open(IngesterConfig::new(&dir.0)).unwrap();
+        commit(&ingester, "a", 1_000);
+        commit(&ingester, "b", 1_000);
+
+        // As if a large part of `a` were still being written.
+        let busy = Arc::clone(&ingester.tenant_cut("a").lock)
+            .lock_owned()
+            .await;
+        let report = ingester.cut_in_background(true).await.unwrap();
+        assert_eq!(report.parts, 1);
+        assert_eq!(tenants_with_parts(&ingester), ["b"]);
+
+        // A cut that must write everything waits for the tenant.
+        let (report, ()) = tokio::join!(ingester.cut_parts(), async {
+            tokio::task::yield_now().await;
+            drop(busy);
+        });
+        assert_eq!(report.unwrap().parts, 1);
+        assert_eq!(tenants_with_parts(&ingester), ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn writes_and_readiness_fail_while_samples_wait_too_long_for_a_part() {
+        let dir = TempDir::new("behind");
+        let mut config = IngesterConfig::new(&dir.0);
+        config.part_interval = Duration::from_millis(10);
+        config.max_unflushed_age = Some(Duration::from_millis(50));
+        let ingester = Arc::new(Ingester::open(config).unwrap());
+        let state = Arc::new(AppState::new(Arc::clone(&ingester)));
+        state.set_ready(true);
+        let ready = || async {
+            let request = Request::get("/-/ready").body(Body::empty()).unwrap();
+            router(Arc::clone(&state))
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status()
+        };
+
+        commit(&ingester, "a", 1_000);
+        ingester.check_room("a").unwrap();
+        assert_eq!(ready().await, StatusCode::OK);
+
+        // No cut ran, as if every one had failed.
+        std::thread::sleep(Duration::from_millis(100));
+        let err = ingester.check_room("a").unwrap_err();
+        assert!(matches!(err, Error::FlushBehind { .. }), "{err}");
+        assert_eq!(err.http_status_code(), 503);
+        // Tenants without samples waiting are not affected.
+        ingester.check_room("b").unwrap();
+        assert!(ingester.is_flush_behind());
+        assert_eq!(ready().await, StatusCode::SERVICE_UNAVAILABLE);
+
+        ingester.cut_parts().await.unwrap();
+        ingester.check_room("a").unwrap();
+        assert_eq!(ingester.unflushed_age(), Duration::ZERO);
+        assert_eq!(ready().await, StatusCode::OK);
     }
 }

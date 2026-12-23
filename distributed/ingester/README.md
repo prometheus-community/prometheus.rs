@@ -15,14 +15,30 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   with `.`, so that they map to distinct directories on case-insensitive filesystems too.
 - Every part interval (default 10s), committed samples are cut into an immutable local `.vortex`
   part with `write`, `fsync`, and rename. Samples leave memory only once their part is durable,
-  so there is no separate WAL: a crash loses at most one part interval of acknowledged samples.
+  so there is no separate WAL: a crash loses the acknowledged samples that are not cut yet. While
+  cuts keep up, that is at most one part interval. If they fail or fall behind, for example on a
+  slow or full disk, a tenant whose samples have waited `--ingester.max-unflushed-age` (default
+  three part intervals) gets 503 on writes, and `/-/ready` returns 503, so that senders and
+  distributors write elsewhere instead of piling up samples a crash would lose.
+- Tenants are cut independently. Each tenant's sealed tables are written in order by a task of its
+  own, and up to `--ingester.max-concurrent-cuts` (default 2) parts of different tenants are
+  written at a time, so one tenant's large part or a slow `fsync` does not hold up the others.
+- Part sequence numbers never repeat, even after parts are removed: `<storage.path>/next_seq`
+  holds a high-water mark that is raised, durably, 1024 numbers at a time before they are used.
 - On restart, parts left on disk are found again and temporary files of interrupted writes are
   removed. Parts are never replayed into memory.
 - Memory and local disk are bounded. `--ingester.max-memory-bytes` (default 1GiB) is the memory of
   the whole ingester: a quarter goes to requests being read and decoded, 32 bytes per table sample
-  (128MiB) to building a part, and the rest to samples and series, of which one tenant gets half
-  for samples and a quarter for series. Full memory or full local parts
-  (`--ingester.max-local-bytes`) return HTTP 429, so senders retry. While local parts are full,
+  (128MiB) to each part being written, and the rest to samples and series, of which one tenant
+  gets half for samples and a quarter for series. Once three quarters of that are used, tenants
+  that use more than an equal share are rejected with 429, so that the last quarter stays with
+  smaller tenants. Requests are rejected before they are decoded once less than a 32nd of the
+  memory of all tenants, or of the tenant's sample memory, is left. Full memory or full local
+  parts (`--ingester.max-local-bytes`) return HTTP 429, so senders retry. New series over a
+  tenant's series memory are rejected with 400, like Mimir does, while the request's other series
+  are written and counted in the `X-Prometheus-Remote-Write-*-Written` headers: retrying would not
+  help until series go idle, and would stall the sender's queue. `--ingester.max-tenants`
+  (default 1000) bounds the number of tenants. While local parts are full,
   they are recounted from disk every few seconds, so that parts deleted by hand free room. Tables
   that fill up between ticks, or tenants at half their memory, are written right away instead of
   at the next tick. A request larger than one table returns 413.
@@ -45,9 +61,14 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
 - `--ingester.replica-label` drops HA replica labels, so that the samples of all replicas of a
   series land in one series and duplicate timestamps are kept once.
 - A lock file keeps two ingesters off one data directory.
-- On `SIGTERM` or `SIGINT` the ingester stops accepting writes, waits up to 20s for in-flight ones,
-  and cuts a last part before it exits. If that cut still fails after three attempts, it exits
-  with a non-zero status, because the samples in memory are lost.
+- On `SIGTERM` or `SIGINT` the ingester stops accepting writes, waits up to `--web.drain-timeout`
+  (default 10s) for in-flight ones, and cuts a last part as soon as they finish. If that cut still
+  fails after three attempts, it exits with a non-zero status, because the samples in memory are
+  lost. Samples still in memory when the process is killed are lost too, so set Kubernetes'
+  `terminationGracePeriodSeconds` to at least the drain timeout, plus the time to build, compress,
+  and write the samples in memory, plus 2s for retries. The ingester logs how many bytes the last
+  cut starts with; time a shutdown under load to size the grace period, and raise it for slow
+  disks, more memory, or many tenants.
 - The ingester never serves queries.
 
 ## Not done yet

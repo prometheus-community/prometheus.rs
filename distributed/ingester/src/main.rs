@@ -23,10 +23,6 @@ use clap::{CommandFactory, Parser};
 use prometheus_ingester::http::{self, AppState};
 use prometheus_ingester::{Ingester, IngesterConfig, run_ingester_cut};
 
-/// How long shutdown waits for in-flight requests before the last cut. Leaves room for the cut
-/// within Kubernetes' default 30s termination grace period.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
-
 fn main() -> ExitCode {
     // Exits with status 2 on invalid flags, and 0 after `--help` or `--version`.
     let flags = Flags::parse();
@@ -45,7 +41,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(serve(&flags.listen_address, config)) {
+    match runtime.block_on(serve(&flags.listen_address, flags.drain_timeout, config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -56,13 +52,14 @@ fn main() -> ExitCode {
 
 async fn serve(
     listen_address: &str,
+    drain_timeout: Duration,
     config: IngesterConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!(
-        "memory: {} bytes for samples and series, {} for requests, {} for building parts",
+        "memory: {} bytes for samples and series, {} for requests, {} for writing parts",
         config.limits.max_total_bytes,
         config.max_request_bytes,
-        config.build_bytes()
+        config.cut_bytes()
     );
     let ingester = Arc::new(Ingester::open(config)?);
     let recovered = ingester.list_parts()?;
@@ -96,11 +93,12 @@ async fn serve(
         server_state.set_ready(false);
         let _ = draining.send(());
     });
-    // A client that never finishes its request must not hold off the last cut until the process is
-    // killed, which would lose every sample committed since the previous cut.
+    // The last cut starts as soon as in-flight requests finish, which ends `server`. A client that
+    // never finishes its request must not hold it off until the process is killed, which would
+    // lose every sample committed since the previous cut.
     let drain_deadline = async {
         if drain_started.await.is_ok() {
-            tokio::time::sleep(DRAIN_TIMEOUT).await;
+            tokio::time::sleep(drain_timeout).await;
         } else {
             std::future::pending::<()>().await;
         }
@@ -109,11 +107,15 @@ async fn serve(
         result = async { server.await } => result,
         () = drain_deadline => {
             eprintln!(
-                "in-flight requests did not finish within {DRAIN_TIMEOUT:?}, cutting without them"
+                "in-flight requests did not finish within {drain_timeout:?}, cutting without them"
             );
             Ok(())
         }
     };
+    eprintln!(
+        "cutting {} bytes of samples and series into local parts before exit",
+        ingester.memory_bytes()
+    );
 
     let _ = stop_cutting.send(());
     // Losing samples is worse than a server error, so report the cut first.
@@ -151,6 +153,11 @@ async fn shutdown_signal() {
 
 /// Accepts Prometheus Remote Write 2.0 on POST /api/v1/write and cuts the samples into local
 /// .vortex parts under --storage.path.
+///
+/// On SIGTERM it stops accepting writes, waits up to --web.drain-timeout for in-flight ones, and
+/// cuts all samples in memory into parts before it exits. Give it a termination grace period
+/// (Kubernetes' terminationGracePeriodSeconds) of at least the drain timeout plus the time to write
+/// all of memory to disk, plus 2s for retries; samples still in memory when it is killed are lost.
 // The defaults must match `IngesterConfig::new`, which the `defaults` test checks.
 #[derive(Debug, Clone, PartialEq, Parser)]
 #[command(
@@ -167,6 +174,15 @@ struct Flags {
         default_value = "0.0.0.0:9090"
     )]
     listen_address: String,
+    /// On shutdown, longest wait for in-flight writes before the last cut, which starts as soon as
+    /// they finish. Keep the termination grace period longer than this plus the last cut.
+    #[arg(
+        long = "web.drain-timeout",
+        value_name = "duration",
+        default_value = "10s",
+        value_parser = parse_duration
+    )]
+    drain_timeout: Duration,
     /// Directory for local parts.
     #[arg(long = "storage.path", value_name = "dir", default_value = "data/")]
     data_dir: PathBuf,
@@ -178,6 +194,15 @@ struct Flags {
         value_parser = parse_duration
     )]
     part_interval: Duration,
+    /// Reject a tenant's writes with 503, and fail /-/ready, once its samples have waited this
+    /// long to be cut into a part. This bounds what a crash loses. Defaults to three part
+    /// intervals.
+    #[arg(
+        long = "ingester.max-unflushed-age",
+        value_name = "duration",
+        value_parser = parse_duration
+    )]
+    max_unflushed_age: Option<Duration>,
     /// Reject writes with 429 once local parts take this much.
     #[arg(
         long = "ingester.max-local-bytes",
@@ -187,8 +212,9 @@ struct Flags {
     )]
     max_local_bytes: u64,
     /// Memory of the ingester. A quarter goes to requests being read and decoded, 32 bytes per
-    /// table sample (128MiB) to building a part, and the rest to samples and series, of which one
-    /// tenant gets up to half for samples and a quarter for series.
+    /// table sample (128MiB) to each part being written, and the rest to samples and series, of
+    /// which one tenant gets up to half for samples and a quarter for series. Once three quarters
+    /// of that are used, tenants above an equal share are rejected with 429 first.
     #[arg(
         long = "ingester.max-memory-bytes",
         value_name = "bytes",
@@ -196,6 +222,13 @@ struct Flags {
         value_parser = parse_memory_bytes
     )]
     max_memory_bytes: usize,
+    /// Most tenants. Writes of further tenants are rejected with 429.
+    #[arg(
+        long = "ingester.max-tenants",
+        value_name = "n",
+        default_value = "1000"
+    )]
+    max_tenants: usize,
     /// Tenant of writes without X-Scope-OrgID.
     #[arg(
         long = "ingester.default-tenant",
@@ -211,6 +244,14 @@ struct Flags {
     /// quarter of the cores, at least one.
     #[arg(long = "ingester.cut-threads", value_name = "n")]
     cut_threads: Option<usize>,
+    /// Most parts written at a time, each of a different tenant, so that one tenant's large or
+    /// slow part does not hold up the others. Each takes the memory for writing a part.
+    #[arg(
+        long = "ingester.max-concurrent-cuts",
+        value_name = "n",
+        default_value = "2"
+    )]
+    max_concurrent_cuts: usize,
 }
 
 impl Flags {
@@ -224,7 +265,11 @@ impl Flags {
             .map_err(|e| format!("--ingester.replica-label: {e}"))?;
         config.rw2 = config.rw2.clone().with_ingest(ingest);
         config.part_interval = self.part_interval;
+        config.max_unflushed_age = self.max_unflushed_age;
         config.max_local_bytes = self.max_local_bytes;
+        config.limits.max_tenants = self.max_tenants;
+        // Before splitting memory, which depends on it.
+        config.max_concurrent_cuts = self.max_concurrent_cuts;
         config.set_memory_bytes(self.max_memory_bytes);
         config.default_tenant_id.clone_from(&self.default_tenant_id);
         if let Some(threads) = self.cut_threads {
@@ -300,6 +345,7 @@ mod tests {
         let config = flags.config().unwrap();
         let want = IngesterConfig::new("data/");
         assert_eq!(flags.listen_address, "0.0.0.0:9090");
+        assert_eq!(flags.drain_timeout, Duration::from_secs(10));
         assert_eq!(config.data_dir, want.data_dir);
         assert_eq!(config.part_interval, want.part_interval);
         assert_eq!(config.max_local_bytes, want.max_local_bytes);
@@ -316,6 +362,9 @@ mod tests {
         );
         assert_eq!(config.default_tenant_id, want.default_tenant_id);
         assert_eq!(config.cut_threads, want.cut_threads);
+        assert_eq!(config.max_concurrent_cuts, want.max_concurrent_cuts);
+        assert_eq!(config.limits.max_tenants, want.limits.max_tenants);
+        assert_eq!(config.unflushed_age_limit(), want.unflushed_age_limit());
         assert!(config.rw2.ingest().replica_labels().is_empty());
         config.validate().unwrap();
     }
@@ -324,6 +373,7 @@ mod tests {
     fn flags() {
         let flags = parse(&[
             "--web.listen-address=127.0.0.1:9095",
+            "--web.drain-timeout=45s",
             "--storage.path",
             "/var/lib/ingester",
             "--ingester.part-interval=500ms",
@@ -334,12 +384,16 @@ mod tests {
             "--ingester.replica-label",
             "__replica__",
             "--ingester.cut-threads=3",
+            "--ingester.max-concurrent-cuts=1",
+            "--ingester.max-tenants=5",
+            "--ingester.max-unflushed-age=1m",
         ])
         .unwrap();
         assert_eq!(
             flags,
             Flags {
                 listen_address: "127.0.0.1:9095".to_owned(),
+                drain_timeout: Duration::from_secs(45),
                 data_dir: PathBuf::from("/var/lib/ingester"),
                 part_interval: Duration::from_millis(500),
                 max_local_bytes: 2 << 30,
@@ -347,10 +401,16 @@ mod tests {
                 default_tenant_id: "team-a".to_owned(),
                 replica_labels: vec!["replica".to_owned(), "__replica__".to_owned()],
                 cut_threads: Some(3),
+                max_concurrent_cuts: 1,
+                max_tenants: 5,
+                max_unflushed_age: Some(Duration::from_secs(60)),
             }
         );
         let config = flags.config().unwrap();
-        // A quarter for requests, 128 MiB for building a part, and the rest for tables.
+        assert_eq!(config.max_concurrent_cuts, 1);
+        assert_eq!(config.limits.max_tenants, 5);
+        assert_eq!(config.unflushed_age_limit(), Duration::from_secs(60));
+        // A quarter for requests, 128 MiB for writing one part at a time, and the rest for tables.
         assert_eq!(config.memory_bytes(), 512 << 20);
         assert_eq!(config.max_request_bytes, 128 << 20);
         assert_eq!(config.limits.max_total_bytes, 256 << 20);

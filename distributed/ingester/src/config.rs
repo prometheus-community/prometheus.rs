@@ -13,6 +13,7 @@
 
 //! Ingester configuration.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -35,10 +36,21 @@ pub struct IngesterConfig {
     /// [`SchemaConfig`](prometheus_schema::SchemaConfig) also configures the in-memory tables.
     pub rw2: Rw2Config,
     /// Memory limits of the in-memory tables, per tenant and for all tenants together.
+    ///
+    /// The per-tenant limits may add up to more than
+    /// [`max_total_bytes`](TenantLimits::max_total_bytes). Once tables use three quarters of it,
+    /// tenants that use more than an equal share of it are rejected with 429, so that the last
+    /// quarter stays with the tenants below their share.
     pub limits: TenantLimits,
+    /// Limits of specific tenants, in place of [`TenantLimits::per_tenant`].
+    pub tenant_limits: BTreeMap<String, Limits>,
     /// How often committed samples are cut into a local part. Samples that are acknowledged but
-    /// not yet cut are lost on a crash, so this bounds the data loss.
+    /// not yet cut are lost on a crash.
     pub part_interval: Duration,
+    /// How long a tenant's samples may stay acknowledged but not cut, because cuts fail or fall
+    /// behind, before its writes are rejected with 503 and `/-/ready` fails. This bounds what a
+    /// crash loses. `None` means three [`part_interval`](Self::part_interval)s.
+    pub max_unflushed_age: Option<Duration>,
     /// Writes are rejected with HTTP 429 once local parts take up this many bytes.
     pub max_local_bytes: u64,
     /// Tenant of requests without a tenant header.
@@ -78,6 +90,10 @@ pub struct IngesterConfig {
     /// workers that accept connections, read request bodies, and answer health checks. Fewer
     /// threads leave more CPU for decoding requests but make each cut take longer.
     pub cut_threads: usize,
+    /// Most parts written at the same time, each of a different tenant. One tenant's large or
+    /// slow part then does not hold up the others. Each writer needs
+    /// [`build_bytes`](Self::build_bytes) of memory.
+    pub max_concurrent_cuts: usize,
 }
 
 /// Default [`IngesterConfig::part_interval`].
@@ -92,6 +108,10 @@ pub const DEFAULT_MEMORY_BYTES: usize = 1 << 30;
 pub const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default [`IngesterConfig::queue_timeout`].
 pub const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Default [`IngesterConfig::max_concurrent_cuts`].
+pub const DEFAULT_MAX_CONCURRENT_CUTS: usize = 2;
+/// Default [`TenantLimits::max_tenants`].
+pub const DEFAULT_MAX_TENANTS: usize = 1_000;
 /// Default [`Limits::max_table_samples`].
 const DEFAULT_TABLE_SAMPLES: usize = 4 << 20;
 /// Memory one pooled decoder keeps between requests, which
@@ -99,7 +119,8 @@ const DEFAULT_TABLE_SAMPLES: usize = 4 << 20;
 pub const DECODER_RETAINED_BYTES: usize = crate::admission::DECODER_RETAINED_BYTES;
 /// Memory building one part is expected to use per sample of its table, for the built batch and
 /// for compressing it: 16 bytes of timestamp and value in the batch, and as much again for sorting
-/// and for vortex's compression buffers. Parts are built one at a time.
+/// and for vortex's compression buffers. Up to [`IngesterConfig::max_concurrent_cuts`] parts are
+/// written at a time.
 pub const BUILD_BYTES_PER_SAMPLE: usize = 32;
 
 impl IngesterConfig {
@@ -114,8 +135,10 @@ impl IngesterConfig {
         let mut config = Self {
             data_dir: data_dir.into(),
             rw2: Rw2Config::default(),
-            limits: TenantLimits::new(0, 1_000, per_tenant),
+            limits: TenantLimits::new(0, DEFAULT_MAX_TENANTS, per_tenant),
+            tenant_limits: BTreeMap::new(),
             part_interval: DEFAULT_PART_INTERVAL,
+            max_unflushed_age: None,
             max_local_bytes: DEFAULT_MAX_LOCAL_BYTES,
             default_tenant_id: DEFAULT_TENANT_ID.to_owned(),
             preset: CompressionPreset::default(),
@@ -125,6 +148,7 @@ impl IngesterConfig {
             body_timeout: DEFAULT_BODY_TIMEOUT,
             queue_timeout: DEFAULT_QUEUE_TIMEOUT,
             cut_threads: default_cut_threads(),
+            max_concurrent_cuts: DEFAULT_MAX_CONCURRENT_CUTS,
         };
         config.set_memory_bytes(DEFAULT_MEMORY_BYTES);
         config
@@ -134,7 +158,8 @@ impl IngesterConfig {
     ///
     /// - A quarter goes to [`max_request_bytes`](Self::max_request_bytes), of which one tenant may
     ///   hold half.
-    /// - [`build_bytes`](Self::build_bytes) is kept for building one part.
+    /// - [`build_bytes`](Self::build_bytes) is kept for each of the
+    ///   [`max_concurrent_cuts`](Self::max_concurrent_cuts) parts written at a time.
     /// - The rest goes to the tables of all tenants, of which one tenant may use half for samples
     ///   and a quarter for series.
     ///
@@ -150,7 +175,7 @@ impl IngesterConfig {
             .max(1);
         let tables = bytes
             .saturating_sub(self.max_request_bytes)
-            .saturating_sub(self.build_bytes());
+            .saturating_sub(self.cut_bytes());
         self.limits.max_total_bytes = tables;
         self.limits.per_tenant.max_sample_bytes = tables / 2;
         self.limits.per_tenant.max_series_bytes = tables / 4;
@@ -166,14 +191,37 @@ impl IngesterConfig {
             .saturating_mul(BUILD_BYTES_PER_SAMPLE)
     }
 
+    /// Memory of all parts written at a time: [`build_bytes`](Self::build_bytes) for each of
+    /// [`max_concurrent_cuts`](Self::max_concurrent_cuts).
+    #[must_use]
+    pub fn cut_bytes(&self) -> usize {
+        self.build_bytes().saturating_mul(self.max_concurrent_cuts)
+    }
+
     /// Memory the ingester is expected to use at most: the tables of all tenants, the requests
-    /// being read and decoded, and building one part.
+    /// being read and decoded, and the parts being written.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
         self.limits
             .max_total_bytes
             .saturating_add(self.max_request_bytes)
-            .saturating_add(self.build_bytes())
+            .saturating_add(self.cut_bytes())
+    }
+
+    /// Returns the limits of `tenant_id`'s table.
+    #[must_use]
+    pub fn limits_for(&self, tenant_id: &str) -> Limits {
+        self.tenant_limits
+            .get(tenant_id)
+            .copied()
+            .unwrap_or(self.limits.per_tenant)
+    }
+
+    /// Returns [`max_unflushed_age`](Self::max_unflushed_age), or three part intervals.
+    #[must_use]
+    pub fn unflushed_age_limit(&self) -> Duration {
+        self.max_unflushed_age
+            .unwrap_or_else(|| self.part_interval.saturating_mul(3))
     }
 
     /// Memory of the decoders kept between requests, one per decode slot.
@@ -199,12 +247,22 @@ impl IngesterConfig {
                 "max_concurrent_decodes must be greater than zero".to_owned(),
             ));
         }
+        if self.unflushed_age_limit() <= self.part_interval {
+            return Err(Error::InvalidConfig(
+                "max_unflushed_age must be longer than part_interval".to_owned(),
+            ));
+        }
+        if self.max_concurrent_cuts == 0 {
+            return Err(Error::InvalidConfig(
+                "max_concurrent_cuts must be greater than zero".to_owned(),
+            ));
+        }
         if self.limits.max_total_bytes == 0 {
             return Err(Error::InvalidConfig(format!(
                 "no memory is left for samples and series after {} bytes for requests and {} \
-                 bytes for building a part",
+                 bytes for writing parts",
                 self.max_request_bytes,
-                self.build_bytes()
+                self.cut_bytes()
             )));
         }
         // Leave at least as much for requests as the decoders keep between them.
@@ -239,16 +297,25 @@ impl IngesterConfig {
                 "max_local_bytes must be greater than zero".to_owned(),
             ));
         }
-        let per_tenant = &self.limits.per_tenant;
-        let tenant_bytes = per_tenant
-            .max_sample_bytes
-            .saturating_add(per_tenant.max_series_bytes);
-        if tenant_bytes > self.limits.max_total_bytes {
-            return Err(Error::InvalidConfig(format!(
-                "the samples and series of one tenant may use {tenant_bytes} bytes, more than the \
-                 {} bytes of all tenants",
-                self.limits.max_total_bytes
-            )));
+        let tenants = std::iter::once((None, &self.limits.per_tenant))
+            .chain(self.tenant_limits.iter().map(|(id, l)| (Some(id), l)));
+        for (tenant_id, limits) in tenants {
+            if let Some(id) = tenant_id {
+                validate_tenant_id(id)
+                    .map_err(|e| Error::InvalidConfig(format!("tenant_limits: {e}")))?;
+            }
+            let tenant_bytes = limits
+                .max_sample_bytes
+                .saturating_add(limits.max_series_bytes);
+            if tenant_bytes > self.limits.max_total_bytes {
+                let tenant =
+                    tenant_id.map_or_else(|| "one tenant".to_owned(), |id| format!("{id:?}"));
+                return Err(Error::InvalidConfig(format!(
+                    "the samples and series of {tenant} may use {tenant_bytes} bytes, more than \
+                     the {} bytes of all tenants",
+                    self.limits.max_total_bytes
+                )));
+            }
         }
         validate_tenant_id(&self.default_tenant_id)
             .map_err(|e| Error::InvalidConfig(format!("default_tenant_id: {e}")))
@@ -266,7 +333,17 @@ mod tests {
 
     #[test]
     fn default_config_is_valid() {
-        IngesterConfig::new("data").validate().unwrap();
+        let mut config = IngesterConfig::new("data");
+        config.validate().unwrap();
+        assert_eq!(config.unflushed_age_limit(), Duration::from_secs(30));
+        config.part_interval = Duration::from_secs(60);
+        assert_eq!(config.unflushed_age_limit(), Duration::from_secs(180));
+
+        let small = Limits::new(1 << 20, 1 << 20, 1 << 20);
+        config.tenant_limits.insert("small".to_owned(), small);
+        config.validate().unwrap();
+        assert_eq!(config.limits_for("small"), small);
+        assert_eq!(config.limits_for("other"), config.limits.per_tenant);
     }
 
     #[test]
@@ -276,19 +353,20 @@ mod tests {
         assert_eq!(config.max_request_bytes, 256 << 20);
         assert_eq!(config.max_tenant_request_bytes, 128 << 20);
         assert_eq!(config.build_bytes(), 128 << 20);
-        assert_eq!(config.limits.max_total_bytes, 640 << 20);
-        assert_eq!(config.limits.per_tenant.max_sample_bytes, 320 << 20);
-        assert_eq!(config.limits.per_tenant.max_series_bytes, 160 << 20);
+        assert_eq!(config.cut_bytes(), 256 << 20);
+        assert_eq!(config.limits.max_total_bytes, 512 << 20);
+        assert_eq!(config.limits.per_tenant.max_sample_bytes, 256 << 20);
+        assert_eq!(config.limits.per_tenant.max_series_bytes, 128 << 20);
         assert!(config.pooled_decoder_bytes() <= config.max_request_bytes / 4);
 
-        // Too little memory for a part build leaves nothing for tables.
+        // Too little memory for writing parts leaves nothing for tables.
         let mut small = IngesterConfig::new("data");
-        small.set_memory_bytes(128 << 20);
+        small.set_memory_bytes(256 << 20);
         assert!(matches!(small.validate(), Err(Error::InvalidConfig(_))));
         small.limits.per_tenant.max_table_samples = 1 << 20;
-        small.set_memory_bytes(128 << 20);
+        small.set_memory_bytes(256 << 20);
         small.validate().unwrap();
-        assert_eq!(small.memory_bytes(), 128 << 20);
+        assert_eq!(small.memory_bytes(), 256 << 20);
     }
 
     #[test]
@@ -313,6 +391,18 @@ mod tests {
         bad_tenant.default_tenant_id = "a/b".to_owned();
         let mut tenant_over_total = IngesterConfig::new("data");
         tenant_over_total.limits.max_total_bytes = 256 << 20;
+        let mut override_over_total = IngesterConfig::new("data");
+        override_over_total
+            .tenant_limits
+            .insert("big".to_owned(), Limits::new(usize::MAX, 1 << 20, 0));
+        let mut bad_override = IngesterConfig::new("data");
+        bad_override
+            .tenant_limits
+            .insert("A".to_owned(), Limits::new(1 << 20, 1 << 20, 1 << 20));
+        let mut short_age = IngesterConfig::new("data");
+        short_age.max_unflushed_age = Some(short_age.part_interval);
+        let mut zero_cuts = IngesterConfig::new("data");
+        zero_cuts.max_concurrent_cuts = 0;
         for config in [
             empty_dir,
             zero_interval,
@@ -324,6 +414,10 @@ mod tests {
             zero_cut_threads,
             bad_tenant,
             tenant_over_total,
+            override_over_total,
+            bad_override,
+            short_age,
+            zero_cuts,
         ] {
             assert!(
                 matches!(config.validate(), Err(Error::InvalidConfig(_))),
