@@ -28,6 +28,8 @@ pub use decompress::{
 };
 pub use error::IngestError;
 pub use prometheus_schema::{FileMeta, SchemaConfig};
+#[doc(hidden)]
+pub use rw2::WireDecodeSummary;
 pub use rw2::{
     DEFAULT_MAX_EXPANDED_LABEL_BYTES, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS,
     HEADER_WRITTEN_SAMPLES, Rw2Config, Rw2Decoder, Rw2ResponseHeaders,

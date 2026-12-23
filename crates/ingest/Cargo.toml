@@ -21,9 +21,14 @@ thiserror.workspace = true
 benchfmt.workspace = true
 parquet-variant.workspace = true
 parquet-variant-compute.workspace = true
+prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [[bench]]
 name = "rw2_decode"
+harness = false
+
+[[bench]]
+name = "rw2_wire_vs_prost"
 harness = false

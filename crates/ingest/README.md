@@ -17,4 +17,5 @@ Decodes wire metric payloads (Remote Write `2.0-rc.7`, and OTAP in #21) directly
 ```sh
 mise run test -p prometheus-ingest
 mise run bench -p prometheus-ingest --bench rw2_decode -- -- -benchtime 200ms -count 6
+mise run bench -p prometheus-ingest --bench rw2_wire_vs_prost -- -- -benchtime 300ms -count 6 -benchmem
 ```

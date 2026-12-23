@@ -3087,6 +3087,7 @@ dependencies = [
  "parquet-variant",
  "parquet-variant-compute",
  "prometheus-schema",
+ "prost",
  "ruzstd",
  "serde",
  "serde_json",
