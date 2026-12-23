@@ -305,7 +305,9 @@ impl ActiveTableDecoder {
                         limit: max_batch_bytes,
                     });
                 }
-                let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
+                // `FlightData.data_body` is a `bytes::Bytes`; cloning it hands ownership to Arrow
+                // with an O(1) refcount bump instead of copying the IPC body buffer.
+                let body = arrow_buffer::Buffer::from(msg.data_body.clone());
                 arrow_ipc::reader::read_dictionary(
                     &body,
                     dict_batch,
@@ -342,7 +344,7 @@ impl ActiveTableDecoder {
                         limit: max_batch_bytes,
                     });
                 }
-                let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
+                let body = arrow_buffer::Buffer::from(msg.data_body.clone());
                 let batch = arrow_ipc::reader::read_record_batch(
                     &body,
                     record_batch,

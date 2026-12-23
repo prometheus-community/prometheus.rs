@@ -63,8 +63,15 @@ const ATTR_TYPE_BYTES: u8 = 7;
 /// OTAP field metadata key recording column ID encoding (`"plain"`, `"delta"`, `"quasidelta"`).
 const OTAP_ENCODING_METADATA_KEY: &str = "encoding";
 
-/// Maximum packed attribute index entries retained between calls on [`OtapNormalizer`].
-const MAX_RETAINED_ATTR_INDEX: usize = 16_384;
+/// Maximum packed attribute index entries retained between calls on [`OtapNormalizer`] (1 MiB).
+///
+/// Sized above typical 1,000x16 OTAP batches (96k attributes) to avoid per-batch reallocations
+/// while still trimming memory after traffic spikes.
+const MAX_RETAINED_ATTR_INDEX: usize = 131_072;
+/// Maximum counting-sort bucket array entries retained between calls on [`OtapNormalizer`] (256 KiB).
+const MAX_RETAINED_ATTR_COUNTS: usize = 65_536;
+/// Maximum `parent_id` span eligible for O(N + K) counting sort before falling back to `sort_unstable`.
+const MAX_COUNTING_SORT_SPAN: u64 = 262_144;
 /// Maximum per-series sample scratch capacity retained between calls on [`OtapNormalizer`].
 const MAX_RETAINED_SAMPLES: usize = 4_096;
 /// Maximum formatted numeric attribute buffer bytes retained between calls on [`OtapNormalizer`].
@@ -1735,8 +1742,9 @@ impl<'a> AttrTable<'a> {
         Some((key, val))
     }
 
-    /// Decodes all `parent_id` values into `out` as packed `(u64::from(parent_id) << 32) | row`.
-    fn fill_packed_index(&self, out: &mut Vec<u64>) -> Result<(), IngestError> {
+    /// Decodes all `parent_id` values into `out` as packed `(u64::from(parent_id) << 32) | row`,
+    /// returning `(min_pid, max_pid, already_sorted)`.
+    fn fill_packed_index(&self, out: &mut Vec<u64>) -> Result<(u32, u32, bool), IngestError> {
         if u32::try_from(self.num_rows).is_err() {
             return Err(IngestError::InvalidRequest(
                 "attributes table exceeds u32::MAX rows".to_owned(),
@@ -1755,6 +1763,9 @@ impl<'a> AttrTable<'a> {
         };
 
         let mut prev = 0u32;
+        let mut min_pid = u32::MAX;
+        let mut max_pid = 0u32;
+        let mut sorted = true;
         for row in 0..self.num_rows {
             let raw = self.parent_id_col.get_raw(row).ok_or_else(|| {
                 IngestError::InvalidRequest(format!(
@@ -1772,10 +1783,15 @@ impl<'a> AttrTable<'a> {
                     }
                 }
             };
+            if row > 0 && pid < prev {
+                sorted = false;
+            }
+            min_pid = min_pid.min(pid);
+            max_pid = max_pid.max(pid);
             prev = pid;
             out.push((u64::from(pid) << 32) | (row as u64));
         }
-        Ok(())
+        Ok((min_pid, max_pid, sorted))
     }
 
     /// Returns a sequential `IdReader` when `parent_id` is a primitive plain or delta column.
@@ -2175,6 +2191,8 @@ impl<'a> DpAttrLookup<'a> {
         dp_attrs_batch: Option<&'a RecordBatch>,
         dp_ids_strictly_increasing: bool,
         index_scratch: &mut Vec<u64>,
+        sort_scratch: &mut Vec<u64>,
+        counts_scratch: &mut Vec<u32>,
     ) -> Result<Self, IngestError> {
         let Some(batch) = dp_attrs_batch else {
             return Ok(Self::None);
@@ -2197,9 +2215,38 @@ impl<'a> DpAttrLookup<'a> {
             });
         }
 
-        table.fill_packed_index(index_scratch)?;
-        if !index_scratch.windows(2).all(|w| w[0] <= w[1]) {
-            index_scratch.sort_unstable();
+        let (min_pid, max_pid, sorted) = table.fill_packed_index(index_scratch)?;
+        if !sorted {
+            let span = u64::from(max_pid) - u64::from(min_pid) + 1;
+            if span <= MAX_COUNTING_SORT_SPAN
+                && span <= (index_scratch.len() as u64).saturating_mul(2).max(1_024)
+            {
+                // Linear O(N + K) counting sort for dense parent_id ranges (e.g. quasi-delta
+                // attributes sorted by key/value), preserving ascending row order per parent_id.
+                let span = span as usize;
+                counts_scratch.clear();
+                counts_scratch.resize(span, 0);
+                for &entry in index_scratch.iter() {
+                    let bucket = ((entry >> 32) as u32 - min_pid) as usize;
+                    counts_scratch[bucket] += 1;
+                }
+                let mut offset = 0u32;
+                for c in counts_scratch.iter_mut() {
+                    let count = *c;
+                    *c = offset;
+                    offset += count;
+                }
+                sort_scratch.resize(index_scratch.len(), 0);
+                for &entry in index_scratch.iter() {
+                    let bucket = ((entry >> 32) as u32 - min_pid) as usize;
+                    let dst = counts_scratch[bucket] as usize;
+                    counts_scratch[bucket] = (dst + 1) as u32;
+                    sort_scratch[dst] = entry;
+                }
+                std::mem::swap(index_scratch, sort_scratch);
+            } else {
+                index_scratch.sort_unstable();
+            }
         }
         Ok(Self::Indexed {
             table,
@@ -2324,6 +2371,10 @@ pub struct OtapNormalizer {
     /// Reusable packed `(parent_id << 32) | attr_row_idx` scratch for out-of-order / quasi-delta
     /// `NumberDpAttrs`.
     dp_attr_index: Vec<u64>,
+    /// Reusable scatter destination buffer for linear counting sort of `dp_attr_index`.
+    dp_attr_sort_scratch: Vec<u64>,
+    /// Reusable bucket counts for linear counting sort of `dp_attr_index`.
+    dp_attr_counts: Vec<u32>,
     /// Reusable sample scratch buffer for coalescing consecutive data points of the same series.
     pending_samples: Vec<Sample>,
     /// Reusable formatting arena for non-string (`int`, `double`) attribute values.
@@ -2345,6 +2396,8 @@ impl OtapNormalizer {
         Self {
             config,
             dp_attr_index: Vec::new(),
+            dp_attr_sort_scratch: Vec::new(),
+            dp_attr_counts: Vec::new(),
             pending_samples: Vec::new(),
             fmt_buf: String::new(),
             dp_key_replica_flags: Vec::new(),
@@ -2363,6 +2416,14 @@ impl OtapNormalizer {
         self.dp_attr_index.clear();
         if self.dp_attr_index.capacity() > MAX_RETAINED_ATTR_INDEX {
             self.dp_attr_index.shrink_to(MAX_RETAINED_ATTR_INDEX);
+        }
+        self.dp_attr_sort_scratch.clear();
+        if self.dp_attr_sort_scratch.capacity() > MAX_RETAINED_ATTR_INDEX {
+            self.dp_attr_sort_scratch.shrink_to(MAX_RETAINED_ATTR_INDEX);
+        }
+        self.dp_attr_counts.clear();
+        if self.dp_attr_counts.capacity() > MAX_RETAINED_ATTR_COUNTS {
+            self.dp_attr_counts.shrink_to(MAX_RETAINED_ATTR_COUNTS);
         }
         self.pending_samples.clear();
         if self.pending_samples.capacity() > MAX_RETAINED_SAMPLES {
@@ -2521,6 +2582,8 @@ impl OtapNormalizer {
             otap.number_dp_attrs.as_ref(),
             dp_ids_strictly_increasing,
             &mut self.dp_attr_index,
+            &mut self.dp_attr_sort_scratch,
+            &mut self.dp_attr_counts,
         )?;
 
         // Precompute O(1) dictionary-entry replica flags once per batch when replica stripping is active.
@@ -4411,21 +4474,24 @@ mod tests {
     fn clears_and_trims_scratch_buffers_after_large_or_failed_requests() {
         let mut norm = OtapNormalizer::default();
 
-        // Spike batch exceeding MAX_RETAINED_SAMPLES (all same series -> coalesced into one run)
-        // and MAX_RETAINED_ATTR_INDEX (using unsorted/quasidelta attr table).
+        // Spike batch exceeding MAX_RETAINED_SAMPLES (all same series -> coalesced into one run),
+        // MAX_RETAINED_ATTR_INDEX, and MAX_RETAINED_ATTR_COUNTS via the counting-sort path.
         let n = MAX_RETAINED_SAMPLES + 500;
-        let dp_ids: Vec<u32> = (0..n as u32).rev().collect();
+        let stride = 20u32;
+        let dp_ids: Vec<u32> = (0..n as u32).rev().map(|i| i * stride).collect();
         let dp_pids = vec![0u16; n];
         let dp_ts: Vec<i64> = (0..n as i64).map(|i| i * 1_000_000).collect();
         let dp_vals = vec![1.0f64; n];
 
-        let attrs_per_dp = 5usize;
+        let attrs_per_dp = (MAX_RETAINED_ATTR_INDEX / n) + 1;
         let total_attrs = n * attrs_per_dp;
         assert!(total_attrs > MAX_RETAINED_ATTR_INDEX);
+        assert!(((n as u32 - 1) * stride) as usize > MAX_RETAINED_ATTR_COUNTS);
         let mut attr_pids = Vec::with_capacity(total_attrs);
-        for id in 0..n as u32 {
+        // Emit in reverse `parent_id` order so the packed index is unsorted and exercises counting sort.
+        for id in (0..n as u32).rev() {
             for _ in 0..attrs_per_dp {
-                attr_pids.push(id);
+                attr_pids.push(id * stride);
             }
         }
         let dp_attrs = RecordBatch::try_new(
@@ -4456,12 +4522,46 @@ mod tests {
 
         assert!(norm.dp_attr_index.is_empty());
         assert!(norm.dp_attr_index.capacity() <= MAX_RETAINED_ATTR_INDEX);
+        assert!(norm.dp_attr_sort_scratch.is_empty());
+        assert!(norm.dp_attr_sort_scratch.capacity() <= MAX_RETAINED_ATTR_INDEX);
+        assert!(norm.dp_attr_counts.is_empty());
+        assert!(norm.dp_attr_counts.capacity() <= MAX_RETAINED_ATTR_COUNTS);
         assert!(norm.pending_samples.is_empty());
         assert!(norm.pending_samples.capacity() <= MAX_RETAINED_SAMPLES);
         assert!(norm.fmt_buf.is_empty());
         assert!(norm.fmt_buf.capacity() <= MAX_RETAINED_FMT_BYTES);
         assert!(norm.dp_key_replica_flags.is_empty());
         assert!(norm.dp_key_replica_flags.capacity() <= MAX_RETAINED_KEY_FLAGS);
+
+        // Sparse parent_id values beyond MAX_COUNTING_SORT_SPAN must fall back to sort_unstable.
+        let sparse_dp = simple_dp(
+            &[1_000_000_000, 10],
+            &[0, 0],
+            &[1_000_000, 2_000_000],
+            &[1.0, 2.0],
+        );
+        let sparse_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![1_000_000_000u32, 10])),
+                Arc::new(StringArray::from(vec!["env", "env"])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR; 2])),
+                Arc::new(StringArray::from(vec![Some("prod"), Some("dev")])),
+            ],
+        )
+        .unwrap();
+        let sparse = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["up"]))
+            .with_table(OtapPayloadType::NumberDataPoints, sparse_dp)
+            .with_table(OtapPayloadType::NumberDpAttrs, sparse_attrs);
+        let (sparse_out, sparse_stats) = norm.normalize(&sparse).unwrap();
+        assert_eq!(sparse_stats.written_samples, 2);
+        assert_eq!(sparse_out.batch.num_rows(), 2);
 
         // Mid-batch failure must leave scratch clean and reusable for a subsequent valid batch.
         let bad = OtapMetricBatch::default()
