@@ -174,11 +174,14 @@ where
 /// Raw Snappy blocks start with their exact decompressed length, so this returns it for
 /// [`Compression::Snappy`]. Zstandard streams may hold several frames, each with an optional size,
 /// so this returns `None` for [`Compression::Zstd`]. It also returns `None` for a malformed Snappy
-/// header, which decoding then rejects.
+/// header, and for one that declares more than any Snappy block of this size can expand to, both of
+/// which decoding rejects before it allocates.
 #[must_use]
 pub fn decoded_len_hint(encoding: Compression, compressed: &[u8]) -> Option<usize> {
     match encoding {
-        Compression::Snappy => snap::raw::decompress_len(compressed).ok(),
+        Compression::Snappy => snap::raw::decompress_len(compressed)
+            .ok()
+            .filter(|&len| len <= compressed.len().saturating_mul(MAX_SNAPPY_EXPANSION_RATIO)),
         Compression::Zstd => None,
     }
 }

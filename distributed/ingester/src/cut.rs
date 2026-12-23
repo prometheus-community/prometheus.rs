@@ -41,8 +41,11 @@ const MAX_RUNNING_CUTS: usize = 4;
 /// hold up the next tick for the others. A cut skips tenants that an earlier one still writes.
 ///
 /// Errors are printed to stderr and retried later, since samples whose part could not be written
-/// stay in memory. Stop accepting writes before `shutdown` completes, or samples committed after
-/// the last cut are lost.
+/// stay in memory. After a cut fails, early flushes wait for the next tick, so that a broken disk
+/// is not retried on every write.
+///
+/// Once `shutdown` completes, it [closes](Ingester::close) the ingester, so that no write commits
+/// samples after the last cut, which would lose them.
 ///
 /// The last cut is tried up to three times, a second apart. Its error is returned, because the samples
 /// still in memory are lost once the process exits.
@@ -75,6 +78,8 @@ pub async fn run_ingester_cut(
             }
         }
     }
+    // A write that commits after this would be acknowledged and then lost with the process.
+    ingester.close();
     // Let running cuts finish first, so that they do not take over tables that the last cut
     // seals. The last cut would wait for their tenants anyway.
     while let Some(done) = cuts.join_next().await {

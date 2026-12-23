@@ -17,8 +17,8 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   part with `write`, `fsync`, and rename. Samples leave memory only once their part is durable,
   so there is no separate WAL: a crash loses the acknowledged samples that are not cut yet. While
   cuts keep up, that is at most one part interval. If they fail or fall behind, for example on a
-  slow or full disk, a tenant whose samples have waited `--ingester.max-unflushed-age` (default
-  three part intervals) gets 503 on writes, and `/-/ready` returns 503, so that senders and
+  slow or full disk, a tenant whose oldest unwritten sample was committed
+  `--ingester.max-unflushed-age` ago (default three part intervals) gets 503 on writes, and `/-/ready` returns 503, so that senders and
   distributors write elsewhere instead of piling up samples a crash would lose.
 - Tenants are cut independently. Each tenant's sealed tables are written in order by a task of its
   own, and up to `--ingester.max-concurrent-cuts` (default 2) parts of different tenants are
@@ -47,23 +47,29 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   are written and counted in the `X-Prometheus-Remote-Write-*-Written` headers: retrying would not
   help until series go idle, and would stall the sender's queue. `--ingester.max-tenants`
   (default 1000) bounds the number of tenants. While local parts are full, `/-/ready` returns 503
-  and they are recounted from disk every few seconds, so that parts deleted by hand free room. Tables
-  that fill up between ticks, or tenants at half their memory, are written right away instead of
-  at the next tick. Once all tenants use half the table memory, the tenants with the most samples
-  are written early, only as many as it takes to get below half. A request larger than one table
+  and they are recounted from disk every few seconds, in the background, so that parts deleted by
+  hand free room. Tables that fill up between ticks, or tenants at half their memory, are written
+  right away instead of at the next tick. Once the samples of all tenants use half of what their
+  series leave of the table memory, the tenants with the most samples are written early, only as
+  many as it takes to get below half; series do not count, because writing parts does not free
+  them. After a cut fails, early writes wait for the next tick. A request larger than one table
   returns 413.
 - Requests are admitted in steps, each of which can reject them before the next costs anything:
-  1. Headers are checked, and full memory or local parts return 429 before the body is read. An
-     unsupported `Content-Type` returns 415 with `Accept`, an unsupported `Content-Encoding` 415
-     with `Accept-Encoding`. A missing `Content-Encoding` means snappy. A repeated
-     `X-Prom-Tenant` returns 400. Once content type and encoding are accepted, every response
-     carries the `X-Prometheus-Remote-Write-*-Written` headers, zero if nothing was written.
-  2. The request reserves its `Content-Length` (or the 32MiB body limit without one) from the
-     request memory. One tenant may hold half of it, so a few slow or large requests of one tenant
-     cannot block the others.
+  1. Content type and encoding are negotiated first: an unsupported `Content-Type` returns 415
+     with `Accept`, an unsupported `Content-Encoding` 415 with `Accept-Encoding`, including values
+     that are not visible ASCII. A missing `Content-Encoding` means snappy. Once both are accepted,
+     every response carries the `X-Prometheus-Remote-Write-*-Written` headers, zero if nothing was
+     written. Then the other headers are checked: a repeated or malformed `X-Prom-Tenant` or a
+     malformed `Content-Length` returns 400, a shutting-down ingester 503, and full memory or
+     local parts 429, all before the body is read.
+  2. The request reserves its `Content-Length` from the request memory before reading the body,
+     or, without one, reserves more as the body arrives, up to the 32MiB body limit. One tenant
+     may hold half of the request memory, so a few slow or large requests of one tenant cannot
+     block the others.
   3. The body must arrive within 30s, or the request returns 503 and frees its memory.
   4. The request reserves what decoding is expected to use, estimated from the decompressed size
-     its Snappy header declares, and takes one of as many decode slots as there are cores.
+     its Snappy header declares, or for zstd from its size, and cut down to what its tenant has
+     left, and takes one of as many decode slots as there are cores.
      The decoder rejects requests whose decompressed bytes or expanded labels outgrow what was
      reserved, and they are decoded again with four times as much reserved.
 
@@ -78,7 +84,8 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   series land in one series and duplicate timestamps are kept once.
 - A lock file keeps two ingesters off one data directory.
 - On `SIGTERM` or `SIGINT` the ingester stops accepting writes, waits up to `--web.drain-timeout`
-  (default 10s) for in-flight ones, and cuts a last part as soon as they finish. If that cut still
+  (default 10s) for in-flight ones, and cuts a last part as soon as they finish. Writes still in
+  flight then fail with 503 instead of committing samples the last cut would miss. If that cut still
   fails after three attempts, it exits with a non-zero status, because the samples in memory are
   lost. Samples still in memory when the process is killed are lost too, so set Kubernetes'
   `terminationGracePeriodSeconds` to at least the drain timeout, plus the time to build, compress,

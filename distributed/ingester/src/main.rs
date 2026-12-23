@@ -96,7 +96,8 @@ async fn serve(
     });
     // The last cut starts as soon as in-flight requests finish, which ends `server`. A client that
     // never finishes its request must not hold it off until the process is killed, which would
-    // lose every sample committed since the previous cut.
+    // lose every sample committed since the previous cut. The cut loop closes the ingester before
+    // the last cut, so such a request then fails with 503 instead of committing.
     let drain_deadline = async {
         if drain_started.await.is_ok() {
             tokio::time::sleep(drain_timeout).await;
@@ -156,7 +157,8 @@ async fn shutdown_signal() {
 /// .vortex parts under --storage.path.
 ///
 /// On SIGTERM it stops accepting writes, waits up to --web.drain-timeout for in-flight ones, and
-/// cuts all samples in memory into parts before it exits. Give it a termination grace period
+/// cuts all samples in memory into parts before it exits. Writes still in flight after that fail
+/// with 503 instead of committing samples that the last cut would miss. Give it a termination grace period
 /// (Kubernetes' terminationGracePeriodSeconds) of at least the drain timeout plus the time to write
 /// all of memory to disk, plus 2s for retries; samples still in memory when it is killed are lost.
 // The defaults must match `IngesterConfig::new`, which the `defaults` test checks.

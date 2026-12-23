@@ -132,6 +132,12 @@ pub enum Error {
     /// [`IngesterConfig::body_timeout`](crate::IngesterConfig::body_timeout).
     #[error("reading the request body took longer than {0:?}")]
     BodyTimeout(std::time::Duration),
+    /// The ingester was [closed](crate::Ingester::close) for shutdown and accepts no more writes.
+    #[error("the ingester is shutting down and accepts no more writes")]
+    Closed,
+    /// A header of a write request is malformed.
+    #[error("{0}")]
+    InvalidHeader(String),
     /// Reading the request body failed, for example because the client went away.
     #[error("reading the request body failed: {0}")]
     BodyRead(String),
@@ -177,12 +183,12 @@ impl Error {
     pub fn http_status_code(&self) -> u16 {
         use prometheus_storage::Error as S;
         match self {
-            Self::InvalidTenant { .. } | Self::BodyRead(_) => 400,
+            Self::InvalidTenant { .. } | Self::InvalidHeader(_) | Self::BodyRead(_) => 400,
             Self::RequestMemoryFull { .. }
             | Self::TenantRequestMemoryFull { .. }
             | Self::DecodersBusy => 429,
             Self::RequestTooLarge { .. } => 413,
-            Self::BodyTimeout(_) | Self::FlushBehind { .. } => 503,
+            Self::BodyTimeout(_) | Self::FlushBehind { .. } | Self::Closed => 503,
             Self::TenantOverShare { .. } => 429,
             Self::SeriesLimit { .. } => 400,
             Self::Ingest(e) => e.http_status_code(),
@@ -244,6 +250,8 @@ mod tests {
             (Error::RequestTooLarge { bytes: 2, limit: 1 }, 413),
             (Error::BodyTimeout(Duration::from_secs(1)), 503),
             (Error::BodyRead("x".into()), 400),
+            (Error::InvalidHeader("x".into()), 400),
+            (Error::Closed, 503),
             (Error::Storage(S::SamplesFull), 429),
             (Error::Storage(S::SeriesFull), 400),
             (

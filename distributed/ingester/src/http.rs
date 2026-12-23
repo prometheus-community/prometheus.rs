@@ -26,11 +26,11 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use prometheus_ingest::{
-    IngestError, RW2_ACCEPT, RW2_ACCEPT_ENCODING, Rw2ResponseHeaders, parse_content_encoding,
-    parse_rw2_content_type,
+    Compression, IngestError, RW2_ACCEPT, RW2_ACCEPT_ENCODING, Rw2ResponseHeaders,
+    parse_content_encoding, parse_rw2_content_type,
 };
 
-use crate::admission::DecodeReservation;
+use crate::admission::{DecodeReservation, Reservation};
 use crate::{Error, Ingester, validate_tenant_id};
 
 /// Header that names the tenant of a write. Header names are matched case-insensitively.
@@ -67,15 +67,17 @@ impl AppState {
 ///
 /// A write goes through these steps, each of which can reject it before the next costs anything:
 ///
-/// 1. Its headers are checked, and it returns 429 if memory or local parts are full, or 503 if the
-///    tenant's samples wait too long for a part. An unsupported `Content-Type` returns 415 with an
-///    `Accept` header, and an unsupported `Content-Encoding` 415 with an `Accept-Encoding` header.
-///    Once both are accepted, every response carries the Remote Write 2.0 written-count headers,
-///    zero unless samples were written.
-/// 2. It reserves its `Content-Length`, or [`Rw2Config::max_compressed_bytes`] without one, from
-///    [`IngesterConfig::max_request_bytes`](crate::IngesterConfig::max_request_bytes), and returns
-///    413 for a larger body.
-/// 3. Its body is read within [`IngesterConfig::body_timeout`](crate::IngesterConfig::body_timeout).
+/// 1. Its `Content-Type` and `Content-Encoding` are negotiated first: an unsupported
+///    `Content-Type` returns 415 with an `Accept` header, and an unsupported `Content-Encoding` 415
+///    with an `Accept-Encoding` header. Once both are accepted, every response carries the Remote
+///    Write 2.0 written-count headers, zero unless samples were written. Then its other headers
+///    are checked, and it returns 400 for malformed ones, 503 while the ingester shuts down or the
+///    tenant's samples wait too long for a part, and 429 if memory or local parts are full.
+/// 2. It returns 413 for a `Content-Length` over [`Rw2Config::max_compressed_bytes`].
+/// 3. Its body is read within [`IngesterConfig::body_timeout`](crate::IngesterConfig::body_timeout),
+///    reserving its memory from
+///    [`IngesterConfig::max_request_bytes`](crate::IngesterConfig::max_request_bytes): all of its
+///    `Content-Length` before reading it, or, without one, more as it arrives.
 /// 4. It reserves the memory that decoding is expected to use, then takes one of
 ///    [`IngesterConfig::max_concurrent_decodes`](crate::IngesterConfig::max_concurrent_decodes)
 ///    slots, and is decoded and committed on a blocking thread.
@@ -122,32 +124,23 @@ struct WriteHeaders {
     tenant_id: String,
     content_type: String,
     content_encodings: Vec<String>,
+    encoding: Compression,
     content_length: Option<usize>,
 }
 
 impl WriteHeaders {
+    /// Negotiates the `Content-Type` and `Content-Encoding` first, so that a request in a format
+    /// this does not speak gets 415 with what it does, then reads the other headers. Once
+    /// negotiated, errors carry the written-count headers.
     fn parse(headers: &HeaderMap, default_tenant_id: &str) -> Result<Self, Response> {
-        // A proxy that appends its own tenant header instead of replacing the client's would
-        // otherwise let the client pick the tenant.
-        let mut tenant_ids = headers.get_all(TENANT_HEADER).iter();
-        let tenant_id = tenant_ids.next();
-        if tenant_ids.next().is_some() {
-            return Err(bad_request(format!("{TENANT_HEADER} must be given once")));
-        }
-        let tenant_id = match tenant_id.map(HeaderValue::to_str) {
-            None => default_tenant_id.to_owned(),
-            Some(Ok(tenant_id)) => tenant_id.to_owned(),
-            Some(Err(_)) => {
-                return Err(bad_request(format!("{TENANT_HEADER} is not visible ASCII")));
-            }
-        };
         // Like Go's `r.Header.Get`, only the first `Content-Type` counts.
         // A missing Content-Type is rejected by the decoder with 415.
         let content_type = match headers.get(CONTENT_TYPE).map(HeaderValue::to_str) {
             None => String::new(),
             Some(Ok(value)) => value.to_owned(),
             Some(Err(_)) => {
-                return Err(bad_request("Content-Type is not visible ASCII".to_owned()));
+                let e = IngestError::UnsupportedContentType("not visible ASCII".to_owned());
+                return Err(unsupported_response(&e.into()));
             }
         };
         let content_encodings = headers
@@ -155,7 +148,28 @@ impl WriteHeaders {
             .iter()
             .map(|v| v.to_str().map(str::to_owned))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| bad_request("Content-Encoding is not visible ASCII".to_owned()))?;
+            .map_err(|_| {
+                let e = IngestError::UnsupportedContentEncoding("not visible ASCII".to_owned());
+                unsupported_response(&e.into())
+            })?;
+        let encoding = parse_rw2_content_type(&content_type)
+            .and_then(|()| parse_content_encoding(content_encodings.iter().map(String::as_str)))
+            .map_err(|e| unsupported_response(&e.into()))?;
+
+        // Negotiated: from here on every response says what was written.
+        let invalid = |message: String| error_response(&Error::InvalidHeader(message));
+        // A proxy that appends its own tenant header instead of replacing the client's would
+        // otherwise let the client pick the tenant.
+        let mut tenant_ids = headers.get_all(TENANT_HEADER).iter();
+        let tenant_id = tenant_ids.next();
+        if tenant_ids.next().is_some() {
+            return Err(invalid(format!("{TENANT_HEADER} must be given once")));
+        }
+        let tenant_id = match tenant_id.map(HeaderValue::to_str) {
+            None => default_tenant_id.to_owned(),
+            Some(Ok(tenant_id)) => tenant_id.to_owned(),
+            Some(Err(_)) => return Err(invalid(format!("{TENANT_HEADER} is not visible ASCII"))),
+        };
         let content_length = match headers.get(CONTENT_LENGTH) {
             None => None,
             Some(value) => Some(
@@ -163,38 +177,32 @@ impl WriteHeaders {
                     .to_str()
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .ok_or_else(|| bad_request("Content-Length is not a number".to_owned()))?,
+                    .ok_or_else(|| invalid("Content-Length is not a number".to_owned()))?,
             ),
         };
         Ok(Self {
             tenant_id,
             content_type,
             content_encodings,
+            encoding,
             content_length,
         })
     }
 }
 
 async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response {
-    if !state.is_ready() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "ingester is not ready\n").into_response();
-    }
     let ingester = &state.ingester;
     let config = ingester.config();
     let (parts, body) = request.into_parts();
+    // Everything that rejects the request without reading its body comes first, starting with
+    // content negotiation.
     let headers = match WriteHeaders::parse(&parts.headers, &config.default_tenant_id) {
         Ok(headers) => headers,
         Err(response) => return response,
     };
-    // Everything that rejects the request without reading its body comes first, starting with
-    // content negotiation.
-    let encoding = match parse_rw2_content_type(&headers.content_type)
-        .and_then(|()| parse_content_encoding(headers.content_encodings.iter().map(String::as_str)))
-    {
-        Ok(encoding) => encoding,
-        Err(e) => return unsupported_response(&e.into()),
-    };
-    // Negotiated: from here on every response says what was written.
+    if !state.is_ready() {
+        return error_response(&Error::Closed);
+    }
     if let Err(e) = validate_tenant_id(&headers.tenant_id)
         .and_then(|()| ingester.check_room(&headers.tenant_id))
     {
@@ -205,24 +213,21 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
         return error_response(&IngestError::PayloadTooLarge { limit: max_body }.into());
     }
 
-    // Reserve the body before reading it. Without a `Content-Length`, the body may be as large as
-    // the limit.
+    // Reserve the body before reading it: all of it if its length is known, and otherwise as it
+    // arrives.
     let mut reservation = ingester.requests().reservation(&headers.tenant_id);
-    let reserved = headers.content_length.unwrap_or(max_body);
-    if let Err(e) = reservation.resize(reserved).await {
-        return error_response(&e);
-    }
-    let body = match tokio::time::timeout(config.body_timeout, read_body(body, reserved)).await {
+    let read = read_body(body, headers.content_length, max_body, &mut reservation);
+    let body = match tokio::time::timeout(config.body_timeout, read).await {
         Ok(Ok(body)) => body,
         Ok(Err(e)) => return error_response(&e),
         Err(_) => return error_response(&Error::BodyTimeout(config.body_timeout)),
     };
 
-    let mut decode = DecodeReservation::estimate(&config.rw2, encoding, &body);
     let room = ingester
         .requests()
         .tenant_limit()
         .saturating_sub(body.len());
+    let mut decode = DecodeReservation::estimate(&config.rw2, headers.encoding, &body, room);
     loop {
         if let Err(e) = reservation
             .resize(body.len().saturating_add(decode.bytes))
@@ -276,13 +281,26 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
     }
 }
 
-/// Reads `body` into one buffer of at most `limit` bytes.
+/// Reads `body` into one buffer of at most `limit` bytes, whose memory `reservation` holds.
 ///
-/// The buffer is allocated up front with room for `limit` bytes. Pages that are never written to
-/// are not backed by memory, and reading into it never reallocates, so the request never holds more
-/// than its body plus the reservation for it.
-async fn read_body(mut body: Body, limit: usize) -> Result<Bytes, Error> {
-    let mut buf = Vec::with_capacity(limit);
+/// With a `content_length`, the buffer is reserved and allocated for it up front, and never
+/// reallocates. Without one, as for chunked HTTP/1.1 or HTTP/2 bodies, the reservation and the
+/// buffer grow as frames arrive, doubling each time, so that a small body does not hold the whole
+/// limit. While the buffer grows, the old one is freed only after its bytes are copied over.
+/// Either way the buffer is cut down to the body before it is returned, so that it uses no more
+/// than the reservation, which is then the body's size.
+async fn read_body(
+    mut body: Body,
+    content_length: Option<usize>,
+    limit: usize,
+    reservation: &mut Reservation,
+) -> Result<Bytes, Error> {
+    let mut buf = Vec::new();
+    if let Some(len) = content_length {
+        reservation.resize(len).await?;
+        buf.reserve_exact(len);
+    }
+    let limit = content_length.unwrap_or(limit);
     while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
         let frame = frame.map_err(|e| Error::BodyRead(e.to_string()))?;
         let Ok(data) = frame.into_data() else {
@@ -291,8 +309,22 @@ async fn read_body(mut body: Body, limit: usize) -> Result<Bytes, Error> {
         if data.len() > limit - buf.len() {
             return Err(IngestError::PayloadTooLarge { limit }.into());
         }
+        let len = buf.len() + data.len();
+        if len > buf.capacity() {
+            let capacity = len.max(buf.capacity().saturating_mul(2)).min(limit);
+            // The old buffer is still held while the new one is filled.
+            reservation
+                .resize(buf.capacity().saturating_add(capacity))
+                .await?;
+            let mut grown = Vec::with_capacity(capacity);
+            grown.extend_from_slice(&buf);
+            buf = grown;
+            reservation.resize(capacity).await?;
+        }
         buf.extend_from_slice(&data);
     }
+    buf.shrink_to_fit();
+    reservation.resize(buf.len()).await?;
     Ok(Bytes::from(buf))
 }
 
@@ -351,8 +383,4 @@ fn status_response(e: &Error) -> Response {
     let status =
         StatusCode::from_u16(e.http_status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, format!("{e}\n")).into_response()
-}
-
-fn bad_request(message: String) -> Response {
-    (StatusCode::BAD_REQUEST, message + "\n").into_response()
 }

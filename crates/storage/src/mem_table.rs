@@ -233,19 +233,21 @@ impl MemTable {
     /// Creates an empty table whose batches follow `config`.
     #[must_use]
     pub fn new(config: SchemaConfig, limits: Limits) -> Self {
-        Self::with_shared(config, limits, None, Arc::default(), 0)
+        Self::with_shared(config, limits, None, None, Arc::default(), 0)
     }
 
-    /// Creates a table that shares a budget and a build lock with others, and whose first sealed table
-    /// gets the id `first_table`.
+    /// Creates a table that shares budgets and a build lock with others, and whose first sealed table
+    /// gets the id `first_table`. Series count in `total`, and samples in `samples`, which must count
+    /// in `total` too.
     pub(crate) fn with_shared(
         config: SchemaConfig,
         limits: Limits,
         total: Option<Arc<Budget>>,
+        samples: Option<Arc<Budget>>,
         build: Arc<Mutex<()>>,
         first_table: u64,
     ) -> Self {
-        let registry = SeriesRegistry::new(Budget::new(limits.max_series_bytes, total.clone()));
+        let registry = SeriesRegistry::new(Budget::new(limits.max_series_bytes, total));
         let max_table_segments =
             (limits.max_table_samples / SEGMENT_LEN).clamp(1, MAX_TABLE_SEGMENTS);
         let inner = Inner {
@@ -258,7 +260,7 @@ impl MemTable {
             skipped: Duration::ZERO,
             states: Arc::clone(registry.states()),
             registry: RwLock::new(registry),
-            budget: Arc::new(Budget::new(limits.max_sample_bytes, total)),
+            budget: Arc::new(Budget::new(limits.max_sample_bytes, samples)),
             log: Mutex::new(Log::new(max_table_segments * SEGMENT_LEN, first_table)),
             build,
             evicting: Mutex::new(()),
@@ -336,6 +338,18 @@ impl MemTable {
             let registry = registry.unwrap_or_else(PoisonError::into_inner);
             inner.budget.used() == 0 && registry.is_empty()
         })
+    }
+
+    /// Returns how long the oldest sample that is committed and not flushed has been in the table,
+    /// or `None` if all committed samples have been flushed.
+    ///
+    /// Samples of a table that is being flushed count until [`SealedTable::finish`] returns.
+    ///
+    /// [`SealedTable::finish`]: crate::SealedTable::finish
+    pub fn unflushed_age(&self) -> Option<Duration> {
+        let since_ms = self.inner.log().unflushed_since_ms()?;
+        let now_ms = self.inner.now_ms();
+        Some(Duration::from_millis(now_ms.saturating_sub(since_ms)))
     }
 
     /// Returns an id that is higher than that of every table sealed so far, see
@@ -1279,6 +1293,35 @@ mod tests {
     /// Makes `duration` pass for a table that nothing else refers to.
     fn advance(table: &mut MemTable, duration: Duration) {
         Arc::get_mut(&mut table.inner).unwrap().skipped += duration;
+    }
+
+    #[test]
+    fn unflushed_age_counts_from_the_oldest_unflushed_commit() {
+        const SECOND: Duration = Duration::from_secs(1);
+        let mut table = table(LIMITS);
+        let up = table.register("up", []).unwrap();
+        assert_eq!(table.unflushed_age(), None);
+        // Idle for a while: the first commit after that is not old yet.
+        advance(&mut table, 60 * SECOND);
+        assert!(!table.rotate());
+        let mut appender = table.appender();
+        appender.append(up, Sample::new(1, 1.0)).unwrap();
+        appender.commit();
+        assert!(table.unflushed_age().unwrap() < SECOND);
+
+        advance(&mut table, 5 * SECOND);
+        assert!(table.rotate());
+        let mut appender = table.appender();
+        appender.append(up, Sample::new(2, 1.0)).unwrap();
+        appender.commit();
+        // The sealed table is still waiting, and so is it while it is flushed.
+        let sealed = table.next_flush().unwrap();
+        assert!(table.unflushed_age().unwrap() >= 5 * SECOND);
+        sealed.finish();
+        assert!(table.unflushed_age().unwrap() < SECOND);
+        table.rotate();
+        table.next_flush().unwrap().finish();
+        assert_eq!(table.unflushed_age(), None);
     }
 
     #[test]

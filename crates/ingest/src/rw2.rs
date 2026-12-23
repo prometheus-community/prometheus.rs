@@ -2005,6 +2005,16 @@ mod tests {
         );
         assert_eq!(crate::decoded_len_hint(Compression::Zstd, &body), None);
         assert_eq!(crate::decoded_len_hint(Compression::Snappy, &[0x80]), None);
+        // A 4-byte header that declares 6 MiB cannot be a valid block, so it declares nothing.
+        let mut forged = Vec::new();
+        let mut len = 6usize << 20;
+        while len >= 0x80 {
+            forged.push((len as u8) | 0x80);
+            len >>= 7;
+        }
+        forged.push(len as u8);
+        assert_eq!(forged.len(), 4);
+        assert_eq!(crate::decoded_len_hint(Compression::Snappy, &forged), None);
 
         let mut decoder = Rw2Decoder::default();
         let decode = |decoder: &mut Rw2Decoder, limits| {

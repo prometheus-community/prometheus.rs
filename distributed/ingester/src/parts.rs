@@ -77,10 +77,14 @@ pub(crate) struct LocalParts {
     _lock: fs::File,
     data_dir: PathBuf,
     dir: PathBuf,
+    /// Also holds the parts that are being written, so that a part gets its number and is hidden
+    /// at once.
     seq: Mutex<SeqRange>,
     bytes: AtomicU64,
-    /// Sequence numbers of parts that are being written, which [`list`](Self::list) hides.
-    pending: Mutex<HashSet<u64>>,
+    /// Counts the changes of `bytes` by [`NewPart::added`] and [`LocalParts::remove`], which hold
+    /// it while they change `bytes`, so that [`LocalParts::recount`] can tell whether its scan is
+    /// stale.
+    changes: Mutex<u64>,
 }
 
 /// A part that is being written, from [`LocalParts::next`].
@@ -103,26 +107,25 @@ impl NewPart {
     /// Records that the part was written durably with `size_bytes`, and lists it.
     pub(crate) fn added(self, size_bytes: u64) {
         // Counted before it is listed, so that a concurrent `remove` subtracts what was added.
-        self.parts.bytes.fetch_add(size_bytes, Ordering::Relaxed);
+        self.parts
+            .change_bytes(|bytes| bytes.saturating_add(size_bytes));
     }
 }
 
 impl Drop for NewPart {
     fn drop(&mut self) {
-        self.parts
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.seq);
+        self.parts.lock_seq().pending.remove(&self.seq);
     }
 }
 
-/// Sequence numbers that can be used without writing [`SEQ_FILE`].
+/// Sequence numbers that can be used without writing [`SEQ_FILE`], and those in use.
 #[derive(Debug)]
 struct SeqRange {
     next: u64,
     /// The high-water mark on disk.
     end: u64,
+    /// Sequence numbers of parts that are being written, which [`LocalParts::list`] hides.
+    pending: HashSet<u64>,
 }
 
 impl LocalParts {
@@ -161,9 +164,13 @@ impl LocalParts {
             _lock: lock,
             data_dir: data_dir.to_owned(),
             dir,
-            seq: Mutex::new(SeqRange { next: 0, end: 0 }),
+            seq: Mutex::new(SeqRange {
+                next: 0,
+                end: 0,
+                pending: HashSet::new(),
+            }),
             bytes: AtomicU64::new(0),
-            pending: Mutex::default(),
+            changes: Mutex::new(0),
         };
         let found = parts.scan(true)?;
         // Parts written by a version without the high-water mark, or one that lost it, still count.
@@ -175,7 +182,9 @@ impl LocalParts {
         };
         let next = read_seq_file(&data_dir.join(SEQ_FILE))?.max(after_found);
         let bytes = found.iter().map(|p| p.size_bytes).sum();
-        *parts.seq.get_mut().unwrap_or_else(PoisonError::into_inner) = SeqRange { next, end: next };
+        let range = parts.seq.get_mut().unwrap_or_else(PoisonError::into_inner);
+        range.next = next;
+        range.end = next;
         parts.bytes.store(bytes, Ordering::Relaxed);
         Ok(parts)
     }
@@ -188,10 +197,35 @@ impl LocalParts {
     /// Returns all parts that are written and counted, sorted by tenant and then by sequence
     /// number.
     pub(crate) fn list(&self) -> Result<Vec<Part>> {
+        self.list_with(|| {})
+    }
+
+    /// Like [`list`](Self::list), calling `after_scan` between the scan and the filtering, where
+    /// tests change what is pending.
+    fn list_with(&self, after_scan: impl FnOnce()) -> Result<Vec<Part>> {
+        // Taken before the scan: a part that was being written then may have failed and been
+        // removed by the time the scan finds it, and one that got its number after this has not
+        // been counted yet. Both are left for the next call.
+        let (next, pending) = {
+            let range = self.lock_seq();
+            (range.next, range.pending.clone())
+        };
         let mut parts = self.scan(false)?;
-        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        parts.retain(|p| !pending.contains(&p.seq));
+        after_scan();
+        parts.retain(|p| p.seq < next && !pending.contains(&p.seq));
         Ok(parts)
+    }
+
+    fn lock_seq(&self) -> std::sync::MutexGuard<'_, SeqRange> {
+        self.seq.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes `bytes` with `f` and counts the change, see [`recount`](Self::recount).
+    fn change_bytes(&self, f: impl Fn(u64) -> u64) {
+        let mut changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        self.bytes.store(f(bytes), Ordering::Relaxed);
+        *changes += 1;
     }
 
     /// Returns the next part of `tenant_id`, creating its directory if missing. This does blocking
@@ -207,11 +241,6 @@ impl LocalParts {
             sync_dir(&self.dir)?;
         }
         let seq = self.next_seq()?;
-        // Hidden before the file can exist.
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(seq);
         Ok(NewPart {
             parts: Arc::clone(self),
             seq,
@@ -219,9 +248,10 @@ impl LocalParts {
         })
     }
 
-    /// Takes the next sequence number, raising the high-water mark on disk first if needed.
+    /// Takes the next sequence number, raising the high-water mark on disk first if needed, and
+    /// hides it from [`list`](Self::list) before the file can exist.
     fn next_seq(&self) -> Result<u64> {
-        let mut range = self.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut range = self.lock_seq();
         let seq = range.next;
         let after = seq
             .checked_add(1)
@@ -232,6 +262,7 @@ impl LocalParts {
             range.end = end;
         }
         range.next = after;
+        range.pending.insert(seq);
         Ok(seq)
     }
 
@@ -240,15 +271,7 @@ impl LocalParts {
         match fs::remove_file(&part.path) {
             Ok(()) => {
                 // Saturate, so that the count cannot wrap if the file changed size behind our back.
-                let mut current = self.bytes.load(Ordering::Relaxed);
-                while let Err(actual) = self.bytes.compare_exchange_weak(
-                    current,
-                    current.saturating_sub(part.size_bytes),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    current = actual;
-                }
+                self.change_bytes(|bytes| bytes.saturating_sub(part.size_bytes));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
@@ -263,16 +286,27 @@ impl LocalParts {
     /// [`remove`](Self::remove)'s back stop counting. Returns the new count.
     ///
     /// Must not run while a part is being written, which [`NewPart::added`] could otherwise count
-    /// twice or not at all. Keeps the old count if the directory cannot be read.
+    /// twice or not at all. Keeps the old count if the directory cannot be read, or if a part was
+    /// added or removed during the scan, which may then have seen it or not.
     pub(crate) fn recount(&self) -> u64 {
-        match self.scan(false) {
-            Ok(found) => {
-                let bytes = found.iter().map(|p| p.size_bytes).sum();
-                self.bytes.store(bytes, Ordering::Relaxed);
-                bytes
-            }
-            Err(_) => self.bytes(),
+        self.recount_with(|| {})
+    }
+
+    /// Like [`recount`](Self::recount), calling `after_scan` before the count is stored, where
+    /// tests remove parts.
+    fn recount_with(&self, after_scan: impl FnOnce()) -> u64 {
+        let before = *self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(found) = self.scan(false) else {
+            return self.bytes();
+        };
+        let bytes = found.iter().map(|p| p.size_bytes).sum();
+        after_scan();
+        let changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        if *changes != before {
+            return self.bytes();
         }
+        self.bytes.store(bytes, Ordering::Relaxed);
+        bytes
     }
 
     /// Lists the parts. Entries that disappear while scanning, because a part was removed at the
@@ -518,6 +552,70 @@ mod tests {
         drop(failed);
         assert!(parts.list().unwrap().is_empty());
         assert_eq!(parts.bytes(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_part_that_fails_during_a_listing_is_not_listed() {
+        let dir = std::env::temp_dir().join(format!("prom-ingester-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let parts = Arc::new(LocalParts::open(&dir).unwrap());
+
+        // The scan finds the renamed file, then its write fails, and the file is removed.
+        let failed = parts.next("a").unwrap();
+        fs::write(failed.path(), b"partial").unwrap();
+        let listed = parts
+            .list_with(|| {
+                fs::remove_file(failed.path()).unwrap();
+                drop(failed);
+            })
+            .unwrap();
+        assert!(listed.is_empty(), "{listed:?}");
+
+        // A part that gets its number during the listing is not listed either.
+        let mut late = None;
+        let listed = parts
+            .list_with(|| {
+                let part = parts.next("a").unwrap();
+                fs::write(part.path(), b"part").unwrap();
+                late = Some(part);
+            })
+            .unwrap();
+        assert!(listed.is_empty(), "{listed:?}");
+        late.unwrap().added(4);
+        assert_eq!(parts.list().unwrap().len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_recount_does_not_undo_a_removal_during_its_scan() {
+        let dir =
+            std::env::temp_dir().join(format!("prom-ingester-recount-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let parts = Arc::new(LocalParts::open(&dir).unwrap());
+        for _ in 0..2 {
+            let part = parts.next("a").unwrap();
+            fs::write(part.path(), b"part").unwrap();
+            part.added(4);
+        }
+        let listed = parts.list().unwrap();
+        assert_eq!(parts.bytes(), 8);
+
+        // An uploader removes a part after the scan counted it.
+        let bytes = parts.recount_with(|| parts.remove(&listed[0]).unwrap());
+        assert_eq!(bytes, 4);
+        assert_eq!(parts.bytes(), 4);
+        parts.remove(&listed[1]).unwrap();
+        assert_eq!(parts.bytes(), 0, "nothing is left counted");
+
+        // Without changes, a recount drops what was deleted behind its back.
+        let part = parts.next("a").unwrap();
+        fs::write(part.path(), b"part").unwrap();
+        part.added(4);
+        for part in parts.list().unwrap() {
+            fs::remove_file(&part.path).unwrap();
+        }
+        assert_eq!(parts.recount(), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 

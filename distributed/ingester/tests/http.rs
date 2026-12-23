@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderValue, Request, StatusCode};
 use common::{Series, TempDir, rw2_body};
 use prometheus_ingest::{RW2_ACCEPT, RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE};
 use prometheus_ingester::http::{AppState, TENANT_HEADER, router};
@@ -184,6 +184,20 @@ async fn write_negotiates_content_type_and_encoding() {
         assert!(!headers.contains_key(SAMPLES_WRITTEN));
     }
 
+    // Values that are not visible ASCII cannot be supported either.
+    let not_ascii = HeaderValue::from_bytes(b"snappy\xff").unwrap();
+    for (name, accept) in [
+        ("content-type", "accept"),
+        ("content-encoding", "accept-encoding"),
+    ] {
+        let mut request = raw_write(&[content_type, ("Content-Encoding", "snappy")], body());
+        request.headers_mut().insert(name, not_ascii.clone());
+        let (status, headers) = send(&app, request).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{name}");
+        assert!(headers.contains_key(accept), "{name}");
+        assert!(!headers.contains_key(SAMPLES_WRITTEN));
+    }
+
     // Like Go, a missing Content-Encoding means snappy.
     let (status, headers) = send(&app, raw_write(&[content_type], body())).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -206,22 +220,61 @@ async fn write_negotiates_content_type_and_encoding() {
 }
 
 #[tokio::test]
-async fn write_rejects_a_repeated_tenant_header() {
+async fn write_rejects_malformed_headers_with_what_was_written() {
     let dir = TempDir::new("http-tenant-twice");
     let (state, ingester) = setup(&dir, |_| {});
+    let app = router(state);
+    let body = || {
+        rw2_body(&[Series {
+            labels: UP,
+            samples: &[(1_000, 1.0)],
+        }])
+    };
+    let mut twice = write_request(Some("team-a"), RW2_CONTENT_TYPE, body());
+    twice
+        .headers_mut()
+        .append(TENANT_HEADER, "team-b".parse().unwrap());
+    let mut not_ascii = write_request(None, RW2_CONTENT_TYPE, body());
+    not_ascii.headers_mut().insert(
+        TENANT_HEADER,
+        HeaderValue::from_bytes(b"team-\xff").unwrap(),
+    );
+    let mut bad_length = write_request(None, RW2_CONTENT_TYPE, body());
+    bad_length
+        .headers_mut()
+        .insert("Content-Length", "ten".parse().unwrap());
+    for request in [twice, not_ascii, bad_length] {
+        let (status, headers) = send(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The request was negotiated, so it says that nothing was written.
+        assert_eq!(headers[SAMPLES_WRITTEN], "0");
+    }
+    ingester.cut_parts().await.unwrap();
+    assert!(ingester.list_parts().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn small_bodies_without_a_length_reserve_only_what_arrives() {
+    let dir = TempDir::new("http-chunked");
+    // One tenant may hold less than the largest body, so reserving that up front would fail.
+    let (state, ingester) = setup(&dir, tight_requests);
     let app = router(state);
     let body = rw2_body(&[Series {
         labels: UP,
         samples: &[(1_000, 1.0)],
     }]);
-    let mut request = write_request(Some("team-a"), RW2_CONTENT_TYPE, body);
-    request
-        .headers_mut()
-        .append(TENANT_HEADER, "team-b".parse().unwrap());
-    let (status, _) = send(&app, request).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    ingester.cut_parts().await.unwrap();
-    assert!(ingester.list_parts().unwrap().is_empty());
+    let request = write_request(Some("team-a"), RW2_CONTENT_TYPE, body);
+    assert!(!request.headers().contains_key("content-length"));
+    let (status, headers) = send(&app, request).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(headers[SAMPLES_WRITTEN], "1");
+    assert_eq!(ingester.request_bytes(), 0);
+
+    // A body without a length that grows past what the tenant may hold is still rejected.
+    let large = vec![0; REQUEST_BYTES];
+    let (status, _) = send(&app, write_request(Some("team-a"), RW2_CONTENT_TYPE, large)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(ingester.request_bytes(), 0);
 }
 
 #[tokio::test]
@@ -291,8 +344,9 @@ async fn health_and_readiness() {
         labels: UP,
         samples: &[(1_000, 1.0)],
     }]);
-    let (status, _) = send(&app, write_request(None, RW2_CONTENT_TYPE, body)).await;
+    let (status, headers) = send(&app, write_request(None, RW2_CONTENT_TYPE, body)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers[SAMPLES_WRITTEN], "0");
 }
 
 fn go_request() -> Vec<u8> {
@@ -435,7 +489,8 @@ fn tight_requests(c: &mut IngesterConfig) {
     c.max_concurrent_decodes = 1;
     c.max_request_bytes = REQUEST_BYTES + DECODER_RETAINED_BYTES;
     c.max_tenant_request_bytes = REQUEST_BYTES / 2;
-    c.body_timeout = Duration::from_millis(500);
+    // Far apart, so that a slow host cannot make a wait for memory look like one for a body.
+    c.body_timeout = Duration::from_secs(3);
     c.queue_timeout = Duration::from_millis(50);
 }
 
@@ -461,7 +516,7 @@ async fn slow_bodies_time_out_and_do_not_block_other_tenants() {
         read_status(&mut slow).await,
         "HTTP/1.1 503 Service Unavailable"
     );
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(ingester.request_bytes(), 0);
     let (status, _) = send(&app, small_write("slow")).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -482,7 +537,8 @@ async fn full_request_memory_returns_429_after_a_short_wait() {
     let started = Instant::now();
     let (status, _) = send(&app, small_write("team-a")).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(started.elapsed() < Duration::from_millis(400));
+    // After the queue timeout, not after the slow bodies time out.
+    assert!(started.elapsed() < Duration::from_secs(2));
 
     // A body larger than what one tenant may hold can never be admitted.
     let mut too_large = small_write("team-a");

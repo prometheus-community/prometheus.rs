@@ -451,7 +451,7 @@ mod tests {
         let mut override_over_total = IngesterConfig::new("data");
         override_over_total
             .tenant_limits
-            .insert("big".to_owned(), Limits::new(usize::MAX, 1 << 20, 0));
+            .insert("big".to_owned(), Limits::new(usize::MAX, 1 << 20, 1 << 20));
         let mut bad_override = IngesterConfig::new("data");
         bad_override
             .tenant_limits
@@ -473,31 +473,39 @@ mod tests {
         let mut too_many_series = IngesterConfig::new("data");
         too_many_series.limits.max_total_bytes = 4 << 30;
         too_many_series.limits.per_tenant.max_series_bytes = MAX_TENANT_SERIES_BYTES + 1;
-        for config in [
-            empty_dir,
-            zero_interval,
-            zero_bytes,
-            zero_decodes,
-            tenant_over_requests,
-            decoders_over_requests,
-            zero_timeout,
-            zero_cut_threads,
-            bad_tenant,
-            tenant_over_total,
-            override_over_total,
-            bad_override,
-            short_age,
-            zero_cuts,
-            zero_tenants,
-            zero_samples,
-            zero_series,
-            zero_override,
-            too_many_series,
+        for (config, want) in [
+            (empty_dir, "data_dir must not be empty"),
+            (zero_interval, "part_interval must be greater than zero"),
+            (zero_bytes, "max_local_bytes must be greater than zero"),
+            (
+                zero_decodes,
+                "max_concurrent_decodes must be greater than zero",
+            ),
+            (
+                tenant_over_requests,
+                "max_tenant_request_bytes must be greater than zero",
+            ),
+            (decoders_over_requests, "pooled decoders keep"),
+            (zero_timeout, "body_timeout and queue_timeout"),
+            (zero_cut_threads, "cut_threads must be greater than zero"),
+            (bad_tenant, "default_tenant_id: invalid tenant ID"),
+            (tenant_over_total, "of one tenant may use"),
+            (override_over_total, "of \"big\" may use"),
+            (bad_override, "tenant_limits: invalid tenant ID"),
+            (short_age, "max_unflushed_age must be longer"),
+            (zero_cuts, "max_concurrent_cuts must be greater than zero"),
+            (zero_tenants, "max_tenants must be greater than zero"),
+            (zero_samples, "of one tenant must each be allowed"),
+            (zero_series, "of one tenant must each be allowed"),
+            (zero_override, "of \"small\" must each be allowed"),
+            (too_many_series, "whose labels fit in one part"),
         ] {
-            assert!(
-                matches!(config.validate(), Err(Error::InvalidConfig(_))),
-                "{config:?}"
-            );
+            match config.validate() {
+                Err(Error::InvalidConfig(message)) => {
+                    assert!(message.contains(want), "{message:?} does not say {want:?}");
+                }
+                other => panic!("{config:?}: {other:?}"),
+            }
         }
     }
 }
