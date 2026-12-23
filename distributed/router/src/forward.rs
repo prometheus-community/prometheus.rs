@@ -44,6 +44,44 @@ const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `PayloadTooLarge` responses (disambiguating 413 from `RateLimited` 429 on `ResourceExhausted`).
 const GRPC_PAYLOAD_LIMIT_HEADER: &str = "x-prometheus-max-batch-bytes";
 
+/// Validates a plaintext `http://` Arrow Flight `prom-ingester` endpoint URI.
+///
+/// Rejects malformed URIs, missing schemes (such as `127.0.0.1:9095`), empty hosts, and `https://`
+/// (workspace `tonic` is built without TLS, so `https://` would silently write in plaintext).
+pub fn validate_ingester_endpoint(endpoint: &str) -> Result<(), IngestError> {
+    parse_ingester_endpoint(endpoint).map(|_| ())
+}
+
+fn parse_ingester_endpoint(endpoint: &str) -> Result<Endpoint, IngestError> {
+    let ep = Endpoint::from_shared(endpoint.to_owned()).map_err(|e| {
+        IngestError::InvalidConfig(format!("invalid ingester endpoint {endpoint:?}: {e}"))
+    })?;
+    match ep.uri().scheme_str() {
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => {}
+        Some(scheme) if scheme.eq_ignore_ascii_case("https") => {
+            return Err(IngestError::InvalidConfig(format!(
+                "invalid ingester endpoint {endpoint:?}: https:// is not supported (TLS is not enabled); use http://"
+            )));
+        }
+        Some(other) => {
+            return Err(IngestError::InvalidConfig(format!(
+                "invalid ingester endpoint {endpoint:?}: unsupported scheme {other:?}, expected http://"
+            )));
+        }
+        None => {
+            return Err(IngestError::InvalidConfig(format!(
+                "invalid ingester endpoint {endpoint:?}: missing http:// scheme"
+            )));
+        }
+    }
+    if ep.uri().host().is_none_or(str::is_empty) {
+        return Err(IngestError::InvalidConfig(format!(
+            "invalid ingester endpoint {endpoint:?}: missing host"
+        )));
+    }
+    Ok(ep)
+}
+
 /// Async transport seam sending one partitioned canonical `chunk_hot_variant_v1` batch to a peer.
 pub trait ShardForwarder: Send + Sync {
     /// Forwards `batch` belonging to `tenant_id` to `peer` and returns the acknowledged written
@@ -106,10 +144,7 @@ impl FlightForwarder {
             return Ok(ch);
         }
 
-        let ep = Endpoint::from_shared(endpoint.to_owned())
-            .map_err(|e| {
-                IngestError::InvalidConfig(format!("invalid peer endpoint {endpoint:?}: {e}"))
-            })?
+        let ep = parse_ingester_endpoint(endpoint)?
             .connect_timeout(self.timeout)
             .timeout(self.timeout)
             .http2_keep_alive_interval(DEFAULT_HTTP2_KEEPALIVE_INTERVAL)
@@ -357,5 +392,37 @@ mod tests {
             DEFAULT_MAX_CANONICAL_BATCH_BYTES,
         );
         assert!(matches!(invalid_arg, IngestError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn validate_ingester_endpoint_requires_http_scheme_and_host() {
+        for valid in [
+            "http://127.0.0.1:9095",
+            "http://[::1]:9095",
+            "http://prom-ingester-0.prom-ingester-headless:9095",
+            "HTTP://10.0.0.1:9095",
+        ] {
+            assert!(
+                validate_ingester_endpoint(valid).is_ok(),
+                "expected {valid:?} to be valid"
+            );
+        }
+
+        for invalid in [
+            "127.0.0.1:9095",
+            "localhost:9095",
+            "https://127.0.0.1:9095",
+            "HTTPS://ingester-0:9095",
+            "not a url",
+            "http://",
+            "http:///path",
+            "grpc://127.0.0.1:9095",
+        ] {
+            let err = validate_ingester_endpoint(invalid).unwrap_err();
+            assert!(
+                matches!(err, IngestError::InvalidConfig(_)),
+                "expected InvalidConfig for {invalid:?}, got {err:?}"
+            );
+        }
     }
 }

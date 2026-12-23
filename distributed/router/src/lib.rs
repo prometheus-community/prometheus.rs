@@ -23,7 +23,9 @@ mod server;
 mod shard;
 
 pub use discovery::{DnsDiscovery, PeerDiscovery, StaticDiscovery};
-pub use forward::{DEFAULT_FORWARD_TIMEOUT, FlightForwarder, ShardForwarder};
+pub use forward::{
+    DEFAULT_FORWARD_TIMEOUT, FlightForwarder, ShardForwarder, validate_ingester_endpoint,
+};
 pub use server::{
     HttpState, RouterOtapFlightService, RouterOtapSink, http_router, otap_flight_service,
 };

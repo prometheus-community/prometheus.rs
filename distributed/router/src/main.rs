@@ -22,7 +22,7 @@ use futures_util::Stream;
 use prometheus_ingest::{DEFAULT_TENANT_ID, IngestConfig, OtapConfig, Rw2Config};
 use prometheus_router::{
     DnsDiscovery, HttpState, Peer, PeerDiscovery, Router, RouterOtapFlightService, ShardByLabels,
-    StaticDiscovery, http_router, otap_flight_service,
+    StaticDiscovery, http_router, otap_flight_service, validate_ingester_endpoint,
 };
 use prometheus_schema::SchemaConfig;
 use tonic::transport::Server as TonicServer;
@@ -44,7 +44,7 @@ chunk_hot_variant_v1 batches over Arrow Flight to prom-ingester pods.
 flags:
   --web.listen-address=<host:port>      HTTP listen address (default 0.0.0.0:9090)
   --flight.listen-address=<host:port>   OTAP Flight address, or \"none\" to disable (default 0.0.0.0:9095)
-  --ingester.endpoints=<url,url,...>    Comma-separated static prom-ingester Flight URLs
+  --ingester.endpoints=<url,url,...>    Comma-separated static prom-ingester Flight http:// URLs
   --ingester.dns-name=<host:port>       Headless DNS name polled for prom-ingester Flight peers
   --ingester.dns-poll-interval-secs=<n> DNS refresh interval in seconds (default 10)
   --shard.by-labels=<l1,l2,...>         Label names to shard by (e.g. job,instance or __name__; default empty = series_id)
@@ -174,7 +174,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliConfig
                     Some(val)
                 };
             }
-            "--ingester.endpoints" => cfg.endpoints.extend(split_csv(&val)),
+            "--ingester.endpoints" => {
+                for ep in split_csv(&val) {
+                    validate_ingester_endpoint(&ep).map_err(|e| e.to_string())?;
+                    cfg.endpoints.push(ep);
+                }
+            }
             "--ingester.dns-name" => {
                 if val.is_empty() {
                     return Err("--ingester.dns-name must not be empty".to_owned());
@@ -541,6 +546,10 @@ mod tests {
             .is_err()
         );
         assert!(parse(&["--ingester.endpoints=http://a:9095", "--shard.buckets=4",]).is_err());
+        assert!(parse(&["--ingester.endpoints=127.0.0.1:9095"]).is_err());
+        assert!(parse(&["--ingester.endpoints=https://127.0.0.1:9095"]).is_err());
+        assert!(parse(&["--ingester.endpoints=not a url"]).is_err());
+        assert!(parse(&["--ingester.endpoints=http://127.0.0.1:9095,127.0.0.1:9096"]).is_err());
     }
 
     #[tokio::test]
