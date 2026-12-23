@@ -200,6 +200,10 @@ struct Flags {
     /// deduplicated. Repeatable.
     #[arg(long = "ingester.replica-label", value_name = "name")]
     replica_labels: Vec<String>,
+    /// Threads that compress and write parts, apart from those serving HTTP. Defaults to a
+    /// quarter of the cores, at least one.
+    #[arg(long = "ingester.cut-threads", value_name = "n")]
+    cut_threads: Option<usize>,
 }
 
 impl Flags {
@@ -219,6 +223,9 @@ impl Flags {
         config.limits.per_tenant.max_sample_bytes = self.max_memory_bytes / 2;
         config.limits.per_tenant.max_series_bytes = self.max_memory_bytes / 4;
         config.default_tenant_id.clone_from(&self.default_tenant_id);
+        if let Some(threads) = self.cut_threads {
+            config.cut_threads = threads;
+        }
         Ok(config)
     }
 }
@@ -302,6 +309,7 @@ mod tests {
             want.limits.per_tenant.max_series_bytes
         );
         assert_eq!(config.default_tenant_id, want.default_tenant_id);
+        assert_eq!(config.cut_threads, want.cut_threads);
         assert!(config.rw2.ingest().replica_labels().is_empty());
         config.validate().unwrap();
     }
@@ -319,6 +327,7 @@ mod tests {
             "--ingester.replica-label=replica",
             "--ingester.replica-label",
             "__replica__",
+            "--ingester.cut-threads=3",
         ])
         .unwrap();
         assert_eq!(
@@ -331,6 +340,7 @@ mod tests {
                 max_memory_bytes: 256 << 20,
                 default_tenant_id: "team-a".to_owned(),
                 replica_labels: vec!["replica".to_owned(), "__replica__".to_owned()],
+                cut_threads: Some(3),
             }
         );
         let config = flags.config().unwrap();
@@ -343,6 +353,7 @@ mod tests {
             ["__replica__", "replica"]
         );
         assert_eq!(config.default_tenant_id, "team-a");
+        assert_eq!(config.cut_threads, 3);
 
         // `job` is a hot label, so it cannot also be dropped.
         let job = parse(&["--ingester.replica-label=job"]).unwrap();
@@ -362,6 +373,7 @@ mod tests {
                 &["--ingester.max-local-bytes=1TB"],
                 ErrorKind::ValueValidation,
             ),
+            (&["--ingester.cut-threads=x"], ErrorKind::ValueValidation),
             (&["data/"], ErrorKind::UnknownArgument),
             (
                 &["--storage.path=a", "--storage.path=b"],

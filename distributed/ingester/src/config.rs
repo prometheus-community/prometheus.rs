@@ -53,6 +53,12 @@ pub struct IngesterConfig {
     /// decoded batch, so this bounds the memory of requests that are not committed yet. Decoding
     /// is CPU-bound, so more requests than cores do not add throughput.
     pub max_inflight_requests: usize,
+    /// Worker threads of the runtime that builds, compresses, and writes parts.
+    ///
+    /// Cuts run on a runtime of their own, so that compressing a large table never occupies the
+    /// workers that accept connections, read request bodies, and answer health checks. Fewer
+    /// threads leave more CPU for decoding requests but make each cut take longer.
+    pub cut_threads: usize,
 }
 
 /// Default [`IngesterConfig::part_interval`].
@@ -79,6 +85,7 @@ impl IngesterConfig {
             default_tenant_id: DEFAULT_TENANT_ID.to_owned(),
             preset: CompressionPreset::default(),
             max_inflight_requests: default_max_inflight_requests(),
+            cut_threads: default_cut_threads(),
         }
     }
 
@@ -97,6 +104,11 @@ impl IngesterConfig {
         if self.max_inflight_requests == 0 {
             return Err(Error::InvalidConfig(
                 "max_inflight_requests must be greater than zero".to_owned(),
+            ));
+        }
+        if self.cut_threads == 0 {
+            return Err(Error::InvalidConfig(
+                "cut_threads must be greater than zero".to_owned(),
             ));
         }
         if self.max_local_bytes == 0 {
@@ -125,6 +137,11 @@ fn default_max_inflight_requests() -> usize {
     std::thread::available_parallelism().map_or(8, |n| n.get() * 2)
 }
 
+/// A quarter of the available cores, at least one, so that most cores stay with decoding requests.
+fn default_cut_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).max(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +160,8 @@ mod tests {
         zero_bytes.max_local_bytes = 0;
         let mut zero_inflight = IngesterConfig::new("data");
         zero_inflight.max_inflight_requests = 0;
+        let mut zero_cut_threads = IngesterConfig::new("data");
+        zero_cut_threads.cut_threads = 0;
         let mut bad_tenant = IngesterConfig::new("data");
         bad_tenant.default_tenant_id = "a/b".to_owned();
         let mut tenant_over_total = IngesterConfig::new("data");
@@ -152,6 +171,7 @@ mod tests {
             zero_interval,
             zero_bytes,
             zero_inflight,
+            zero_cut_threads,
             bad_tenant,
             tenant_over_total,
         ] {

@@ -61,7 +61,11 @@ pub struct Ingester {
     /// When local parts were last recounted after reaching
     /// [`IngesterConfig::max_local_bytes`].
     last_recount: Mutex<Option<Instant>>,
+    /// Resolves its runtime when a task is spawned, so the compression of a part runs on
+    /// [`cut_runtime`](Self::cut_runtime), where parts are written.
     session: VortexSession,
+    /// Runs part writes, see [`IngesterConfig::cut_threads`].
+    cut_runtime: CutRuntime,
     /// Idle decoders, at most [`IngesterConfig::max_inflight_requests`]. Each keeps scratch buffers
     /// sized by recent requests and trims them after spikes.
     decoders: Mutex<Vec<Rw2Decoder>>,
@@ -90,12 +94,14 @@ impl Ingester {
         config.validate()?;
         let parts = LocalParts::open(&config.data_dir)?;
         let tenants = Tenants::new(config.rw2.ingest().schema().clone(), config.limits);
+        let cut_runtime = CutRuntime::new(config.cut_threads)?;
         Ok(Self {
             config,
             tenants,
             parts: Arc::new(parts),
             last_recount: Mutex::new(None),
             session: default_session(),
+            cut_runtime,
             decoders: Mutex::default(),
             flush_needed: tokio::sync::Notify::new(),
             cut: Arc::new(tokio::sync::Mutex::const_new(())),
@@ -296,7 +302,11 @@ impl Ingester {
             let cutting = Arc::clone(cutting);
             // Write in a task of its own, so that cancelling this future cannot stop between the
             // rename and the bookkeeping, which would write the samples into a second part.
-            let written = tokio::spawn(async move {
+            //
+            // The task runs on the cut runtime. `self.session` finds the runtime of the task that
+            // polls the write, so vortex compresses chunks there too, instead of on the workers
+            // that serve HTTP.
+            let written = self.cut_runtime.handle().spawn(async move {
                 let _cutting = cutting;
                 match write_vortex_file(&session, &path, &built, preset).await {
                     Ok(meta) => {
@@ -341,5 +351,38 @@ impl Ingester {
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
         self.tenants.total_bytes()
+    }
+}
+
+/// The Tokio runtime that writes parts, with a fixed number of worker threads.
+///
+/// A plain [`Runtime`](tokio::runtime::Runtime) panics when dropped in async code, which is where
+/// the last [`Ingester`] reference is usually dropped. This one shuts down in the background
+/// instead. Writes still in flight are cancelled, and their temporary files are removed.
+struct CutRuntime(Option<tokio::runtime::Runtime>);
+
+impl CutRuntime {
+    fn new(threads: usize) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name("prom-ingester-cut")
+            .enable_all()
+            .build()?;
+        Ok(Self(Some(runtime)))
+    }
+
+    fn handle(&self) -> &tokio::runtime::Handle {
+        self.0
+            .as_ref()
+            .expect("the cut runtime is only taken on drop")
+            .handle()
+    }
+}
+
+impl Drop for CutRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
     }
 }

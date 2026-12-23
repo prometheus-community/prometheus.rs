@@ -363,3 +363,53 @@ async fn parts_hold_sorted_deduplicated_samples_with_exact_bits() {
     );
     assert!(rows.iter().all(|r| r.name == "up"));
 }
+
+/// Compressing and writing a part must not take up the workers of the runtime that serves HTTP,
+/// so no task of the cut may be spawned on the caller's runtime.
+#[tokio::test(flavor = "current_thread")]
+async fn cuts_parts_off_the_callers_runtime() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = TempDir::new("cut-runtime");
+    let ingester = open(dir.path());
+    let names: Vec<String> = (0..64).map(|i| format!("m{i}")).collect();
+    let labels: Vec<[(&str, &str); 2]> = names
+        .iter()
+        .map(|name| [("__name__", name.as_str()), ("job", "api")])
+        .collect();
+    let samples: Vec<(i64, f64)> = (0..512).map(|i| (i * 1_000, i as f64)).collect();
+    let series: Vec<Series<'_>> = labels
+        .iter()
+        .map(|labels| Series {
+            labels,
+            samples: &samples,
+        })
+        .collect();
+    push(&ingester, "team-a", &series).unwrap();
+
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let done = Arc::new(AtomicBool::new(false));
+    let most_tasks = Arc::new(AtomicUsize::new(0));
+    let monitor = tokio::spawn({
+        let done = Arc::clone(&done);
+        let most_tasks = Arc::clone(&most_tasks);
+        async move {
+            while !done.load(Ordering::Relaxed) {
+                most_tasks.fetch_max(metrics.num_alive_tasks(), Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    let report = ingester.cut_parts().await.unwrap();
+    done.store(true, Ordering::Relaxed);
+    monitor.await.unwrap();
+
+    assert_eq!(report.samples, 64 * 512);
+    assert_eq!(
+        most_tasks.load(Ordering::Relaxed),
+        1,
+        "only the monitor may run on the caller's runtime during a cut"
+    );
+}

@@ -26,6 +26,9 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   tick. A request larger than one table returns 413.
 - At most `IngesterConfig::max_inflight_requests` (twice the cores) requests are read and decoded
   at once; the rest wait before their body is read.
+- Parts are compressed and written on a runtime of their own (`--ingester.cut-threads`, default a
+  quarter of the cores), so that a cut never occupies the threads that accept connections, read
+  request bodies, and answer `/-/ready`.
 - `--ingester.replica-label` drops HA replica labels, so that the samples of all replicas of a
   series land in one series and duplicate timestamps are kept once.
 - A lock file keeps two ingesters off one data directory.
