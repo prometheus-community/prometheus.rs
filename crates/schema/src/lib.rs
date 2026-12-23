@@ -33,6 +33,7 @@ pub use builder::{ChunkBatchBuilder, PromBatch, Sample};
 pub use columns::{SeriesBatchBuilder, SortedSeries};
 pub use config::{DEFAULT_HOT_LABELS, SchemaConfig};
 pub use meta::{ColumnBounds, FileMeta};
+pub use pending_labels::sort_keep_last;
 pub use schema::{
     ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS,
     COL_NAME, COL_SAMPLES, COL_SERIES_ID, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS,

@@ -13,7 +13,6 @@
 
 //! Series registry that maps label sets to small integer indexes.
 
-use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -45,7 +44,7 @@ pub struct SeriesRef {
 #[derive(Debug)]
 pub(crate) struct CanonicalLabels<'n, 'l> {
     name: &'n str,
-    labels: Cow<'l, [(&'l str, &'l str)]>,
+    labels: Vec<(&'l str, &'l str)>,
     series_id: u64,
 }
 
@@ -75,29 +74,13 @@ impl<'n, 'l> CanonicalLabels<'n, 'l> {
         }
         // Only after deduplication, because an empty value clears earlier values of the key.
         labels.retain(|(_, value)| !value.is_empty());
-        Ok(Self::canonical(name, Cow::Owned(labels)))
-    }
-
-    /// Like [`new`](Self::new), but borrows `labels` instead of copying them if they are already
-    /// canonical.
-    pub(crate) fn from_slice(name: &'n str, labels: &'l [(&'l str, &'l str)]) -> Result<Self> {
-        let canonical = labels.is_sorted_by(|a, b| a.0 < b.0)
-            && labels
-                .iter()
-                .all(|&(key, value)| !key.is_empty() && !value.is_empty() && key != COL_NAME);
-        if name.is_empty() || !canonical {
-            return Self::new(name, labels.iter().copied());
-        }
-        Ok(Self::canonical(name, Cow::Borrowed(labels)))
-    }
-
-    fn canonical(name: &'n str, labels: Cow<'l, [(&'l str, &'l str)]>) -> Self {
+        // Canonical now, so hashing needs no copy.
         let series_id = compute_sorted_series_id(name, labels.iter().copied());
-        Self {
+        Ok(Self {
             name,
             labels,
             series_id,
-        }
+        })
     }
 
     /// Returns the name, then each key and value.
@@ -603,32 +586,6 @@ mod tests {
             [("job", "new"), ("pod", "p-1")]
         );
         assert!(owned.matches(&canonical));
-    }
-
-    #[test]
-    fn borrows_labels_only_if_they_are_canonical() {
-        let sorted = [("instance", "a:9090"), ("job", "api")];
-        let borrowed = CanonicalLabels::from_slice("up", &sorted).unwrap();
-        assert!(matches!(borrowed.labels, Cow::Borrowed(_)));
-        assert_eq!(borrowed.series_id, compute_series_id("up", sorted));
-
-        for raw in [
-            &[("job", "api"), ("instance", "a:9090")][..],
-            &[("instance", "a:9090"), ("instance", "b:9090")],
-            &[("instance", ""), ("job", "api")],
-            &[("", "x"), ("job", "api")],
-            &[("__name__", "x"), ("job", "api")],
-        ] {
-            let canonical = CanonicalLabels::from_slice("up", raw).unwrap();
-            let expected = CanonicalLabels::new("up", raw.iter().copied()).unwrap();
-            assert!(matches!(canonical.labels, Cow::Owned(_)), "{raw:?}");
-            assert_eq!(canonical.labels, expected.labels);
-            assert_eq!(canonical.series_id, expected.series_id);
-        }
-        assert!(matches!(
-            CanonicalLabels::from_slice("", &sorted),
-            Err(Error::EmptyMetricName)
-        ));
     }
 
     #[test]

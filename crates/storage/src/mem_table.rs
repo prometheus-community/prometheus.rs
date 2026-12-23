@@ -291,7 +291,6 @@ impl MemTable {
             epoch: Some(self.inner.log().start_appender()),
             table: &self.inner,
             staged: Vec::new(),
-            spare: Vec::new(),
         }
     }
 
@@ -368,21 +367,13 @@ impl Inner {
         name: &str,
         labels: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<SeriesRef> {
-        self.register_canonical(&CanonicalLabels::new(name, labels)?)
-    }
-
-    /// Like [`register`](Self::register), but does not copy labels that are already canonical.
-    fn register_slice(&self, name: &str, labels: &[(&str, &str)]) -> Result<SeriesRef> {
-        self.register_canonical(&CanonicalLabels::from_slice(name, labels)?)
-    }
-
-    fn register_canonical(&self, labels: &CanonicalLabels<'_, '_>) -> Result<SeriesRef> {
+        let labels = CanonicalLabels::new(name, labels)?;
         let now_ms = self.now_ms();
         // The read guard must be gone before taking the write lock.
-        let found = self.registry().get(labels, now_ms)?;
+        let found = self.registry().get(&labels, now_ms)?;
         let (index, state) = match found {
             Some(found) => found,
-            None => self.registry_mut().get_or_insert(labels, now_ms)?,
+            None => self.registry_mut().get_or_insert(&labels, now_ms)?,
         };
         Ok(SeriesRef {
             table: self.id,
@@ -493,8 +484,6 @@ pub struct Appender<'t> {
     epoch: Option<u64>,
     /// All segments but the last are full.
     staged: Vec<Segment>,
-    /// Empty segments for samples to come, see [`reserve`](Self::reserve).
-    spare: Vec<Segment>,
 }
 
 impl Appender<'_> {
@@ -604,7 +593,7 @@ impl Appender<'_> {
             |name, labels| {
                 // This reference needs no check: while this appender runs, the slot is not freed.
                 table
-                    .register_slice(name, labels)
+                    .register(name, labels.iter().copied())
                     .map(|series| series.index)
             },
         )?;
@@ -620,17 +609,6 @@ impl Appender<'_> {
         Ok(resolved.timestamps.len())
     }
 
-    /// Reserves memory for `additional` more samples, so that staging them cannot fail with
-    /// [`Error::SamplesFull`], [`Error::TotalFull`], or [`Error::AppenderFull`].
-    ///
-    /// Reserving again counts what is already reserved and not used yet. The memory is returned on
-    /// commit or drop.
-    pub fn reserve(&mut self, additional: usize) -> Result<()> {
-        let segments = self.allocate(additional)?;
-        self.spare.extend(segments);
-        Ok(())
-    }
-
     #[inline]
     fn check(&self, series: SeriesRef) -> Result<()> {
         if series.table != self.table.id || series.state != self.table.states.get(series.index) {
@@ -641,19 +619,19 @@ impl Appender<'_> {
 
     #[cold]
     fn push_segment(&mut self, series: u32, sample: Sample) -> Result<()> {
-        let segments = self.allocate(1)?;
-        let mut segments = segments.into_iter();
-        self.last_with_room(&mut segments).push(series, sample);
-        self.spare.extend(segments);
+        let mut segments = self.allocate(1)?;
+        for mut segment in segments.drain(..) {
+            segment.push(series, sample);
+            self.staged.push(segment);
+        }
         Ok(())
     }
 
-    /// Returns enough empty segments for `additional` samples after the staged and reserved ones.
+    /// Returns enough empty segments for `additional` samples after the staged ones.
     fn allocate(&self, additional: usize) -> Result<Vec<Segment>> {
-        let room = self.staged.last().map_or(0, Segment::room) + self.spare.len() * SEGMENT_LEN;
+        let room = self.staged.last().map_or(0, Segment::room);
         let count = additional.saturating_sub(room).div_ceil(SEGMENT_LEN);
-        let used = self.staged.len() + self.spare.len();
-        if count > self.table.max_table_segments.saturating_sub(used) {
+        if count > self.table.max_table_segments - self.staged.len() {
             return Err(Error::AppenderFull);
         }
         (0..count)
@@ -661,22 +639,8 @@ impl Appender<'_> {
             .collect()
     }
 
-    /// Returns the last staged segment, after starting a new one from the reserved ones or else
-    /// from `segments` if it is full.
-    #[inline]
-    fn last_with_room(&mut self, segments: &mut impl Iterator<Item = Segment>) -> &mut Segment {
-        if self.staged.last().is_none_or(|last| last.room() == 0) {
-            let next = self.spare.pop().or_else(|| segments.next());
-            self.staged.push(next.expect("allocated enough segments"));
-        }
-        let Some(last) = self.staged.last_mut() else {
-            unreachable!("just pushed a segment");
-        };
-        last
-    }
-
-    /// Copies columns of equal length to the staged segments, then to reserved ones, and then to
-    /// `segments` from [`allocate`](Self::allocate).
+    /// Copies columns of equal length to the staged segments, and then to `segments` from
+    /// [`allocate`](Self::allocate).
     fn stage(
         &mut self,
         segments: Vec<Segment>,
@@ -686,14 +650,18 @@ impl Appender<'_> {
     ) {
         let mut segments = segments.into_iter();
         while !values.is_empty() {
-            let last = self.last_with_room(&mut segments);
+            if self.staged.last().is_none_or(|last| last.room() == 0) {
+                self.staged.extend(segments.next());
+            }
+            let Some(last) = self.staged.last_mut() else {
+                unreachable!("allocated enough segments");
+            };
             let fits = last.room().min(values.len());
             let (now_timestamps, later_timestamps) = timestamps.split_at(fits);
             let (now_values, later_values) = values.split_at(fits);
             last.extend(series.by_ref().take(fits), now_timestamps, now_values);
             (timestamps, values) = (later_timestamps, later_values);
         }
-        self.spare.extend(segments);
     }
 
     /// Returns the number of staged samples.
@@ -725,36 +693,30 @@ impl Appender<'_> {
     pub fn rollback(self) {}
 }
 
-/// Registers each series and stages its samples, so that decoders such as `prometheus-ingest`'s
-/// `Rw2Decoder` can write to a [`MemTable`] without building a batch.
+/// [`register`](SeriesSink::register) is [`MemTable::register`], and
+/// [`append_columns`](SeriesSink::append_columns) is [`Appender::append_columns`], so that decoders
+/// such as `prometheus-ingest`'s `Rw2Decoder` can write to a [`MemTable`] without building a batch.
 ///
-/// [`reserve`](SeriesSink::reserve) is [`Appender::reserve`]. A series is only registered once
-/// there is room for its samples, so a decoder that reserves first registers none when the request
-/// does not fit. Series stay registered if a later one fails, as with [`MemTable::register`].
-/// Labels that are already canonical are not copied.
+/// As with those methods, series stay registered if staging their samples fails afterwards.
 impl SeriesSink for Appender<'_> {
+    type SeriesRef = SeriesRef;
     type Error = Error;
 
-    fn reserve(&mut self, samples: usize) -> Result<()> {
-        Appender::reserve(self, samples)
-    }
-
-    fn write_series(
+    fn register<'a>(
         &mut self,
         name: &str,
-        labels: &[(&str, &str)],
-        samples: &[Sample],
+        labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<SeriesRef> {
+        self.table.register(name, labels)
+    }
+
+    fn append_columns(
+        &mut self,
+        series: &[SeriesRef],
+        timestamps_ms: &[i64],
+        values: &[f64],
     ) -> Result<()> {
-        // Allocate first, so that samples that do not fit register no series.
-        let segments = self.allocate(samples.len())?;
-        // This reference needs no check: while this appender runs, the slot is not freed.
-        let series = self.table.register_slice(name, labels)?.index;
-        let mut segments = segments.into_iter();
-        for &sample in samples {
-            self.last_with_room(&mut segments).push(series, sample);
-        }
-        self.spare.extend(segments);
-        Ok(())
+        Appender::append_columns(self, series, timestamps_ms, values)
     }
 }
 
@@ -1220,98 +1182,24 @@ mod tests {
     }
 
     #[test]
-    fn reserved_samples_always_fit_and_are_returned() {
-        let table = table(Limits {
-            max_sample_bytes: 3 * SEGMENT_BYTES,
-            max_table_samples: 4 * SEGMENT_LEN,
-            ..LIMITS
-        });
-        let up = table.register("up", []).unwrap();
-        let mut appender = table.appender();
-        appender.append(up, Sample::new(0, 1.0)).unwrap();
-        // The staged segment still has room for all but one.
-        appender.reserve(SEGMENT_LEN).unwrap();
-        assert_eq!(table.sample_bytes(), 2 * SEGMENT_BYTES);
-        appender.reserve(SEGMENT_LEN).unwrap();
-        assert_eq!(table.sample_bytes(), 2 * SEGMENT_BYTES);
-        assert!(matches!(
-            appender.reserve(3 * SEGMENT_LEN),
-            Err(Error::SamplesFull)
-        ));
-        assert!(matches!(
-            appender.reserve(4 * SEGMENT_LEN),
-            Err(Error::AppenderFull)
-        ));
-        assert_eq!(table.sample_bytes(), 2 * SEGMENT_BYTES);
-
-        // Someone else cannot take what is reserved.
-        let mut other = table.appender();
-        other.append(up, Sample::new(0, 2.0)).unwrap();
-        assert!(matches!(
-            other.append_columns(&[up; SEGMENT_LEN], &[1; SEGMENT_LEN], &[2.0; SEGMENT_LEN]),
-            Err(Error::SamplesFull)
-        ));
-        drop(other);
-
-        let n = SEGMENT_LEN as i64;
-        for ts in 1..=n {
-            appender.append(up, Sample::new(ts, 1.0)).unwrap();
-        }
-        appender.commit();
-        assert_eq!(table.sample_bytes(), 2 * SEGMENT_BYTES);
-        let expected: Vec<_> = (0..=n).map(|ts| (ts, 1.0)).collect();
-        assert_eq!(flush_all(&table), [[row("up", &expected)]]);
-        assert_eq!(table.sample_bytes(), 0);
-
-        let mut appender = table.appender();
-        appender.reserve(2 * SEGMENT_LEN).unwrap();
-        assert_eq!(table.sample_bytes(), 2 * SEGMENT_BYTES);
-        appender.rollback();
-        assert_eq!(table.sample_bytes(), 0);
-    }
-
-    #[test]
     fn appenders_are_series_sinks() {
-        let table = table(Limits {
-            max_sample_bytes: 2 * SEGMENT_BYTES,
-            ..LIMITS
-        });
-        let samples: Vec<_> = (0..SEGMENT_LEN as i64 + 1)
-            .map(|ts| Sample::new(ts, 1.0))
-            .collect();
+        let table = table(LIMITS);
         let mut appender = table.appender();
-        SeriesSink::reserve(&mut appender, samples.len() + 1).unwrap();
-        appender
-            .write_series("up", &[("job", "api"), ("instance", "a")], &samples)
+        let a =
+            SeriesSink::register(&mut appender, "up", [("job", "api"), ("instance", "a")]).unwrap();
+        let b =
+            SeriesSink::register(&mut appender, "up", [("instance", "a"), ("job", "api")]).unwrap();
+        assert_eq!(a, b);
+        SeriesSink::append_columns(&mut appender, &[a, b, a], &[2, 1, 1], &[2.0, 1.0, 1.5])
             .unwrap();
-        appender
-            .write_series(
-                "up",
-                &[("instance", "a"), ("job", "api")],
-                &[Sample::new(0, 2.0)],
-            )
-            .unwrap();
-        assert_eq!(appender.len(), samples.len() + 1);
-        let series_bytes = table.series_bytes();
+        let stale = SeriesRef { state: 2, ..a };
         assert!(matches!(
-            appender.write_series("up", &[], &samples),
-            Err(Error::SamplesFull)
-        ));
-        assert_eq!(table.series_bytes(), series_bytes, "registered a series");
-        assert!(matches!(
-            appender.write_series("", &[], &samples[..1]),
-            Err(Error::EmptyMetricName)
+            SeriesSink::append_columns(&mut appender, &[stale], &[3], &[3.0]),
+            Err(Error::UnknownSeries)
         ));
         appender.commit();
-
-        // Both entries are one series, and the later one wins.
-        let mut expected: Vec<_> = samples.iter().map(|s| (s.timestamp_ms, s.value)).collect();
-        expected[0].1 = 2.0;
-        assert_eq!(flush_all(&table), [[row("up", &expected)]]);
-        let up = table
-            .register("up", [("instance", "a"), ("job", "api")])
-            .unwrap();
-        assert_eq!(up.index, 0);
+        // The later of two samples with the same timestamp wins.
+        assert_eq!(flush_all(&table), [[row("up", &[(1, 1.5), (2, 2.0)])]]);
     }
 
     #[test]

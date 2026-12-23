@@ -13,7 +13,9 @@
 
 //! Direct-to-Arrow decoder for Prometheus Remote Write `2.0-rc.7` (`io.prometheus.write.v2.Request`).
 
-use prometheus_schema::{COL_NAME, ChunkBatchBuilder, PromBatch, Sample, SchemaConfig, SeriesSink};
+use prometheus_schema::{
+    COL_NAME, ChunkBatchBuilder, PromBatch, Sample, SchemaConfig, SeriesSink, sort_keep_last,
+};
 
 use crate::decompress::{
     Compression, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, Decompressor,
@@ -249,6 +251,9 @@ struct Rw2Scratch {
     label_pairs: Vec<(u32, u32)>,
     /// Samples of all decoded series, each series sorted by unique timestamp.
     samples: Vec<Sample>,
+    /// `samples` as columns, for [`SeriesSink::append_columns`].
+    timestamps: Vec<i64>,
+    values: Vec<f64>,
     series: Vec<DecodedSeries>,
 }
 
@@ -276,10 +281,9 @@ impl Rw2Scratch {
         if self.label_pairs.capacity() > MAX_RETAINED_LABEL_PAIRS {
             self.label_pairs.shrink_to(MAX_RETAINED_LABEL_PAIRS);
         }
-        self.samples.clear();
-        if self.samples.capacity() > MAX_RETAINED_SAMPLES {
-            self.samples.shrink_to(MAX_RETAINED_SAMPLES);
-        }
+        trim(&mut self.samples, MAX_RETAINED_SAMPLES);
+        trim(&mut self.timestamps, MAX_RETAINED_SAMPLES);
+        trim(&mut self.values, MAX_RETAINED_SAMPLES);
         self.series.clear();
         if self.series.capacity() > MAX_RETAINED_SERIES {
             self.series.shrink_to(MAX_RETAINED_SERIES);
@@ -297,6 +301,8 @@ impl Rw2Scratch {
         self.ts_spans.clear();
         self.label_pairs.clear();
         self.samples.clear();
+        self.timestamps.clear();
+        self.values.clear();
         self.series.clear();
         wire::scan_request(raw, &mut self.symbols, &mut self.ts_spans)?;
 
@@ -375,7 +381,7 @@ impl Rw2Scratch {
             }
 
             // Last write wins on equal timestamps within each entry, like `ChunkBatchBuilder`.
-            sort_keep_last(&mut self.samples, samples_start);
+            sort_keep_last(&mut self.samples, samples_start, |s| s.timestamp_ms);
             stats.written_samples += (self.samples.len() - samples_start) as u64;
             self.series.push(DecodedSeries {
                 name_sym,
@@ -383,28 +389,43 @@ impl Rw2Scratch {
                 samples_end: self.samples.len(),
             });
         }
+        self.timestamps
+            .extend(self.samples.iter().map(|s| s.timestamp_ms));
+        self.values.extend(self.samples.iter().map(|s| s.value));
         Ok(stats)
+    }
+
+    /// Calls `f` with the name, labels, and samples of each decoded series, in request order.
+    fn for_each_series<'s, E>(
+        &'s self,
+        mut f: impl FnMut(
+            &'s str,
+            &mut dyn Iterator<Item = (&'s str, &'s str)>,
+            &'s [Sample],
+        ) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (mut labels_start, mut samples_start) = (0, 0);
+        for series in &self.series {
+            let mut labels = self.label_pairs[labels_start..series.labels_end]
+                .iter()
+                .map(|&(k, v)| (self.symbols.get(k as usize), self.symbols.get(v as usize)));
+            f(
+                self.symbols.get(series.name_sym as usize),
+                &mut labels,
+                &self.samples[samples_start..series.samples_end],
+            )?;
+            (labels_start, samples_start) = (series.labels_end, series.samples_end);
+        }
+        Ok(())
     }
 }
 
-/// Sorts `samples[start..]` by timestamp and keeps the last of each timestamp.
-fn sort_keep_last(samples: &mut Vec<Sample>, start: usize) {
-    let tail = &mut samples[start..];
-    if tail.is_sorted_by(|a, b| a.timestamp_ms < b.timestamp_ms) {
-        return;
+/// Clears a scratch `Vec` and shrinks it to at most `max` elements.
+fn trim<T>(buf: &mut Vec<T>, max: usize) {
+    buf.clear();
+    if buf.capacity() > max {
+        buf.shrink_to(max);
     }
-    // Stable, so that equal timestamps keep the order they came in.
-    tail.sort_by_key(|s| s.timestamp_ms);
-    let mut kept = 0;
-    for read in 0..tail.len() {
-        if kept > 0 && tail[kept - 1].timestamp_ms == tail[read].timestamp_ms {
-            tail[kept - 1] = tail[read];
-        } else {
-            tail[kept] = tail[read];
-            kept += 1;
-        }
-    }
-    samples.truncate(start + kept);
 }
 
 /// A validated Remote Write 2.0 request, ready to be written to a [`SeriesSink`].
@@ -426,43 +447,29 @@ impl Rw2Decoded<'_> {
         self.stats
     }
 
-    /// Writes every `TimeSeries` entry with samples to `sink`, in request order.
+    /// Registers the series of every `TimeSeries` entry with samples in `sink`, then stages all
+    /// samples with one [`SeriesSink::append_columns`] call, in request order.
     ///
-    /// Calls [`SeriesSink::reserve`] first with the total number of samples. Labels have HA
-    /// replica labels and empty values stripped, and the samples of each entry are sorted by
-    /// timestamp with the last one of equal timestamps kept. Entries that resolve to the same
-    /// label set are written separately, like the rows of [`to_batch`](Self::to_batch).
-    pub fn write_to<S: SeriesSink + ?Sized>(&self, sink: &mut S) -> Result<(), S::Error> {
+    /// Labels have HA replica labels and empty values stripped, and the samples of each entry are
+    /// sorted by timestamp with the last one of equal timestamps kept. Entries that resolve to the
+    /// same label set get the same reference, so the later entry wins on equal timestamps.
+    pub fn write_to<S: SeriesSink>(&self, sink: &mut S) -> Result<(), S::Error> {
         let scratch = &*self.scratch;
-        sink.reserve(scratch.samples.len())?;
-        let mut labels: Vec<(&str, &str)> = Vec::new();
-        let (mut labels_start, mut samples_start) = (0, 0);
-        for series in &scratch.series {
-            labels.clear();
-            labels.extend(
-                scratch.label_pairs[labels_start..series.labels_end]
-                    .iter()
-                    .map(|&(k, v)| {
-                        (
-                            scratch.symbols.get(k as usize),
-                            scratch.symbols.get(v as usize),
-                        )
-                    }),
-            );
-            sink.write_series(
-                scratch.symbols.get(series.name_sym as usize),
-                &labels,
-                &scratch.samples[samples_start..series.samples_end],
-            )?;
-            (labels_start, samples_start) = (series.labels_end, series.samples_end);
-        }
-        Ok(())
+        let mut refs = Vec::with_capacity(scratch.samples.len());
+        scratch.for_each_series(|name, labels, samples| {
+            let series = sink.register(name, labels)?;
+            refs.extend(std::iter::repeat_n(series, samples.len()));
+            Ok(())
+        })?;
+        sink.append_columns(&refs, &scratch.timestamps, &scratch.values)
     }
 
     /// Builds the canonical [`PromBatch`] of the request.
     pub fn to_batch(&self) -> Result<PromBatch, IngestError> {
         let mut builder = ChunkBatchBuilder::new(self.schema.clone());
-        self.write_to(&mut builder)?;
+        self.scratch.for_each_series(|name, labels, samples| {
+            builder.push_series(name, labels, samples.iter().copied())
+        })?;
         Ok(builder.finish()?)
     }
 }

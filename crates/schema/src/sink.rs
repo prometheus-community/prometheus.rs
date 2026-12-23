@@ -13,48 +13,34 @@
 
 //! [`SeriesSink`]: where decoders write series and their samples.
 
-use crate::{ChunkBatchBuilder, Error, Sample};
-
-/// Takes decoded series and their samples, one series at a time.
+/// Takes decoded series and samples, so that a decoder can write to an in-memory table without
+/// building a [`PromBatch`](crate::PromBatch) in between.
 ///
-/// Decoders write to a sink instead of building a [`PromBatch`](crate::PromBatch), so that a
-/// consumer such as an in-memory table can take samples without the batch in between.
-/// [`ChunkBatchBuilder`] is a sink too, for callers that do want the batch.
+/// It has the shape of `prometheus-storage`'s write API: a decoder registers each series once and
+/// gets a reference back, then stages samples as columns of references, timestamps, and values.
 pub trait SeriesSink {
+    /// Cheap handle to a registered series.
+    type SeriesRef: Copy;
     /// Error returned by the sink.
     type Error;
 
-    /// Called once before the first [`write_series`](Self::write_series) with the number of
-    /// samples that follow, so that a sink can reject them all before taking any.
-    fn reserve(&mut self, samples: usize) -> Result<(), Self::Error> {
-        let _ = samples;
-        Ok(())
-    }
-
-    /// Takes one series and its samples.
+    /// Returns the reference for a series, adding it if necessary.
     ///
-    /// `name` is not empty, and `labels` does not contain `__name__`. Label keys are unique and
-    /// their values are not empty, but the labels may come in any order. `samples` is not empty.
-    ///
-    /// The same label set can come more than once, for example from repeated entries of a Remote
-    /// Write request. Then its later samples win on equal timestamps.
-    fn write_series(
+    /// `name` is not empty, and `labels` does not contain `__name__`. Labels may come in any order.
+    fn register<'a>(
         &mut self,
         name: &str,
-        labels: &[(&str, &str)],
-        samples: &[Sample],
+        labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self::SeriesRef, Self::Error>;
+
+    /// Stages columns of samples, where `series[i]` has `values[i]` at `timestamps_ms[i]`.
+    ///
+    /// The columns have equal lengths. When a series has several samples with the same timestamp,
+    /// the later one wins.
+    fn append_columns(
+        &mut self,
+        series: &[Self::SeriesRef],
+        timestamps_ms: &[i64],
+        values: &[f64],
     ) -> Result<(), Self::Error>;
-}
-
-impl SeriesSink for ChunkBatchBuilder {
-    type Error = Error;
-
-    fn write_series(
-        &mut self,
-        name: &str,
-        labels: &[(&str, &str)],
-        samples: &[Sample],
-    ) -> Result<(), Error> {
-        self.push_series(name, labels.iter().copied(), samples.iter().copied())
-    }
 }

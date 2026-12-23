@@ -157,7 +157,7 @@ fn replicas_duplicates_and_stale_markers_build_the_same_batch() {
 }
 
 #[test]
-fn requests_that_do_not_fit_register_no_series() {
+fn requests_that_do_not_fit_stage_no_samples() {
     let symbols = ["", "__name__", "up", "job", "api"];
     let samples: Vec<_> = (0..2_000).map(|ts| (ts, 1.0)).collect();
     let request = request(&symbols, &[(&[1, 2, 3, 4], &samples)]);
@@ -172,7 +172,10 @@ fn requests_that_do_not_fit_register_no_series() {
         decoded.write_to(&mut appender),
         Err(Error::SamplesFull)
     ));
-    assert_eq!(table.series_bytes(), 0);
+    assert!(appender.is_empty());
+    assert_eq!(table.sample_bytes(), 0);
+    // As with `MemTable::register` and `Appender::append_columns`, the series stays registered.
+    assert_ne!(table.series_bytes(), 0);
 }
 
 /// Returns the values of the only row of `built`.
