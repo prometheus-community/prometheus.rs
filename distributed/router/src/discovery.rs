@@ -121,20 +121,33 @@ impl PeerDiscovery for DnsDiscovery {
     }
 }
 
-async fn resolve_dns_peers(host_port: &str) -> std::io::Result<Vec<Peer>> {
-    let addrs = tokio::net::lookup_host(host_port).await?;
+fn peers_from_socket_addrs(addrs: impl IntoIterator<Item = std::net::SocketAddr>) -> Vec<Peer> {
     let mut peers: Vec<Peer> = addrs
-        .map(|addr| {
+        .into_iter()
+        .filter_map(|addr| {
             let endpoint = match addr {
                 std::net::SocketAddr::V4(v4) => format!("http://{v4}"),
-                std::net::SocketAddr::V6(v6) => format!("http://{v6}"),
+                // Format from `ip()` and `port()` so link-local IPv6 scope IDs (e.g.
+                // `[fe80::1%eth0]:9095`) do not produce invalid HTTP URIs.
+                std::net::SocketAddr::V6(v6) => format!("http://[{}]:{}", v6.ip(), v6.port()),
             };
-            Peer::new(addr.ip().to_string(), endpoint)
+            if let Err(err) = crate::validate_ingester_endpoint(&endpoint) {
+                eprintln!(
+                    "prom-router dns discovery skipping invalid endpoint {endpoint:?}: {err}"
+                );
+                return None;
+            }
+            Some(Peer::new(addr.ip().to_string(), endpoint))
         })
         .collect();
     peers.sort();
     peers.dedup();
-    Ok(peers)
+    peers
+}
+
+async fn resolve_dns_peers(host_port: &str) -> std::io::Result<Vec<Peer>> {
+    let addrs = tokio::net::lookup_host(host_port).await?;
+    Ok(peers_from_socket_addrs(addrs))
 }
 
 #[cfg(test)]
@@ -155,6 +168,40 @@ mod tests {
         disc.update(vec![Peer::from_endpoint("http://c:9095")]);
         assert_eq!(disc.peers().len(), 1);
         assert_eq!(disc.peers()[0].id, "http://c:9095");
+    }
+
+    #[test]
+    fn peers_from_socket_addrs_strips_ipv6_scope_id_and_validates_endpoints() {
+        let addrs = [
+            std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                9095,
+                0,
+                4,
+            )),
+            std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                std::net::Ipv6Addr::LOCALHOST,
+                9095,
+                0,
+                0,
+            )),
+            std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                std::net::Ipv4Addr::LOCALHOST,
+                9095,
+            )),
+        ];
+        let peers = peers_from_socket_addrs(addrs);
+        assert_eq!(
+            peers,
+            vec![
+                Peer::new("127.0.0.1", "http://127.0.0.1:9095"),
+                Peer::new("::1", "http://[::1]:9095"),
+                Peer::new("fe80::1", "http://[fe80::1]:9095"),
+            ]
+        );
+        for peer in &peers {
+            crate::validate_ingester_endpoint(&peer.endpoint).unwrap();
+        }
     }
 
     #[tokio::test]
