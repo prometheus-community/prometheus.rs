@@ -120,7 +120,7 @@ async fn run_concurrent_register_l0_suite(store: Arc<dyn ObjectStore>) {
     versions.sort_unstable();
     assert_eq!(versions, (1..=writers as u64).collect::<Vec<_>>());
 
-    // Fresh reader reloads from checkpoint (version 10) and tails commits 11..12.
+    // Fresh reader replays all committed L0 registrations.
     let reader = ObjectStoreCatalog::new(store, fast_config(5)).unwrap();
     assert_eq!(reader.refresh().await.unwrap(), writers as u64);
     let all = reader
@@ -157,6 +157,9 @@ async fn run_checkpoint_and_incremental_tail_suite(store: Arc<dyn ObjectStore>) 
             )])
             .await
             .unwrap();
+        if i == 4 {
+            assert_eq!(writer.write_checkpoint().await.unwrap(), 4);
+        }
     }
 
     // Delete commits 1..=4 so a cold reader MUST load checkpoint 4 and only tail commits 5..=6.
@@ -389,6 +392,9 @@ async fn checkpoint_reload_with_encoded_prefix() {
             )])
             .await
             .unwrap();
+        if i == 4 {
+            assert_eq!(writer.write_checkpoint().await.unwrap(), 4);
+        }
     }
     for v in 1..=4u64 {
         let p = ObjectPath::from(format!("team~a/catalog/commits/{v:020}.commit.json"));
@@ -519,6 +525,7 @@ struct Faults {
 struct FaultStore {
     inner: Arc<dyn ObjectStore>,
     faults: Mutex<Faults>,
+    commit_get_calls: AtomicU64,
 }
 
 impl FaultStore {
@@ -526,6 +533,7 @@ impl FaultStore {
         Self {
             inner,
             faults: Mutex::new(faults),
+            commit_get_calls: AtomicU64::new(0),
         }
     }
 
@@ -603,6 +611,9 @@ impl ObjectStore for FaultStore {
         location: &ObjectPath,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        if location.as_ref().ends_with(".commit.json") {
+            self.commit_get_calls.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -793,6 +804,9 @@ async fn sync_reloads_newer_checkpoint_when_commits_pruned() {
             )])
             .await
             .unwrap();
+        if i == 4 {
+            assert_eq!(writer.write_checkpoint().await.unwrap(), 4);
+        }
     }
     for v in 2..=4u64 {
         let p = ObjectPath::from(format!("v1/catalog/commits/{v:020}.commit.json"));
@@ -823,10 +837,137 @@ async fn automatic_checkpoint_failure_is_counted_without_failing_commit() {
     let cat = ObjectStoreCatalog::new(store, fast_config(1)).unwrap();
 
     assert_eq!(cat.checkpoint_failures(), 0);
-    let version = cat
+    let v1 = cat
         .register_l0(vec![descriptor("f1", "t1", 0, 100, 200, &["up"])])
         .await
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(v1, 1);
+    assert_eq!(cat.checkpoint_failures(), 0);
+
+    let v2 = cat
+        .commit_compaction(CompactionCommit {
+            expected_active_inputs: vec!["f1".to_owned()],
+            new_outputs: vec![descriptor("l1", "t1", 1, 100, 200, &["up"])],
+            retired_at_ms: 5_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(v2, 2);
     assert_eq!(cat.checkpoint_failures(), 1);
+}
+
+#[tokio::test]
+async fn register_l0_skips_checkpoints_and_compaction_checkpoints_on_version_delta() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let ingester_store = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let ingester = ObjectStoreCatalog::new(
+        Arc::clone(&ingester_store) as Arc<dyn ObjectStore>,
+        fast_config(4),
+    )
+    .unwrap();
+    let compactor_a = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(4)).unwrap();
+    let compactor_b = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(4)).unwrap();
+
+    // Warm compactor_b before any checkpoint exists so its local `last_checkpoint_version` stays 0.
+    ingester
+        .register_l0(vec![descriptor("f1", "t1", 0, 100, 150, &["up"])])
+        .await
+        .unwrap();
+    assert_eq!(compactor_b.refresh().await.unwrap(), 1);
+
+    // Commits 2..=4 reach the interval of 4, yet `register_l0` stays blind-append with zero commit
+    // GETs and writes no checkpoint.
+    for i in 2..=4u64 {
+        ingester
+            .register_l0(vec![descriptor(
+                &format!("f{i}"),
+                "t1",
+                0,
+                (i as i64) * 100,
+                (i as i64) * 100 + 50,
+                &["up"],
+            )])
+            .await
+            .unwrap();
+    }
+    assert_eq!(ingester_store.commit_get_calls.load(Ordering::Relaxed), 0);
+    assert!(
+        inner
+            .get(&ObjectPath::from("v1/catalog/_last_checkpoint"))
+            .await
+            .is_err()
+    );
+
+    // Compaction lands at version 5 (not a multiple of 4, but 5 - 0 >= 4) and writes checkpoint 5.
+    let v5 = compactor_a
+        .commit_compaction(CompactionCommit {
+            expected_active_inputs: vec!["f1".to_owned(), "f2".to_owned()],
+            new_outputs: vec![descriptor("l1-a", "t1", 1, 100, 250, &["up"])],
+            retired_at_ms: 5_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(v5, 5);
+    assert!(
+        inner
+            .get(&ObjectPath::from(
+                "v1/catalog/checkpoints/00000000000000000005.checkpoint.json"
+            ))
+            .await
+            .is_ok()
+    );
+
+    // Warm compactor_b commits version 6 (6 - 5 < 4): re-reading `_last_checkpoint` suppresses a
+    // duplicate checkpoint at version 6.
+    let v6 = compactor_b
+        .commit_compaction(CompactionCommit {
+            expected_active_inputs: vec!["f3".to_owned()],
+            new_outputs: vec![descriptor("l1-b", "t1", 1, 300, 350, &["up"])],
+            retired_at_ms: 6_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(v6, 6);
+    assert!(
+        inner
+            .get(&ObjectPath::from(
+                "v1/catalog/checkpoints/00000000000000000006.checkpoint.json"
+            ))
+            .await
+            .is_err()
+    );
+
+    // Two more L0 registrations (versions 7, 8) plus a compaction at version 9 (9 - 5 >= 4, again
+    // not a multiple of 4) triggers checkpoint 9.
+    for i in 5..=6u64 {
+        ingester
+            .register_l0(vec![descriptor(
+                &format!("f{i}"),
+                "t1",
+                0,
+                (i as i64) * 100,
+                (i as i64) * 100 + 50,
+                &["up"],
+            )])
+            .await
+            .unwrap();
+    }
+    let v9 = compactor_b
+        .commit_compaction(CompactionCommit {
+            expected_active_inputs: vec!["f4".to_owned()],
+            new_outputs: vec![descriptor("l1-c", "t1", 1, 400, 450, &["up"])],
+            retired_at_ms: 9_000,
+        })
+        .await
+        .unwrap();
+    assert_eq!(v9, 9);
+    assert!(
+        inner
+            .get(&ObjectPath::from(
+                "v1/catalog/checkpoints/00000000000000000009.checkpoint.json"
+            ))
+            .await
+            .is_ok()
+    );
+    assert_eq!(ingester_store.commit_get_calls.load(Ordering::Relaxed), 0);
 }
