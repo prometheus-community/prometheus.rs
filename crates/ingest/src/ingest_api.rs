@@ -1667,6 +1667,67 @@ mod tests {
         huge_server.abort();
     }
 
+    #[tokio::test]
+    async fn single_stream_multiple_batches_reset_per_batch_byte_accounting() {
+        let cfg = SchemaConfig::default();
+        let batch1 = sample_prom_batch(&cfg, 2);
+        let batch2 = sample_prom_batch(&cfg, 3);
+        let frames1 = encode_ingest_flight_data("tenant-a", &batch1).unwrap();
+        let frames2 = encode_ingest_flight_data("tenant-a", &batch2).unwrap();
+
+        let frame_bytes = |f: &FlightData| f.data_header.len() + f.data_body.len();
+        let first_batch_bytes = frame_bytes(&frames1[0]) + frame_bytes(&frames1[1]);
+        let second_batch_bytes = frame_bytes(&frames2[1]);
+        let limit = first_batch_bytes.max(second_batch_bytes);
+        assert!(
+            first_batch_bytes + second_batch_bytes > limit,
+            "combined stream bytes must exceed per-batch limit so removing buffered_bytes reset fails"
+        );
+
+        let stream_frames = vec![frames1[0].clone(), frames1[1].clone(), frames2[1].clone()];
+
+        // Pure decoder path: both batches decode under the per-batch limit.
+        let decoded = decode_ingest_flight_data(&stream_frames, limit).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].tenant_id, "tenant-a");
+        assert_eq!(decoded[0].sample_count, 20);
+        assert_eq!(decoded[0].batch, batch1);
+        assert_eq!(decoded[1].tenant_id, "tenant-a");
+        assert_eq!(decoded[1].sample_count, 30);
+        assert_eq!(decoded[1].batch, batch2);
+
+        // Live Flight `do_put` path: both batches are ingested and acknowledged in order.
+        let sink = Arc::new(RecordingSink::new());
+        let service = IngestFlightService::new(Arc::clone(&sink))
+            .with_max_batch_bytes(limit)
+            .unwrap();
+        let (addr, server) = spawn_ingest_server(service).await;
+        let mut client = connect_ingest_client(format!("http://{addr}"))
+            .await
+            .unwrap();
+        let mut acks = client
+            .do_put(Request::new(futures_util::stream::iter(stream_frames)))
+            .await
+            .unwrap()
+            .into_inner();
+        let ack1 = acks.message().await.unwrap().expect("first batch ack");
+        let ack2 = acks.message().await.unwrap().expect("second batch ack");
+        assert!(acks.message().await.unwrap().is_none());
+        assert_eq!(
+            u64::from_le_bytes(ack1.app_metadata.as_ref().try_into().unwrap()),
+            20
+        );
+        assert_eq!(
+            u64::from_le_bytes(ack2.app_metadata.as_ref().try_into().unwrap()),
+            30
+        );
+        let recorded = sink.batches.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].batch, batch1);
+        assert_eq!(recorded[1].batch, batch2);
+        server.abort();
+    }
+
     enum MockDoPut {
         StaticAcks(Vec<Vec<u8>>),
         NeverReturn,
