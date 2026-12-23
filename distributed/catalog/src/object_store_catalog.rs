@@ -122,15 +122,52 @@ struct CommitLogEntry {
     retire: Vec<RetiredFile>,
 }
 
+mod arc_btreemap {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use serde::ser::SerializeMap;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S, T>(
+        map: &BTreeMap<String, Arc<T>>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        let mut s = serializer.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            s.serialize_entry(k, v.as_ref())?;
+        }
+        s.end()
+    }
+
+    pub(super) fn deserialize<'de, D, T>(
+        deserializer: D,
+    ) -> std::result::Result<BTreeMap<String, Arc<T>>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        let raw = BTreeMap::<String, T>::deserialize(deserializer)?;
+        Ok(raw.into_iter().map(|(k, v)| (k, Arc::new(v))).collect())
+    }
+}
+
 /// On-disk JSON representation of a compacted catalog checkpoint at `version`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CatalogSnapshot {
     pub(crate) format_version: u32,
     pub(crate) version: u64,
-    /// Active files keyed by `file_id` for O(log N) lookup and deterministic serialization.
-    pub(crate) active: BTreeMap<String, FileDescriptor>,
+    /// Active files keyed by `file_id` for O(log N) lookup, shallow snapshot clones, and
+    /// deterministic serialization.
+    #[serde(with = "arc_btreemap")]
+    pub(crate) active: BTreeMap<String, Arc<FileDescriptor>>,
     /// Retired tombstones keyed by `file_id` for asynchronous garbage collection.
-    pub(crate) retired: BTreeMap<String, RetiredFile>,
+    #[serde(with = "arc_btreemap")]
+    pub(crate) retired: BTreeMap<String, Arc<RetiredFile>>,
 }
 
 impl Default for CatalogSnapshot {
@@ -190,7 +227,8 @@ impl CatalogSnapshot {
         }
         for retired in entry.retire {
             self.active.remove(&retired.file_id);
-            self.retired.insert(retired.file_id.clone(), retired);
+            self.retired
+                .insert(retired.file_id.clone(), Arc::new(retired));
         }
         for file in entry.add {
             // File IDs are immutable and unique; keep the first active descriptor and skip late
@@ -199,7 +237,7 @@ impl CatalogSnapshot {
             if self.retired.contains_key(&file.file_id) || self.active.contains_key(&file.file_id) {
                 continue;
             }
-            self.active.insert(file.file_id.clone(), file);
+            self.active.insert(file.file_id.clone(), Arc::new(file));
         }
         self.version = entry.version;
     }
@@ -227,7 +265,7 @@ impl CatalogSnapshot {
                 }
                 true
             })
-            .cloned()
+            .map(|f| (**f).clone())
             .collect();
         matched.sort_by(|a, b| {
             a.min_ts
@@ -238,7 +276,7 @@ impl CatalogSnapshot {
     }
 
     pub(crate) fn retired_files(&self) -> Vec<RetiredFile> {
-        self.retired.values().cloned().collect()
+        self.retired.values().map(|r| (**r).clone()).collect()
     }
 }
 
@@ -905,7 +943,9 @@ fn compaction_already_landed(snap: &CatalogSnapshot, commit: &CompactionCommit) 
         return false;
     }
     commit.new_outputs.iter().all(|o| {
-        snap.active.get(&o.file_id).is_some_and(|cur| cur == o)
+        snap.active
+            .get(&o.file_id)
+            .is_some_and(|cur| cur.as_ref() == o)
             || snap
                 .retired
                 .get(&o.file_id)

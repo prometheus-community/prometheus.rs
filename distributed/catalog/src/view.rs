@@ -58,7 +58,12 @@ impl CatalogObservation {
     #[must_use]
     pub fn added_since(&self, previous: Option<&Self>) -> Vec<FileDescriptor> {
         let Some(prev) = previous else {
-            return self.snapshot.active.values().cloned().collect();
+            return self
+                .snapshot
+                .active
+                .values()
+                .map(|file| (**file).clone())
+                .collect();
         };
         if prev.snapshot.version == self.snapshot.version {
             return Vec::new();
@@ -67,7 +72,7 @@ impl CatalogObservation {
             .active
             .iter()
             .filter(|(id, _)| !prev.snapshot.active.contains_key(*id))
-            .map(|(_, file)| file.clone())
+            .map(|(_, file)| (**file).clone())
             .collect()
     }
 
