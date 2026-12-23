@@ -99,9 +99,19 @@ pub async fn run_ingester_cut(
 
 /// Prints problems and returns whether the cut succeeded.
 fn report(result: Result<CutReport>) -> bool {
-    let ok = result.is_ok();
-    if let Err(e) = result {
-        eprintln!("error: cutting local parts: {e}");
+    match result {
+        Ok(cut) => {
+            if cut.dropped_samples > 0 {
+                eprintln!(
+                    "error: dropped {} acknowledged samples whose table could not be built into a part",
+                    cut.dropped_samples
+                );
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!("error: cutting local parts: {e}");
+            false
+        }
     }
-    ok
 }

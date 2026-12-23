@@ -87,9 +87,9 @@ impl LocalParts {
     ///
     /// Fails with [`Error::DataDirLocked`] while another ingester has `data_dir` open.
     ///
-    /// Removes temporary files of writes that a crash interrupted. Fails with
-    /// [`Error::UnexpectedFile`] on files and directories that are neither parts nor hidden, so that
-    /// a mistyped data directory is not silently filled.
+    /// Removes temporary files of writes that a crash interrupted. Files and directories that are
+    /// neither parts nor hidden are left alone, ignored, and reported on stderr, so that a stray
+    /// file does not keep the ingester from starting while its parts wait on disk.
     pub(crate) fn open(data_dir: &Path) -> Result<Self> {
         let dir = data_dir.join(PARTS_DIR);
         create_dir_synced(data_dir)?;
@@ -216,13 +216,24 @@ impl LocalParts {
 
     /// Lists the parts. Entries that disappear while scanning, because a part was removed at the
     /// same time, are skipped.
-    fn scan(&self, remove_tmp: bool) -> Result<Vec<Part>> {
+    ///
+    /// When `opening`, temporary files are removed and ignored entries are reported.
+    fn scan(&self, opening: bool) -> Result<Vec<Part>> {
+        let ignore = |path: PathBuf| {
+            if opening {
+                eprintln!(
+                    "warning: ignoring {}, which is not a part; move it out of the data directory",
+                    path.display()
+                );
+            }
+        };
         let mut parts = Vec::new();
         for tenant in fs::read_dir(&self.dir)? {
             let tenant = tenant?;
             let name = tenant.file_name();
             let Some(name) = name.to_str() else {
-                return Err(Error::UnexpectedFile(tenant.path()));
+                ignore(tenant.path());
+                continue;
             };
             if name.starts_with('.') {
                 continue;
@@ -231,7 +242,8 @@ impl LocalParts {
                 continue;
             };
             if !file_type.is_dir() || validate_tenant_id(name).is_err() {
-                return Err(Error::UnexpectedFile(tenant.path()));
+                ignore(tenant.path());
+                continue;
             }
             let Some(files) = skip_not_found(fs::read_dir(tenant.path()))? else {
                 continue;
@@ -242,10 +254,11 @@ impl LocalParts {
                 let path = file.path();
                 let file_name = file.file_name();
                 let Some(file_name) = file_name.to_str() else {
-                    return Err(Error::UnexpectedFile(path));
+                    ignore(path);
+                    continue;
                 };
                 if file_name.starts_with(TMP_PREFIX) {
-                    if remove_tmp && skip_not_found(fs::remove_file(&path))?.is_some() {
+                    if opening && skip_not_found(fs::remove_file(&path))?.is_some() {
                         removed = true;
                     }
                     continue;
@@ -254,13 +267,15 @@ impl LocalParts {
                     continue;
                 }
                 let Some(seq) = parse_part_file_name(file_name) else {
-                    return Err(Error::UnexpectedFile(path));
+                    ignore(path);
+                    continue;
                 };
                 let Some(metadata) = skip_not_found(file.metadata())? else {
                     continue;
                 };
                 if !metadata.is_file() {
-                    return Err(Error::UnexpectedFile(path));
+                    ignore(path);
+                    continue;
                 }
                 parts.push(Part {
                     tenant_id: name.to_owned(),

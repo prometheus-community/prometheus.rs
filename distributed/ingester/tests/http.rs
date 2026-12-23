@@ -120,6 +120,9 @@ async fn write_maps_errors_to_remote_write_status_codes() {
     ingester.cut_parts().await.unwrap();
     let (status, _) = send(&app, write_request(None, RW2_CONTENT_TYPE, body())).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // Readiness fails too, so that the ingester stops getting writes it would reject.
+    let ready = Request::get("/-/ready").body(Body::empty()).unwrap();
+    assert_eq!(send(&app, ready).await.0, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]

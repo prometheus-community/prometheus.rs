@@ -101,6 +101,13 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
         let message = format!("samples have waited {age:?} to be written to local parts\n");
         return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
     }
+    if state.ingester.is_local_full() {
+        let message = format!(
+            "local parts take up {} bytes, the most allowed\n",
+            state.ingester.local_bytes()
+        );
+        return (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
+    }
     "Prometheus Ingester is Ready.\n".into_response()
 }
 

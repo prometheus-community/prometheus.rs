@@ -285,11 +285,7 @@ impl Ingester {
     /// full, or because the tenant's samples wait too long for a part, so that callers can reject a
     /// request before reading it.
     pub(crate) fn check_room(&self, tenant_id: &str) -> Result<()> {
-        let mut used = self.parts.bytes();
-        if used >= self.config.max_local_bytes {
-            used = self.recount_local_bytes(used);
-        }
-        if used >= self.config.max_local_bytes {
+        if let Some(used) = self.local_full() {
             return Err(Error::LocalPartsFull {
                 used,
                 limit: self.config.max_local_bytes,
@@ -345,6 +341,23 @@ impl Ingester {
     /// Returns the memory and decode slots of write requests.
     pub(crate) fn requests(&self) -> &Arc<RequestBudget> {
         &self.requests
+    }
+
+    /// Returns `true` while local parts take up [`IngesterConfig::max_local_bytes`], so that the
+    /// ingester rejects every write until parts are removed.
+    #[must_use]
+    pub fn is_local_full(&self) -> bool {
+        self.local_full().is_some()
+    }
+
+    /// Returns the bytes local parts take up if that is at least
+    /// [`IngesterConfig::max_local_bytes`], after a recount.
+    fn local_full(&self) -> Option<u64> {
+        let mut used = self.parts.bytes();
+        if used >= self.config.max_local_bytes {
+            used = self.recount_local_bytes(used);
+        }
+        (used >= self.config.max_local_bytes).then_some(used)
     }
 
     /// Recounts local parts from disk, at most once per [`RECOUNT_INTERVAL`] and never while a

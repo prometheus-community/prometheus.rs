@@ -138,7 +138,8 @@ pub enum Error {
     /// Another ingester, possibly in another process, has the data directory open.
     #[error("data directory is in use by another ingester: {0} is locked")]
     DataDirLocked(PathBuf),
-    /// A file in the data directory does not belong there.
+    /// A file in the data directory that the ingester relies on is not what it expects, such as a
+    /// corrupted sequence high-water mark.
     #[error("unexpected file in the data directory: {0}")]
     UnexpectedFile(PathBuf),
     /// Decoding a Remote Write request failed.

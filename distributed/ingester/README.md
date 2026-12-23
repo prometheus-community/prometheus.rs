@@ -26,11 +26,15 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
 - Part sequence numbers never repeat, even after parts are removed: `<storage.path>/next_seq`
   holds a high-water mark that is raised, durably, 1024 numbers at a time before they are used.
 - On restart, parts left on disk are found again and temporary files of interrupted writes are
-  removed. Parts are never replayed into memory.
+  removed. Other files under `parts/` are left alone and logged as warnings. Parts are never
+  replayed into memory.
 - Memory and local disk are bounded. `--ingester.max-memory-bytes` (default 1GiB) is the memory of
   the whole ingester: a quarter goes to requests being read and decoded, 32 bytes per table sample
   (128MiB) to each part being written, and the rest to samples and series, of which one tenant
-  gets half for samples and a quarter for series. Once three quarters of that are used, tenants
+  gets half for samples (`--ingester.tenant-samples-percent`) and a quarter for series
+  (`--ingester.tenant-series-percent`, at most 1GiB, so that a table's labels always fit in one
+  part). Series that get no samples for `--ingester.series-idle-timeout` (default 15m) are
+  evicted. Once three quarters of that are used, tenants
   that use more than an equal share are rejected with 429, so that the last quarter stays with
   smaller tenants. Requests are rejected before they are decoded once less than a 32nd of the
   memory of all tenants, or of the tenant's sample memory, is left. Full memory or full local
@@ -38,8 +42,8 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   tenant's series memory are rejected with 400, while the request's other series
   are written and counted in the `X-Prometheus-Remote-Write-*-Written` headers: retrying would not
   help until series go idle, and would stall the sender's queue. `--ingester.max-tenants`
-  (default 1000) bounds the number of tenants. While local parts are full,
-  they are recounted from disk every few seconds, so that parts deleted by hand free room. Tables
+  (default 1000) bounds the number of tenants. While local parts are full, `/-/ready` returns 503
+  and they are recounted from disk every few seconds, so that parts deleted by hand free room. Tables
   that fill up between ticks, or tenants at half their memory, are written right away instead of
   at the next tick. A request larger than one table returns 413.
 - Requests are admitted in steps, each of which can reject them before the next costs anything:
@@ -58,6 +62,8 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
 - Parts are compressed and written on a runtime of their own (`--ingester.cut-threads`, default a
   quarter of the cores), so that a cut never occupies the threads that accept connections, read
   request bodies, and answer `/-/ready`.
+- `--ingester.compression` picks how parts are compressed: `compact` (default, Pco for numbers
+  and Zstd for strings) or `default` (Vortex's adaptive compressor).
 - `--ingester.replica-label` drops HA replica labels, so that the samples of all replicas of a
   series land in one series and duplicate timestamps are kept once.
 - A lock file keeps two ingesters off one data directory.

@@ -19,9 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::error::ErrorKind;
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, Parser, ValueEnum};
 use prometheus_ingester::http::{self, AppState};
 use prometheus_ingester::{Ingester, IngesterConfig, run_ingester_cut};
+use prometheus_vortex::CompressionPreset;
 
 fn main() -> ExitCode {
     // Exits with status 2 on invalid flags, and 0 after `--help` or `--version`.
@@ -222,6 +223,38 @@ struct Flags {
         value_parser = parse_memory_bytes
     )]
     max_memory_bytes: usize,
+    /// Percent of the table memory that one tenant's samples may use.
+    #[arg(
+        long = "ingester.tenant-samples-percent",
+        value_name = "percent",
+        default_value = "50",
+        value_parser = clap::value_parser!(u8).range(1..=100)
+    )]
+    tenant_samples_percent: u8,
+    /// Percent of the table memory that one tenant's series may use, at most 1GiB.
+    #[arg(
+        long = "ingester.tenant-series-percent",
+        value_name = "percent",
+        default_value = "25",
+        value_parser = clap::value_parser!(u8).range(1..=100)
+    )]
+    tenant_series_percent: u8,
+    /// Evict series that got no samples for this long, so that their memory can be reused.
+    #[arg(
+        long = "ingester.series-idle-timeout",
+        value_name = "duration",
+        default_value = "15m",
+        value_parser = parse_duration
+    )]
+    series_idle_timeout: Duration,
+    /// Compression of parts: compact (Pco and Zstd) or default (Vortex's adaptive compressor).
+    #[arg(
+        long = "ingester.compression",
+        value_name = "preset",
+        value_enum,
+        default_value_t = Compression::Compact
+    )]
+    compression: Compression,
     /// Most tenants. Writes of further tenants are rejected with 429.
     #[arg(
         long = "ingester.max-tenants",
@@ -271,12 +304,30 @@ impl Flags {
         // Before splitting memory, which depends on it.
         config.max_concurrent_cuts = self.max_concurrent_cuts;
         config.set_memory_bytes(self.max_memory_bytes);
+        config.set_tenant_shares(
+            self.tenant_samples_percent.into(),
+            self.tenant_series_percent.into(),
+        );
+        config.limits.per_tenant.series_idle_timeout = self.series_idle_timeout;
+        config.preset = match self.compression {
+            Compression::Compact => CompressionPreset::Compact,
+            Compression::Default => CompressionPreset::Default,
+        };
         config.default_tenant_id.clone_from(&self.default_tenant_id);
         if let Some(threads) = self.cut_threads {
             config.cut_threads = threads;
         }
         Ok(config)
     }
+}
+
+/// Values of `--ingester.compression`, see [`CompressionPreset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Compression {
+    /// Pco for numbers and Zstd for strings.
+    Compact,
+    /// Vortex's adaptive compressor.
+    Default,
 }
 
 fn parse_duration(value: &str) -> Result<Duration, String> {
@@ -365,6 +416,11 @@ mod tests {
         assert_eq!(config.max_concurrent_cuts, want.max_concurrent_cuts);
         assert_eq!(config.limits.max_tenants, want.limits.max_tenants);
         assert_eq!(config.unflushed_age_limit(), want.unflushed_age_limit());
+        assert_eq!(
+            config.limits.per_tenant.series_idle_timeout,
+            want.limits.per_tenant.series_idle_timeout
+        );
+        assert_eq!(config.preset, want.preset);
         assert!(config.rw2.ingest().replica_labels().is_empty());
         config.validate().unwrap();
     }
@@ -387,6 +443,10 @@ mod tests {
             "--ingester.max-concurrent-cuts=1",
             "--ingester.max-tenants=5",
             "--ingester.max-unflushed-age=1m",
+            "--ingester.tenant-samples-percent=40",
+            "--ingester.tenant-series-percent=20",
+            "--ingester.series-idle-timeout=30m",
+            "--ingester.compression=default",
         ])
         .unwrap();
         assert_eq!(
@@ -404,6 +464,10 @@ mod tests {
                 max_concurrent_cuts: 1,
                 max_tenants: 5,
                 max_unflushed_age: Some(Duration::from_secs(60)),
+                tenant_samples_percent: 40,
+                tenant_series_percent: 20,
+                series_idle_timeout: Duration::from_secs(30 * 60),
+                compression: Compression::Default,
             }
         );
         let config = flags.config().unwrap();
@@ -414,8 +478,16 @@ mod tests {
         assert_eq!(config.memory_bytes(), 512 << 20);
         assert_eq!(config.max_request_bytes, 128 << 20);
         assert_eq!(config.limits.max_total_bytes, 256 << 20);
-        assert_eq!(config.limits.per_tenant.max_sample_bytes, 128 << 20);
-        assert_eq!(config.limits.per_tenant.max_series_bytes, 64 << 20);
+        assert_eq!(
+            config.limits.per_tenant.max_sample_bytes,
+            (256 << 20) * 2 / 5
+        );
+        assert_eq!(config.limits.per_tenant.max_series_bytes, (256 << 20) / 5);
+        assert_eq!(
+            config.limits.per_tenant.series_idle_timeout,
+            Duration::from_secs(30 * 60)
+        );
+        assert_eq!(config.preset, CompressionPreset::Default);
         config.validate().unwrap();
         assert_eq!(
             config.rw2.ingest().replica_labels(),
@@ -438,6 +510,15 @@ mod tests {
             (&["--web.listen-address"], ErrorKind::InvalidValue),
             (&["--storage.tsdb.path=x"], ErrorKind::UnknownArgument),
             (&["--ingester.part-interval=10"], ErrorKind::ValueValidation),
+            (
+                &["--ingester.tenant-samples-percent=0"],
+                ErrorKind::ValueValidation,
+            ),
+            (
+                &["--ingester.tenant-series-percent=101"],
+                ErrorKind::ValueValidation,
+            ),
+            (&["--ingester.compression=zstd"], ErrorKind::InvalidValue),
             (
                 &["--ingester.max-local-bytes=1TB"],
                 ErrorKind::ValueValidation,

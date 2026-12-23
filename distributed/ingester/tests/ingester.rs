@@ -299,14 +299,23 @@ async fn rejects_invalid_requests() {
 }
 
 #[test]
-fn open_rejects_foreign_files() {
+fn open_ignores_foreign_files() {
     let dir = TempDir::new("foreign");
     drop(open(dir.path()));
-    let stray = dir.path().join("parts").join("team-a");
-    std::fs::create_dir_all(&stray).unwrap();
+    let parts = dir.path().join("parts");
+    let stray = parts.join("team-a");
+    std::fs::create_dir_all(stray.join("subdir")).unwrap();
     std::fs::write(stray.join("01.tsdb"), b"x").unwrap();
-    let err = Ingester::open(IngesterConfig::new(dir.path())).unwrap_err();
-    assert!(matches!(err, Error::UnexpectedFile(_)), "{err}");
+    std::fs::write(parts.join("notes.txt"), b"x").unwrap();
+    std::fs::create_dir_all(parts.join("Team-B")).unwrap();
+    // A stray file must not keep the ingester, and the parts it waits to upload, from starting.
+    let ingester = open(dir.path());
+    assert!(ingester.list_parts().unwrap().is_empty());
+    assert_eq!(ingester.local_bytes(), 0);
+    assert!(
+        stray.join("01.tsdb").exists(),
+        "foreign files are left alone"
+    );
 }
 
 #[tokio::test]

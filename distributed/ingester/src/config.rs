@@ -108,6 +108,13 @@ pub const DEFAULT_MEMORY_BYTES: usize = 1 << 30;
 pub const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default [`IngesterConfig::queue_timeout`].
 pub const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Most [`Limits::max_series_bytes`] of one tenant, 1 GiB.
+///
+/// A table is cut into one batch, which holds at most 2 GiB of labels that are not shredded. The
+/// labels of a table's series come from the tenant's series memory, so keeping that well below
+/// the batch limit means [`SealedTable::build`](prometheus_storage::SealedTable::build) cannot fail
+/// for it, and the ingester never has to drop a table's samples.
+pub const MAX_TENANT_SERIES_BYTES: usize = 1 << 30;
 /// Default [`IngesterConfig::max_concurrent_cuts`].
 pub const DEFAULT_MAX_CONCURRENT_CUTS: usize = 2;
 /// Default [`TenantLimits::max_tenants`].
@@ -161,7 +168,8 @@ impl IngesterConfig {
     /// - [`build_bytes`](Self::build_bytes) is kept for each of the
     ///   [`max_concurrent_cuts`](Self::max_concurrent_cuts) parts written at a time.
     /// - The rest goes to the tables of all tenants, of which one tenant may use half for samples
-    ///   and a quarter for series.
+    ///   and a quarter for series, at most [`MAX_TENANT_SERIES_BYTES`]. Use
+    ///   [`set_tenant_shares`](Self::set_tenant_shares) to split differently.
     ///
     /// Also sets [`max_concurrent_decodes`](Self::max_concurrent_decodes) to the number of cores,
     /// but to no more decoders than fit into a quarter of the request memory. Set the fields after
@@ -177,8 +185,17 @@ impl IngesterConfig {
             .saturating_sub(self.max_request_bytes)
             .saturating_sub(self.cut_bytes());
         self.limits.max_total_bytes = tables;
-        self.limits.per_tenant.max_sample_bytes = tables / 2;
-        self.limits.per_tenant.max_series_bytes = tables / 4;
+        self.set_tenant_shares(50, 25);
+    }
+
+    /// Lets one tenant use `samples_percent` of the memory of all tables for samples, and
+    /// `series_percent` for series, at most [`MAX_TENANT_SERIES_BYTES`].
+    pub fn set_tenant_shares(&mut self, samples_percent: usize, series_percent: usize) {
+        let tables = self.limits.max_total_bytes;
+        let share = |percent: usize| tables / 100 * percent + tables % 100 * percent / 100;
+        self.limits.per_tenant.max_sample_bytes = share(samples_percent);
+        self.limits.per_tenant.max_series_bytes =
+            share(series_percent).min(MAX_TENANT_SERIES_BYTES);
     }
 
     /// Memory building one part is expected to use: [`BUILD_BYTES_PER_SAMPLE`] for each of the
@@ -304,6 +321,15 @@ impl IngesterConfig {
                 validate_tenant_id(id)
                     .map_err(|e| Error::InvalidConfig(format!("tenant_limits: {e}")))?;
             }
+            if limits.max_series_bytes > MAX_TENANT_SERIES_BYTES {
+                let tenant =
+                    tenant_id.map_or_else(|| "one tenant".to_owned(), |id| format!("{id:?}"));
+                return Err(Error::InvalidConfig(format!(
+                    "the series of {tenant} may use {} bytes, more than the \
+                     {MAX_TENANT_SERIES_BYTES} bytes whose labels fit in one part",
+                    limits.max_series_bytes
+                )));
+            }
             let tenant_bytes = limits
                 .max_sample_bytes
                 .saturating_add(limits.max_series_bytes);
@@ -370,6 +396,25 @@ mod tests {
     }
 
     #[test]
+    fn tenant_shares_split_table_memory_and_cap_series() {
+        let mut config = IngesterConfig::new("data");
+        config.set_tenant_shares(30, 10);
+        let tables = config.limits.max_total_bytes;
+        assert_eq!(config.limits.per_tenant.max_sample_bytes, tables * 3 / 10);
+        assert_eq!(config.limits.per_tenant.max_series_bytes, tables / 10);
+        config.validate().unwrap();
+
+        // A large ingester keeps the series of one tenant to what one part can hold.
+        let mut large = IngesterConfig::new("data");
+        large.set_memory_bytes(64 << 30);
+        assert_eq!(
+            large.limits.per_tenant.max_series_bytes,
+            MAX_TENANT_SERIES_BYTES
+        );
+        large.validate().unwrap();
+    }
+
+    #[test]
     fn rejects_invalid_values() {
         let empty_dir = IngesterConfig::new("");
         let mut zero_interval = IngesterConfig::new("data");
@@ -403,6 +448,9 @@ mod tests {
         short_age.max_unflushed_age = Some(short_age.part_interval);
         let mut zero_cuts = IngesterConfig::new("data");
         zero_cuts.max_concurrent_cuts = 0;
+        let mut too_many_series = IngesterConfig::new("data");
+        too_many_series.limits.max_total_bytes = 4 << 30;
+        too_many_series.limits.per_tenant.max_series_bytes = MAX_TENANT_SERIES_BYTES + 1;
         for config in [
             empty_dir,
             zero_interval,
@@ -418,6 +466,7 @@ mod tests {
             bad_override,
             short_age,
             zero_cuts,
+            too_many_series,
         ] {
             assert!(
                 matches!(config.validate(), Err(Error::InvalidConfig(_))),

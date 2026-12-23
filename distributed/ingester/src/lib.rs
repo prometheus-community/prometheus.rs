@@ -42,7 +42,7 @@ mod tenant;
 pub use config::{
     BUILD_BYTES_PER_SAMPLE, DECODER_RETAINED_BYTES, DEFAULT_BODY_TIMEOUT,
     DEFAULT_MAX_CONCURRENT_CUTS, DEFAULT_MAX_TENANTS, DEFAULT_MEMORY_BYTES, DEFAULT_QUEUE_TIMEOUT,
-    IngesterConfig,
+    IngesterConfig, MAX_TENANT_SERIES_BYTES,
 };
 pub use cut::run_ingester_cut;
 pub use error::{Error, Result};
