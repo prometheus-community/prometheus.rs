@@ -1573,3 +1573,58 @@ async fn forwarder_preserves_partial_written_samples_when_later_split_chunk_fail
 
     h0.abort();
 }
+
+#[tokio::test]
+async fn forwarder_resends_only_unacked_rows_after_partial_ack() {
+    let limit = 64 * 1024;
+    let (p0, ing0, h0) = spawn_mock_ingester_with_max_bytes("ingester-0", limit).await;
+
+    // Cold default router (32 MiB) so the first attempts exceed the 64 KiB ingester limit.
+    let router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![p0]))));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+
+    // Mixing small and large label values gives equal-row chunks very different encoded sizes, so
+    // earlier chunks are acknowledged before a later chunk is rejected (both via tonic `OutOfRange`
+    // and via `x-prometheus-max-batch-bytes`). Only unacknowledged rows may be resent.
+    let jobs: Vec<String> = [16usize, 300, 3_000, 9_000]
+        .iter()
+        .map(|&len| "j".repeat(len))
+        .collect();
+    let insts: Vec<String> = (0..233).map(|i| format!("inst-{i}")).collect();
+    let series: Vec<Rw2Series<'_>> = insts
+        .iter()
+        .enumerate()
+        .map(|(i, inst)| {
+            (
+                "adapt_metric_mixed",
+                jobs[i % jobs.len()].as_str(),
+                inst.as_str(),
+                &[(5_000i64, 5.0)][..],
+            )
+        })
+        .collect();
+
+    let resp = app
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&series)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        resp.headers()
+            .get(HEADER_WRITTEN_SAMPLES)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "233"
+    );
+    assert_eq!(ing0.total_samples(), 233);
+    assert_eq!(ing0.series_keys().len(), 233);
+
+    h0.abort();
+}
