@@ -125,14 +125,21 @@ fn main() {
 
     for (labels_mode, config) in configs {
         for preset in [CompressionPreset::Default, CompressionPreset::Compact] {
-            let fixture = rt.block_on(build_shards(&session, &config, preset));
+            let config = config.clone();
             let name = format!(
                 "MergeDisjoint/labels={labels_mode}/preset={}",
                 preset.as_str()
             );
             let rt_ref = &rt;
             let sess_ref = &session;
+            let mut fixture: Option<ShardFixture> = None;
             suite = suite.bench(name, move |b| {
+                // Build and cache shards lazily on first invocation so `--list` and filtered
+                // `-bench` runs skip unused cases without rebuilding across calibration passes or
+                // `-count` epochs.
+                let fixture = fixture.get_or_insert_with(|| {
+                    rt_ref.block_on(build_shards(sess_ref, &config, preset))
+                });
                 b.report_allocs();
                 b.set_bytes(fixture.input_bytes);
                 b.reset_timer();
