@@ -22,12 +22,18 @@
 //! numbers were used. `<data_dir>/next_seq` records a high-water mark instead: no part ever got a
 //! number at or above it. It is raised 1024 numbers at a time, with `write`, `fsync`, and
 //! rename, before any of them is used.
+//!
+//! A part is listed only once it is durable and counted in [`LocalParts::bytes`], so that an
+//! uploader never ships, or removes, a part that is still being written.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use prometheus_vortex::TEMP_FILE_PREFIX;
 
 use crate::{Error, Result, validate_tenant_id};
 
@@ -35,8 +41,6 @@ use crate::{Error, Result, validate_tenant_id};
 pub const PART_EXTENSION: &str = "vortex";
 /// Subdirectory of the data directory that holds one directory of parts per tenant.
 const PARTS_DIR: &str = "parts";
-/// Prefix of the temporary files that `prometheus_vortex::write_vortex_file` renames into place.
-const TMP_PREFIX: &str = ".prom-vortex.tmp.";
 /// Digits of the zero-padded sequence number in part file names.
 const SEQ_DIGITS: usize = 20;
 /// File in the data directory that one ingester at a time holds a lock on.
@@ -47,6 +51,10 @@ const SEQ_FILE: &str = "next_seq";
 const SEQ_TMP_FILE: &str = ".next_seq.tmp";
 /// Sequence numbers reserved with one write of [`SEQ_FILE`]. A restart skips the unused ones.
 const SEQ_BLOCK: u64 = 1024;
+/// Entries of the data directory that the ingester writes itself.
+const OWN_ENTRIES: [&str; 4] = [LOCK_FILE, PARTS_DIR, SEQ_FILE, SEQ_TMP_FILE];
+/// Entries that a freshly formatted volume already has, which do not make it someone else's.
+const VOLUME_ENTRIES: [&str; 1] = ["lost+found"];
 
 /// An immutable `.vortex` part on local disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +79,42 @@ pub(crate) struct LocalParts {
     dir: PathBuf,
     seq: Mutex<SeqRange>,
     bytes: AtomicU64,
+    /// Sequence numbers of parts that are being written, which [`list`](Self::list) hides.
+    pending: Mutex<HashSet<u64>>,
+}
+
+/// A part that is being written, from [`LocalParts::next`].
+///
+/// [`LocalParts::list`] does not return it until [`added`](Self::added) counts its bytes. Dropping
+/// it without that leaves the file uncounted, so remove the file first.
+#[derive(Debug)]
+pub(crate) struct NewPart {
+    parts: Arc<LocalParts>,
+    seq: u64,
+    path: PathBuf,
+}
+
+impl NewPart {
+    /// Returns where to write the part.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Records that the part was written durably with `size_bytes`, and lists it.
+    pub(crate) fn added(self, size_bytes: u64) {
+        // Counted before it is listed, so that a concurrent `remove` subtracts what was added.
+        self.parts.bytes.fetch_add(size_bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for NewPart {
+    fn drop(&mut self) {
+        self.parts
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.seq);
+    }
 }
 
 /// Sequence numbers that can be used without writing [`SEQ_FILE`].
@@ -87,11 +131,19 @@ impl LocalParts {
     ///
     /// Fails with [`Error::DataDirLocked`] while another ingester has `data_dir` open.
     ///
-    /// Removes temporary files of writes that a crash interrupted. Files and directories that are
-    /// neither parts nor hidden are left alone, ignored, and reported on stderr, so that a stray
-    /// file does not keep the ingester from starting while its parts wait on disk.
+    /// Fails with [`Error::UnexpectedFile`] when `data_dir` holds files of something else and no
+    /// parts directory yet, so that a mistyped path, such as a Prometheus TSDB directory, is not
+    /// filled. Hidden entries and `lost+found` are allowed.
+    ///
+    /// Removes temporary files of writes that a crash interrupted. Once the parts directory exists,
+    /// files and directories that are neither parts nor hidden are left alone, ignored, and
+    /// reported on stderr, so that a stray file does not keep the ingester from starting while its
+    /// parts wait on disk.
     pub(crate) fn open(data_dir: &Path) -> Result<Self> {
         let dir = data_dir.join(PARTS_DIR);
+        if !dir.is_dir() {
+            check_unused(data_dir)?;
+        }
         create_dir_synced(data_dir)?;
         let lock_path = data_dir.join(LOCK_FILE);
         let lock = fs::OpenOptions::new()
@@ -111,6 +163,7 @@ impl LocalParts {
             dir,
             seq: Mutex::new(SeqRange { next: 0, end: 0 }),
             bytes: AtomicU64::new(0),
+            pending: Mutex::default(),
         };
         let found = parts.scan(true)?;
         // Parts written by a version without the high-water mark, or one that lost it, still count.
@@ -132,14 +185,18 @@ impl LocalParts {
         self.bytes.load(Ordering::Relaxed)
     }
 
-    /// Returns all parts, sorted by tenant and then by sequence number.
+    /// Returns all parts that are written and counted, sorted by tenant and then by sequence
+    /// number.
     pub(crate) fn list(&self) -> Result<Vec<Part>> {
-        self.scan(false)
+        let mut parts = self.scan(false)?;
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        parts.retain(|p| !pending.contains(&p.seq));
+        Ok(parts)
     }
 
-    /// Returns the sequence number and path for the next part of `tenant_id`, creating its
-    /// directory if missing.
-    pub(crate) fn next(&self, tenant_id: &str) -> Result<(u64, PathBuf)> {
+    /// Returns the next part of `tenant_id`, creating its directory if missing. This does blocking
+    /// file I/O.
+    pub(crate) fn next(self: &Arc<Self>, tenant_id: &str) -> Result<NewPart> {
         validate_tenant_id(tenant_id)?;
         let dir = self.dir.join(tenant_id);
         if !dir.is_dir() {
@@ -150,7 +207,16 @@ impl LocalParts {
             sync_dir(&self.dir)?;
         }
         let seq = self.next_seq()?;
-        Ok((seq, dir.join(part_file_name(seq))))
+        // Hidden before the file can exist.
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(seq);
+        Ok(NewPart {
+            parts: Arc::clone(self),
+            seq,
+            path: dir.join(part_file_name(seq)),
+        })
     }
 
     /// Takes the next sequence number, raising the high-water mark on disk first if needed.
@@ -167,11 +233,6 @@ impl LocalParts {
         }
         range.next = after;
         Ok(seq)
-    }
-
-    /// Records a part of `size_bytes` that was written to a path from [`next`](Self::next).
-    pub(crate) fn added(&self, size_bytes: u64) {
-        self.bytes.fetch_add(size_bytes, Ordering::Relaxed);
     }
 
     /// Deletes a part. Deleting a part that is already gone succeeds.
@@ -201,8 +262,8 @@ impl LocalParts {
     /// Recounts the bytes of the parts on disk, so that parts deleted behind
     /// [`remove`](Self::remove)'s back stop counting. Returns the new count.
     ///
-    /// Must not run while a part is being written, which [`added`](Self::added) could otherwise
-    /// count twice or not at all. Keeps the old count if the directory cannot be read.
+    /// Must not run while a part is being written, which [`NewPart::added`] could otherwise count
+    /// twice or not at all. Keeps the old count if the directory cannot be read.
     pub(crate) fn recount(&self) -> u64 {
         match self.scan(false) {
             Ok(found) => {
@@ -257,7 +318,7 @@ impl LocalParts {
                     ignore(path);
                     continue;
                 };
-                if file_name.starts_with(TMP_PREFIX) {
+                if file_name.starts_with(TEMP_FILE_PREFIX) {
                     if opening && skip_not_found(fs::remove_file(&path))?.is_some() {
                         removed = true;
                     }
@@ -300,6 +361,27 @@ fn skip_not_found<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Fails if `data_dir` has entries that are neither the ingester's own, hidden, nor those of a fresh
+/// volume.
+fn check_unused(data_dir: &Path) -> Result<()> {
+    let entries = match fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let known = name.to_str().is_some_and(|name| {
+            name.starts_with('.') || OWN_ENTRIES.contains(&name) || VOLUME_ENTRIES.contains(&name)
+        });
+        if !known {
+            return Err(Error::UnexpectedFile(entry.path()));
+        }
+    }
+    Ok(())
 }
 
 /// Reads the high-water mark, or 0 if there is none yet.
@@ -368,14 +450,16 @@ mod tests {
     fn sequence_numbers_keep_increasing_after_parts_are_removed() {
         let dir = std::env::temp_dir().join(format!("prom-ingester-seq-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let take = |parts: &LocalParts| {
-            let (seq, path) = parts.next("a").unwrap();
-            fs::write(&path, b"part").unwrap();
-            parts.added(4);
+        let take = |parts: &Arc<LocalParts>| {
+            let part = parts.next("a").unwrap();
+            let seq = part.seq;
+            fs::write(part.path(), b"part").unwrap();
+            part.added(4);
             seq
         };
+        let open = |dir: &Path| LocalParts::open(dir).map(Arc::new);
         let used = {
-            let parts = LocalParts::open(&dir).unwrap();
+            let parts = open(&dir).unwrap();
             let used: Vec<_> = (0..3).map(|_| take(&parts)).collect();
             assert_eq!(used, [0, 1, 2]);
             for part in parts.list().unwrap() {
@@ -383,7 +467,7 @@ mod tests {
             }
             used
         };
-        let parts = LocalParts::open(&dir).unwrap();
+        let parts = open(&dir).unwrap();
         assert!(parts.list().unwrap().is_empty());
         let next = take(&parts);
         assert!(next > used[2], "{next} reuses a removed part's number");
@@ -394,7 +478,7 @@ mod tests {
             last = take(&parts);
         }
         drop(parts);
-        let parts = LocalParts::open(&dir).unwrap();
+        let parts = open(&dir).unwrap();
         assert!(take(&parts) > last);
 
         // A corrupted mark is not silently replaced.
@@ -404,6 +488,62 @@ mod tests {
             LocalParts::open(&dir),
             Err(Error::UnexpectedFile(_))
         ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parts_are_listed_once_written_and_counted() {
+        let dir =
+            std::env::temp_dir().join(format!("prom-ingester-pending-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let parts = Arc::new(LocalParts::open(&dir).unwrap());
+
+        // Renamed into place, but not yet durable and counted: an uploader must not see it.
+        let part = parts.next("a").unwrap();
+        fs::write(part.path(), b"part").unwrap();
+        assert!(parts.list().unwrap().is_empty());
+        assert_eq!(parts.bytes(), 0);
+        part.added(4);
+        let listed = parts.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(parts.bytes(), 4);
+        parts.remove(&listed[0]).unwrap();
+        assert_eq!(parts.bytes(), 0);
+
+        // A part whose write failed is removed by the caller and never listed.
+        let failed = parts.next("a").unwrap();
+        fs::write(failed.path(), b"partial").unwrap();
+        assert!(parts.list().unwrap().is_empty());
+        fs::remove_file(failed.path()).unwrap();
+        drop(failed);
+        assert!(parts.list().unwrap().is_empty());
+        assert_eq!(parts.bytes(), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_data_dir_of_something_else() {
+        let dir =
+            std::env::temp_dir().join(format!("prom-ingester-foreign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // A Prometheus TSDB directory, given by mistake.
+        fs::create_dir_all(dir.join("wal")).unwrap();
+        fs::write(dir.join("lock"), b"").unwrap();
+        assert!(matches!(
+            LocalParts::open(&dir),
+            Err(Error::UnexpectedFile(path)) if path == dir.join("wal")
+        ));
+        assert!(!dir.join(PARTS_DIR).exists(), "nothing was written");
+
+        // A fresh volume and hidden files are fine.
+        fs::remove_dir_all(dir.join("wal")).unwrap();
+        fs::create_dir_all(dir.join("lost+found")).unwrap();
+        fs::write(dir.join(".keep"), b"").unwrap();
+        drop(LocalParts::open(&dir).unwrap());
+
+        // Once the directory is the ingester's, a stray file does not keep it from starting.
+        fs::write(dir.join("notes.txt"), b"x").unwrap();
+        drop(LocalParts::open(&dir).unwrap());
         fs::remove_dir_all(&dir).unwrap();
     }
 

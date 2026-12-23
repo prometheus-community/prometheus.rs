@@ -243,11 +243,16 @@ impl Ingester {
             let staged = match appender.append_chunk_batch_partial(&batch.batch) {
                 Ok(staged) => staged,
                 Err(e) => {
+                    drop(appender);
                     if matches!(
                         e,
                         prometheus_storage::Error::SamplesFull
                             | prometheus_storage::Error::TotalFull
                     ) {
+                        // The committed samples may be too few to be sealed early, if this request
+                        // alone needed much of the memory. Seal them, so that the next flush frees
+                        // their memory instead of finding nothing to write.
+                        table.rotate();
                         self.flush_needed.notify_one();
                     }
                     return Err(e.into());
@@ -383,10 +388,14 @@ impl Ingester {
     }
 
     /// Wakes the cut loop if `table` holds a full table's worth of samples, which means a table
-    /// was sealed by size, or half of its sample memory.
+    /// was sealed by size, or half of its sample memory, or if the tables of all tenants hold half
+    /// of theirs.
     fn maybe_request_flush(&self, tenant_id: &str, table: &MemTable) {
         let max_samples = self.config.limits_for(tenant_id).max_sample_bytes;
-        if table.len() >= table.max_table_samples() || table.sample_bytes() >= max_samples / 2 {
+        if table.len() >= table.max_table_samples()
+            || table.sample_bytes() >= max_samples / 2
+            || self.tenants.total_bytes() >= self.config.limits.max_total_bytes / 2
+        {
             self.flush_needed.notify_one();
         }
     }
@@ -475,31 +484,44 @@ impl Ingester {
     /// example because they reached [`Limits::max_table_samples`](prometheus_storage::Limits),
     /// and seals active tables only where memory is at least half full. This avoids cutting
     /// small parts.
+    ///
+    /// When the tables of all tenants use at least half of
+    /// [`max_total_bytes`](prometheus_storage::TenantLimits::max_total_bytes), it seals the active
+    /// tables of the tenants with the most samples first, only until those hold enough to bring
+    /// memory back below half, so that quiet tenants are not cut into small parts.
     pub async fn flush_sealed(&self) -> Result<CutReport> {
         self.cut(false, false).await
     }
 
     /// Like [`cut_parts`](Self::cut_parts) or [`flush_sealed`](Self::flush_sealed), but skips
-    /// tenants that an earlier cut still writes. Those cuts also write the tables sealed now.
+    /// tenants that an earlier cut still writes, without sealing their tables. A later cut seals
+    /// and writes them.
     pub(crate) async fn cut_in_background(&self, rotate_all: bool) -> Result<CutReport> {
         self.cut(rotate_all, true).await
     }
 
     async fn cut(&self, rotate_all: bool, skip_busy: bool) -> Result<CutReport> {
-        let total_limit = self.config.limits.max_total_bytes;
-        // Memory can run out before any table is full enough to be sealed by size. Then seal the
-        // active tables early, because nothing else frees memory.
-        let total_low = self.tenants.total_bytes() >= total_limit / 2;
+        let mut tables = self.tenants.tables();
+        // Memory can run out before any table is full enough to be sealed by size. Then seal active
+        // tables early, because nothing else frees memory: those of the tenants with the most
+        // samples, until they hold what memory is over half.
+        let half = self.config.limits.max_total_bytes / 2;
+        let mut excess = self
+            .tenants
+            .total_bytes()
+            .saturating_add(1)
+            .saturating_sub(half);
+        if excess > 0 && !rotate_all {
+            tables.sort_by_key(|(_, table)| std::cmp::Reverse(table.sample_bytes()));
+        }
         let mut cuts = Vec::new();
-        for (tenant_id, table) in self.tenants.tables() {
+        for (tenant_id, table) in tables {
             let cut = self.tenant_cut(&tenant_id);
+            let samples = table.sample_bytes();
             let max_samples = self.config.limits_for(&tenant_id).max_sample_bytes;
-            let rotate = rotate_all || total_low || table.sample_bytes() >= max_samples / 2;
-            // Everything committed before this is sealed once the table is rotated.
-            let rotated_at = rotate.then(Instant::now);
-            if rotate {
-                table.rotate();
-            }
+            let rotate = rotate_all || excess > 0 || samples >= max_samples / 2;
+            // A busy tenant's memory is being freed too.
+            excess = excess.saturating_sub(samples);
             let guard = if skip_busy {
                 match Arc::clone(&cut.lock).try_lock_owned() {
                     Ok(guard) => Some(guard),
@@ -508,12 +530,21 @@ impl Ingester {
             } else {
                 None
             };
+            // Everything committed before this is sealed once the table is rotated.
+            let rotated_at = rotate.then(Instant::now);
+            if rotate {
+                table.rotate();
+            }
+            // Only the tables sealed so far, so that a tenant whose writers keep sealing tables
+            // cannot keep its task, and the cut, from finishing.
+            let sealed_before = table.next_sealed_id();
             let task = TenantCutTask {
                 tenant_id,
                 table,
                 cut,
                 guard,
                 rotated_at,
+                sealed_before,
                 writer: self.part_writer(),
             };
             // A task of its own, so that cancelling this future cannot stop a cut between the
@@ -607,6 +638,9 @@ struct TenantCutTask {
     guard: Option<OwnedMutexGuard<()>>,
     /// When the table was rotated before this task, if it was.
     rotated_at: Option<Instant>,
+    /// Tables with this id or higher were sealed after the task started and are left for the next
+    /// cut.
+    sealed_before: u64,
     writer: PartWriter,
 }
 
@@ -618,6 +652,7 @@ impl TenantCutTask {
             cut,
             guard,
             rotated_at,
+            sealed_before,
             writer,
         } = self;
         let _guard = match guard {
@@ -626,6 +661,10 @@ impl TenantCutTask {
         };
         let mut report = CutReport::default();
         while let Some(sealed) = table.next_flush() {
+            // Tables are claimed oldest first, so all that are left are newer.
+            if sealed.id() >= sealed_before {
+                break;
+            }
             let Ok(_writer) = Arc::clone(&writer.writers).acquire_owned().await else {
                 unreachable!("the writer semaphore is never closed");
             };
@@ -650,10 +689,15 @@ impl TenantCutTask {
                 }
             };
             let _writing = Arc::clone(&writer.writing).read_owned().await;
-            let (_, path) = writer.parts.next(&tenant_id)?;
-            match write_vortex_file(&writer.session, &path, &built, writer.preset).await {
+            // Creating the tenant's directory and raising the sequence high-water mark `fsync`.
+            let part = {
+                let parts = Arc::clone(&writer.parts);
+                let tenant_id = Arc::clone(&tenant_id);
+                tokio::task::spawn_blocking(move || parts.next(&tenant_id)).await??
+            };
+            match write_vortex_file(&writer.session, part.path(), &built, writer.preset).await {
                 Ok(meta) => {
-                    writer.parts.added(meta.size_bytes);
+                    part.added(meta.size_bytes);
                     sealed.finish();
                     report.parts += 1;
                     report.samples += meta.sample_count;
@@ -661,8 +705,9 @@ impl TenantCutTask {
                 }
                 Err(e) => {
                     // A failed directory `fsync` after the rename leaves a file that may not be
-                    // durable. Remove it, so that the retry writes the table into a new part.
-                    let _ = std::fs::remove_file(&path);
+                    // durable. Remove it, so that the retry writes the table into a new part. It
+                    // was never listed, so no uploader has it.
+                    let _ = tokio::fs::remove_file(part.path()).await;
                     return Err(e.into());
                 }
             }
@@ -718,6 +763,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use prometheus_schema::Sample;
+    use prometheus_storage::{Limits, TenantLimits};
     use tower::ServiceExt;
 
     use super::*;
@@ -747,6 +793,43 @@ mod tests {
         let mut appender = table.appender();
         appender.append(up, Sample::new(ts, 1.0)).unwrap();
         appender.commit();
+    }
+
+    /// Commits `n` samples for `tenant_id` at once.
+    fn commit_many(
+        ingester: &Ingester,
+        tenant_id: &str,
+        from_ts: i64,
+        n: usize,
+    ) -> prometheus_storage::Result<()> {
+        let table = ingester.table(tenant_id).unwrap();
+        let up = table.register("up", [("job", "api")])?;
+        let mut appender = table.appender();
+        for i in 0..n {
+            appender.append(up, Sample::new(from_ts + i as i64, 1.0))?;
+        }
+        appender.commit();
+        Ok(())
+    }
+
+    /// Returns whether the cut loop was woken since the last call, without waiting.
+    async fn flush_was_requested(ingester: &Ingester) -> bool {
+        tokio::time::timeout(Duration::ZERO, ingester.flush_requested())
+            .await
+            .is_ok()
+    }
+
+    /// Samples per memory segment, the unit in which sample memory is reserved.
+    const SEGMENT: usize = 1024;
+    /// Bytes reserved per segment.
+    const SEGMENT_BYTES: usize = SEGMENT * 20 + 256;
+
+    /// Tenants that may each use all sample memory, which is 16 segments.
+    fn shared_memory(dir: &TempDir) -> IngesterConfig {
+        let mut config = IngesterConfig::new(&dir.0);
+        let per_tenant = Limits::new(16 * SEGMENT_BYTES, 16 * SEGMENT, 4 << 10);
+        config.limits = TenantLimits::new(16 * SEGMENT_BYTES + (4 << 10), 10, per_tenant);
+        config
     }
 
     fn tenants_with_parts(ingester: &Ingester) -> Vec<String> {
@@ -782,6 +865,88 @@ mod tests {
         });
         assert_eq!(report.unwrap().parts, 1);
         assert_eq!(tenants_with_parts(&ingester), ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn half_full_memory_seals_the_largest_tenants_only() {
+        let dir = TempDir::new("pressure");
+        let ingester = Ingester::open(shared_memory(&dir)).unwrap();
+        let half = ingester.config.limits.max_total_bytes / 2;
+
+        // Below half of its own sample memory, and of all tenants'.
+        commit_many(&ingester, "noisy", 0, 7 * SEGMENT).unwrap();
+        assert!(ingester.memory_bytes() < half);
+        let noisy = ingester.tenants.get("noisy").unwrap();
+        let _ = flush_was_requested(&ingester).await;
+        ingester.maybe_request_flush("noisy", &noisy);
+        assert!(!flush_was_requested(&ingester).await);
+
+        // Quiet tenants, each far below their own limit, take all tenants over half.
+        let mut quiet = Vec::new();
+        while ingester.memory_bytes() < half {
+            let tenant = format!("quiet-{}", quiet.len());
+            commit(&ingester, &tenant, 1_000);
+            quiet.push(tenant);
+        }
+        let table = ingester.tenants.get(&quiet[0]).unwrap();
+        ingester.maybe_request_flush(&quiet[0], &table);
+        assert!(
+            flush_was_requested(&ingester).await,
+            "woken by all tenants' memory"
+        );
+
+        // Writing the noisy tenant is enough to get below half, so the quiet ones are not cut
+        // into tiny parts.
+        let report = ingester.flush_sealed().await.unwrap();
+        assert_eq!(report.samples, 7 * SEGMENT as u64);
+        assert_eq!(tenants_with_parts(&ingester), ["noisy"]);
+        assert!(ingester.memory_bytes() < half);
+    }
+
+    #[tokio::test]
+    async fn full_memory_of_all_tenants_returns_429_and_wakes_the_cut_loop() {
+        let dir = TempDir::new("total-full");
+        let ingester = Ingester::open(shared_memory(&dir)).unwrap();
+        for i in 0..16 {
+            if commit_many(&ingester, "a", i * 10_000, SEGMENT).is_err() {
+                break;
+            }
+        }
+        let _ = flush_was_requested(&ingester).await;
+        // A tenant without samples is rejected before decoding, because all tenants' memory is
+        // within its headroom.
+        let err = ingester.check_room("b").unwrap_err();
+        assert!(
+            matches!(err, Error::Storage(prometheus_storage::Error::TotalFull)),
+            "{err}"
+        );
+        assert_eq!(err.http_status_code(), 429);
+        assert!(flush_was_requested(&ingester).await);
+    }
+
+    #[tokio::test]
+    async fn a_cut_writes_only_the_tables_sealed_before_it_started() {
+        let dir = TempDir::new("bounded");
+        let ingester = Ingester::open(IngesterConfig::new(&dir.0)).unwrap();
+        commit(&ingester, "a", 1_000);
+
+        // As if a part of `a` were still being written.
+        let busy = Arc::clone(&ingester.tenant_cut("a").lock)
+            .lock_owned()
+            .await;
+        let (report, ()) = tokio::join!(ingester.cut_parts(), async {
+            // The cut has sealed the first table and waits for the tenant. Writers keep sealing.
+            commit(&ingester, "a", 2_000);
+            assert!(ingester.tenants.get("a").unwrap().rotate());
+            drop(busy);
+        });
+        assert_eq!(
+            report.unwrap().parts,
+            1,
+            "a busy tenant cannot keep a cut going"
+        );
+        assert_eq!(ingester.cut_parts().await.unwrap().parts, 1);
+        assert_eq!(ingester.unflushed_age(), Duration::ZERO);
     }
 
     #[tokio::test]

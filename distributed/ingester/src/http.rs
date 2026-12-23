@@ -21,11 +21,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axum::Router;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
-use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use prometheus_ingest::{IngestError, parse_content_encoding, parse_rw2_content_type};
+use prometheus_ingest::{
+    IngestError, RW2_ACCEPT, RW2_ACCEPT_ENCODING, Rw2ResponseHeaders, parse_content_encoding,
+    parse_rw2_content_type,
+};
 
 use crate::admission::DecodeReservation;
 use crate::{Error, Ingester, validate_tenant_id};
@@ -65,7 +68,10 @@ impl AppState {
 /// A write goes through these steps, each of which can reject it before the next costs anything:
 ///
 /// 1. Its headers are checked, and it returns 429 if memory or local parts are full, or 503 if the
-///    tenant's samples wait too long for a part.
+///    tenant's samples wait too long for a part. An unsupported `Content-Type` returns 415 with an
+///    `Accept` header, and an unsupported `Content-Encoding` 415 with an `Accept-Encoding` header.
+///    Once both are accepted, every response carries the Remote Write 2.0 written-count headers,
+///    zero unless samples were written.
 /// 2. It reserves its `Content-Length`, or [`Rw2Config::max_compressed_bytes`] without one, from
 ///    [`IngesterConfig::max_request_bytes`](crate::IngesterConfig::max_request_bytes), and returns
 ///    413 for a larger body.
@@ -121,13 +127,21 @@ struct WriteHeaders {
 
 impl WriteHeaders {
     fn parse(headers: &HeaderMap, default_tenant_id: &str) -> Result<Self, Response> {
-        let tenant_id = match headers.get(TENANT_HEADER).map(HeaderValue::to_str) {
+        // A proxy that appends its own tenant header instead of replacing the client's would
+        // otherwise let the client pick the tenant.
+        let mut tenant_ids = headers.get_all(TENANT_HEADER).iter();
+        let tenant_id = tenant_ids.next();
+        if tenant_ids.next().is_some() {
+            return Err(bad_request(format!("{TENANT_HEADER} must be given once")));
+        }
+        let tenant_id = match tenant_id.map(HeaderValue::to_str) {
             None => default_tenant_id.to_owned(),
             Some(Ok(tenant_id)) => tenant_id.to_owned(),
             Some(Err(_)) => {
                 return Err(bad_request(format!("{TENANT_HEADER} is not visible ASCII")));
             }
         };
+        // Like Go's `r.Header.Get`, only the first `Content-Type` counts.
         // A missing Content-Type is rejected by the decoder with 415.
         let content_type = match headers.get(CONTENT_TYPE).map(HeaderValue::to_str) {
             None => String::new(),
@@ -172,18 +186,20 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
         Ok(headers) => headers,
         Err(response) => return response,
     };
-    // Everything that rejects the request without reading its body comes first.
-    let encoding = match validate_tenant_id(&headers.tenant_id)
-        .and_then(|()| parse_rw2_content_type(&headers.content_type).map_err(Error::from))
-        .and_then(|()| {
-            parse_content_encoding(headers.content_encodings.iter().map(String::as_str))
-                .map_err(Error::from)
-        })
-        .and_then(|encoding| ingester.check_room(&headers.tenant_id).map(|()| encoding))
+    // Everything that rejects the request without reading its body comes first, starting with
+    // content negotiation.
+    let encoding = match parse_rw2_content_type(&headers.content_type)
+        .and_then(|()| parse_content_encoding(headers.content_encodings.iter().map(String::as_str)))
     {
         Ok(encoding) => encoding,
-        Err(e) => return error_response(&e),
+        Err(e) => return unsupported_response(&e.into()),
     };
+    // Negotiated: from here on every response says what was written.
+    if let Err(e) = validate_tenant_id(&headers.tenant_id)
+        .and_then(|()| ingester.check_room(&headers.tenant_id))
+    {
+        return error_response(&e);
+    }
     let max_body = config.rw2.max_compressed_bytes();
     if headers.content_length.is_some_and(|len| len > max_body) {
         return error_response(&IngestError::PayloadTooLarge { limit: max_body }.into());
@@ -280,13 +296,18 @@ async fn read_body(mut body: Body, limit: usize) -> Result<Bytes, Error> {
     Ok(Bytes::from(buf))
 }
 
-fn written_response(written: prometheus_ingest::Rw2ResponseHeaders) -> Response {
+fn written_response(written: Rw2ResponseHeaders) -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
     add_written_headers(&mut response, written);
+    // Like Go, advertise the supported encodings on success.
+    response.headers_mut().insert(
+        ACCEPT_ENCODING,
+        HeaderValue::from_static(RW2_ACCEPT_ENCODING),
+    );
     response
 }
 
-fn add_written_headers(response: &mut Response, written: prometheus_ingest::Rw2ResponseHeaders) {
+fn add_written_headers(response: &mut Response, written: Rw2ResponseHeaders) {
     for (name, value) in written.header_pairs() {
         // `from_bytes` lowercases the mixed-case names.
         if let (Ok(name), Ok(value)) = (
@@ -298,16 +319,38 @@ fn add_written_headers(response: &mut Response, written: prometheus_ingest::Rw2R
     }
 }
 
-/// Answers with the status of `e`, and with the written counts of a request that was committed in
-/// part.
+/// Answers a negotiated request with the status of `e` and what was written: the counts of a
+/// request that was committed in part, or zero. Remote Write 2.0 senders cannot assume zero when
+/// the headers are missing.
 fn error_response(e: &Error) -> Response {
-    let status =
-        StatusCode::from_u16(e.http_status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut response = (status, format!("{e}\n")).into_response();
-    if let Some(written) = e.written() {
-        add_written_headers(&mut response, written);
+    let mut response = status_response(e);
+    add_written_headers(&mut response, e.written().unwrap_or_default());
+    response
+}
+
+/// Answers a request whose `Content-Type` or `Content-Encoding` is not supported with 415 and what
+/// is supported: `Accept` for the former, `Accept-Encoding` for the latter, never both.
+fn unsupported_response(e: &Error) -> Response {
+    let mut response = status_response(e);
+    let accept = match e {
+        Error::Ingest(IngestError::UnsupportedContentType(_)) => Some((ACCEPT, RW2_ACCEPT)),
+        Error::Ingest(IngestError::UnsupportedContentEncoding(_)) => {
+            Some((ACCEPT_ENCODING, RW2_ACCEPT_ENCODING))
+        }
+        _ => None,
+    };
+    if let Some((name, value)) = accept {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
     }
     response
+}
+
+fn status_response(e: &Error) -> Response {
+    let status =
+        StatusCode::from_u16(e.http_status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, format!("{e}\n")).into_response()
 }
 
 fn bad_request(message: String) -> Response {

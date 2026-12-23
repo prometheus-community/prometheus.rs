@@ -15,8 +15,10 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use common::{Series, TempDir, rw2_body};
 use prometheus_ingest::RW2_CONTENT_TYPE;
@@ -68,6 +70,79 @@ async fn full_memory_returns_429_until_flushed() {
     let report = ingester.flush_sealed().await.unwrap();
     assert_eq!((report.parts, report.samples), (2, 2 * SEGMENT as u64));
     push(&ingester, 20_000, SEGMENT).unwrap();
+}
+
+#[tokio::test]
+async fn early_flushes_leave_small_active_tables_in_memory() {
+    let dir = TempDir::new("no-small-parts");
+    let mut config = IngesterConfig::new(dir.path());
+    let per_tenant = Limits::new(8 * SEGMENT_BYTES, 4 * SEGMENT, 1 << 20);
+    config.limits = TenantLimits::new(64 << 20, 10, per_tenant);
+    let ingester = Ingester::open(config).unwrap();
+
+    // An eighth of the tenant's sample memory, in an active table.
+    push(&ingester, 0, 10).unwrap();
+    let report = ingester.flush_sealed().await.unwrap();
+    assert_eq!(report.parts, 0, "an early flush cut a small part");
+    assert_eq!(ingester.cut_parts().await.unwrap().samples, 10);
+}
+
+#[tokio::test]
+async fn a_request_that_does_not_fit_seals_what_is_committed() {
+    let dir = TempDir::new("seal-on-full");
+    let mut config = IngesterConfig::new(dir.path());
+    let per_tenant = Limits::new(4 * SEGMENT_BYTES, 4 * SEGMENT, 1 << 20);
+    config.limits = TenantLimits::new(64 << 20, 10, per_tenant);
+    let ingester = Ingester::open(config).unwrap();
+
+    // A quarter of the sample memory: too little to be sealed early.
+    push(&ingester, 0, SEGMENT).unwrap();
+    // This request alone needs most of it.
+    let large = 3 * SEGMENT + SEGMENT / 2;
+    let err = push(&ingester, 10_000, large).unwrap_err();
+    assert!(
+        matches!(err, Error::Storage(prometheus_storage::Error::SamplesFull)),
+        "{err}"
+    );
+    assert_eq!(err.http_status_code(), 429);
+
+    // The early flush that the rejection asks for frees the committed samples, so the retry fits.
+    let report = ingester.flush_sealed().await.unwrap();
+    assert_eq!((report.parts, report.samples), (1, SEGMENT as u64));
+    push(&ingester, 10_000, large).unwrap();
+}
+
+#[tokio::test]
+async fn a_tenant_whose_part_fails_does_not_stop_others_and_is_retried() {
+    let dir = TempDir::new("cut-error");
+    let ingester = Ingester::open(IngesterConfig::new(dir.path())).unwrap();
+    push_tenant(&ingester, "a", 0, 10).unwrap();
+    push_tenant(&ingester, "b", 0, 10).unwrap();
+    // A file where `b`'s directory of parts goes makes writing its part fail.
+    let b_dir = dir.path().join("parts").join("b");
+    std::fs::write(&b_dir, b"").unwrap();
+
+    ingester.cut_parts().await.unwrap_err();
+    let tenants: Vec<_> = ingester
+        .list_parts()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.tenant_id)
+        .collect();
+    assert_eq!(tenants, ["a"]);
+    assert!(ingester.memory_bytes() > 0, "b's samples stay in memory");
+
+    std::fs::remove_file(&b_dir).unwrap();
+    let report = ingester.cut_parts().await.unwrap();
+    assert_eq!((report.parts, report.samples), (1, 10));
+    let parts = ingester.list_parts().unwrap();
+    assert_eq!(parts.len(), 2);
+    let bytes: u64 = parts.iter().map(|p| p.size_bytes).sum();
+    assert_eq!(
+        ingester.local_bytes(),
+        bytes,
+        "the failed part is not counted"
+    );
 }
 
 #[tokio::test]
@@ -132,12 +207,24 @@ async fn concurrent_writes_and_cuts_lose_no_samples() {
 
     const WRITERS: i64 = 4;
     const PUSHES: i64 = 200;
+    // Parts written while writers commit.
+    let cut_parts = Arc::new(AtomicUsize::new(0));
+    let writing = Arc::new(AtomicBool::new(true));
     let writers: Vec<_> = (0..WRITERS)
         .map(|w| {
             let ingester = Arc::clone(&ingester);
+            let cut_parts = Arc::clone(&cut_parts);
             tokio::task::spawn_blocking(move || {
                 let job = format!("w{w}");
                 for i in 0..PUSHES {
+                    // Halfway, wait for a cut, so that cuts and writes surely overlap.
+                    if i == PUSHES / 2 {
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while cut_parts.load(Ordering::Acquire) == 0 {
+                            assert!(Instant::now() < deadline, "no cut ran during writes");
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
                     let labels = [("__name__", "up"), ("job", job.as_str())];
                     let body = rw2_body(&[Series {
                         labels: &labels,
@@ -152,27 +239,43 @@ async fn concurrent_writes_and_cuts_lose_no_samples() {
         .collect();
     let cutter = {
         let ingester = Arc::clone(&ingester);
+        let cut_parts = Arc::clone(&cut_parts);
+        let writing = Arc::clone(&writing);
         tokio::spawn(async move {
-            let mut parts = 0;
-            for _ in 0..50 {
-                parts += ingester.cut_parts().await.unwrap().parts;
+            while writing.load(Ordering::Acquire) {
+                let parts = ingester.cut_parts().await.unwrap().parts;
+                cut_parts.fetch_add(parts, Ordering::Release);
                 tokio::task::yield_now().await;
             }
-            parts
         })
     };
     for writer in writers {
         writer.await.unwrap();
     }
+    writing.store(false, Ordering::Release);
     cutter.await.unwrap();
+    assert!(cut_parts.load(Ordering::Acquire) > 0);
     ingester.cut_parts().await.unwrap();
 
-    // Every acknowledged sample is in exactly one part.
-    let mut samples = 0;
+    // Every acknowledged sample is in exactly one part: each writer's series has each of its
+    // samples once, however the cuts split them.
+    let mut by_series: BTreeMap<u64, Vec<(i64, u64)>> = BTreeMap::new();
     for part in ingester.list_parts().unwrap() {
-        samples += common::read_part(&part).await.1;
+        for row in common::read_rows(&part).await {
+            by_series
+                .entry(row.series_id)
+                .or_default()
+                .extend(row.samples);
+        }
     }
-    assert_eq!(samples, (WRITERS * PUSHES) as usize);
+    let expected: Vec<_> = (0..PUSHES)
+        .map(|i| (i * 1_000, (i as f64).to_bits()))
+        .collect();
+    assert_eq!(by_series.len(), WRITERS as usize);
+    for samples in by_series.values_mut() {
+        samples.sort_unstable();
+        assert_eq!(*samples, expected);
+    }
 }
 
 #[test]

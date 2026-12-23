@@ -22,7 +22,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{Series, TempDir, rw2_body};
-use prometheus_ingest::RW2_CONTENT_TYPE;
+use prometheus_ingest::{RW2_ACCEPT, RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE};
 use prometheus_ingester::http::{AppState, TENANT_HEADER, router};
 use prometheus_ingester::{DECODER_RETAINED_BYTES, Ingester, IngesterConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,6 +52,17 @@ fn write_request(tenant: Option<&str>, content_type: &str, body: Vec<u8>) -> Req
     }
     request.body(Body::from(body)).unwrap()
 }
+
+/// A write with exactly `headers`, so that tests can leave out or repeat any of them.
+fn raw_write(headers: &[(&str, &str)], body: Vec<u8>) -> Request<Body> {
+    let mut request = Request::post("/api/v1/write");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request.body(Body::from(body)).unwrap()
+}
+
+const SAMPLES_WRITTEN: &str = "x-prometheus-remote-write-samples-written";
 
 async fn send(app: &Router, request: Request<Body>) -> (StatusCode, axum::http::HeaderMap) {
     let response = app.clone().oneshot(request).await.unwrap();
@@ -103,26 +114,114 @@ async fn write_maps_errors_to_remote_write_status_codes() {
         }])
     };
 
-    let (status, _) = send(&app, write_request(Some("a/b"), RW2_CONTENT_TYPE, body())).await;
+    // Errors after content negotiation say that nothing was written.
+    let (status, headers) = send(&app, write_request(Some("a/b"), RW2_CONTENT_TYPE, body())).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(headers[SAMPLES_WRITTEN], "0");
     let (status, _) = send(&app, write_request(None, "application/x-protobuf", body())).await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    let (status, _) = send(
+    let (status, headers) = send(
         &app,
         write_request(None, RW2_CONTENT_TYPE, b"junk".to_vec()),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(headers[SAMPLES_WRITTEN], "0");
 
     // Once a part fills the local disk budget, senders are told to retry.
     let (status, _) = send(&app, write_request(None, RW2_CONTENT_TYPE, body())).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     ingester.cut_parts().await.unwrap();
-    let (status, _) = send(&app, write_request(None, RW2_CONTENT_TYPE, body())).await;
+    let (status, headers) = send(&app, write_request(None, RW2_CONTENT_TYPE, body())).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(headers[SAMPLES_WRITTEN], "0");
     // Readiness fails too, so that the ingester stops getting writes it would reject.
     let ready = Request::get("/-/ready").body(Body::empty()).unwrap();
     assert_eq!(send(&app, ready).await.0, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn write_negotiates_content_type_and_encoding() {
+    let dir = TempDir::new("http-negotiate");
+    let (state, ingester) = setup(&dir, |_| {});
+    let app = router(state);
+    let body = || {
+        rw2_body(&[Series {
+            labels: UP,
+            samples: &[(1_000, 1.0)],
+        }])
+    };
+    let content_type = ("Content-Type", RW2_CONTENT_TYPE);
+
+    // An unsupported Content-Type says which are supported, and never which encodings.
+    for headers in [
+        &[("Content-Encoding", "snappy")][..],
+        &[
+            ("Content-Type", "application/x-protobuf"),
+            ("Content-Encoding", "gzip"),
+        ][..],
+    ] {
+        let (status, headers) = send(&app, raw_write(headers, body())).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(headers["accept"], RW2_ACCEPT);
+        assert!(!headers.contains_key("accept-encoding"));
+        assert!(!headers.contains_key(SAMPLES_WRITTEN));
+    }
+
+    // An unsupported, empty, or repeated Content-Encoding says which encodings are supported.
+    for encodings in [
+        &["gzip"][..],
+        &["snappy, zstd"],
+        &["snappy", "zstd"],
+        &["", ""],
+    ] {
+        let mut headers = vec![content_type];
+        headers.extend(encodings.iter().map(|e| ("Content-Encoding", *e)));
+        let (status, headers) = send(&app, raw_write(&headers, body())).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{encodings:?}");
+        assert_eq!(headers["accept-encoding"], RW2_ACCEPT_ENCODING);
+        assert!(!headers.contains_key("accept"));
+        assert!(!headers.contains_key(SAMPLES_WRITTEN));
+    }
+
+    // Like Go, a missing Content-Encoding means snappy.
+    let (status, headers) = send(&app, raw_write(&[content_type], body())).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(headers[SAMPLES_WRITTEN], "1");
+    assert_eq!(headers["accept-encoding"], RW2_ACCEPT_ENCODING);
+
+    // Encoded by Go Prometheus `writev2`, see crates/ingest/tools/rw2-fixtures.
+    let zstd = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/ingest/rw2/basic.zstd.bin"
+    ))
+    .unwrap();
+    let request = raw_write(&[content_type, ("Content-Encoding", "zstd")], zstd);
+    let (status, headers) = send(&app, request).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(headers[SAMPLES_WRITTEN], "6");
+
+    ingester.cut_parts().await.unwrap();
+    assert_eq!(ingester.list_parts().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn write_rejects_a_repeated_tenant_header() {
+    let dir = TempDir::new("http-tenant-twice");
+    let (state, ingester) = setup(&dir, |_| {});
+    let app = router(state);
+    let body = rw2_body(&[Series {
+        labels: UP,
+        samples: &[(1_000, 1.0)],
+    }]);
+    let mut request = write_request(Some("team-a"), RW2_CONTENT_TYPE, body);
+    request
+        .headers_mut()
+        .append(TENANT_HEADER, "team-b".parse().unwrap());
+    let (status, _) = send(&app, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    ingester.cut_parts().await.unwrap();
+    assert!(ingester.list_parts().unwrap().is_empty());
 }
 
 #[tokio::test]

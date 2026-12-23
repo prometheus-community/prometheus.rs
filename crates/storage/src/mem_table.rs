@@ -338,8 +338,12 @@ impl MemTable {
         })
     }
 
-    /// Returns an id that is higher than that of every table sealed so far.
-    pub(crate) fn next_sealed_id(&self) -> u64 {
+    /// Returns an id that is higher than that of every table sealed so far, see
+    /// [`SealedTable::id`](crate::SealedTable::id).
+    ///
+    /// Read it right after [`rotate`](Self::rotate) to flush only the tables sealed until then,
+    /// while writers keep sealing new ones.
+    pub fn next_sealed_id(&self) -> u64 {
         self.inner.log().active_id()
     }
 

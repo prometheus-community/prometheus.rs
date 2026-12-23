@@ -136,6 +136,10 @@ fn main() {
     let push_body = body.clone();
     suite = suite.bench("Rw2Push/series=2k/op=push", move |b| {
         let ingester = ingester(&push_dir);
+        // Registers the series and fills the decoder pool, so that only steady-state pushes count.
+        ingester
+            .push_rw2("team-a", RW2_CONTENT_TYPE, ["snappy"], &push_body)
+            .unwrap();
         b.report_allocs();
         b.set_bytes(push_body.len() as u64);
         b.reset_timer();
@@ -167,10 +171,9 @@ fn main() {
             }
             let report = runtime.block_on(ingester.cut_parts()).unwrap();
             assert_eq!(report.samples, (SERIES * REQUESTS_PER_CUT) as u64);
-            for part in ingester.list_parts().unwrap() {
-                ingester.remove_part(&part).unwrap();
-            }
         }
+        // Parts pile up during the loop, which `max_local_bytes` allows, so that removing them is
+        // not measured. The directory is removed at the end.
     });
 
     suite.run();

@@ -34,11 +34,18 @@ fn push(ingester: &Ingester, ts: i64) {
         .unwrap();
 }
 
-/// Lets the loop run until it waits on its timer again. Cuts do blocking file I/O, which the paused
-/// clock does not track, so poll for the expected result instead of advancing once.
+/// Lets the loop run until it waits on its timer again. Parts are written on the ingester's own
+/// runtime, whose file I/O the paused clock does not track, so poll for the expected result
+/// against the real clock instead of advancing once.
+///
+/// `tokio::time::sleep` would advance the paused clock to the next tick and start more cuts, so
+/// this yields to the loop and then sleeps the thread, which does not hold up the writes on the
+/// ingester's runtime. Parts are listed only once they are written and counted.
 async fn wait_for_parts(ingester: &Ingester, parts: usize) {
-    for _ in 0..1_000 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
         if ingester.list_parts().unwrap().len() >= parts {
+            assert!(ingester.local_bytes() > 0);
             return;
         }
         tokio::task::yield_now().await;

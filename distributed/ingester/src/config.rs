@@ -314,6 +314,12 @@ impl IngesterConfig {
                 "max_local_bytes must be greater than zero".to_owned(),
             ));
         }
+        // Each would reject every write with 429 while `/-/ready` reports success.
+        if self.limits.max_tenants == 0 {
+            return Err(Error::InvalidConfig(
+                "max_tenants must be greater than zero".to_owned(),
+            ));
+        }
         let tenants = std::iter::once((None, &self.limits.per_tenant))
             .chain(self.tenant_limits.iter().map(|(id, l)| (Some(id), l)));
         for (tenant_id, limits) in tenants {
@@ -321,9 +327,16 @@ impl IngesterConfig {
                 validate_tenant_id(id)
                     .map_err(|e| Error::InvalidConfig(format!("tenant_limits: {e}")))?;
             }
+            let tenant =
+                || tenant_id.map_or_else(|| "one tenant".to_owned(), |id| format!("{id:?}"));
+            if limits.max_sample_bytes == 0 || limits.max_series_bytes == 0 {
+                return Err(Error::InvalidConfig(format!(
+                    "the samples and series of {} must each be allowed more than zero bytes",
+                    tenant()
+                )));
+            }
             if limits.max_series_bytes > MAX_TENANT_SERIES_BYTES {
-                let tenant =
-                    tenant_id.map_or_else(|| "one tenant".to_owned(), |id| format!("{id:?}"));
+                let tenant = tenant();
                 return Err(Error::InvalidConfig(format!(
                     "the series of {tenant} may use {} bytes, more than the \
                      {MAX_TENANT_SERIES_BYTES} bytes whose labels fit in one part",
@@ -334,8 +347,7 @@ impl IngesterConfig {
                 .max_sample_bytes
                 .saturating_add(limits.max_series_bytes);
             if tenant_bytes > self.limits.max_total_bytes {
-                let tenant =
-                    tenant_id.map_or_else(|| "one tenant".to_owned(), |id| format!("{id:?}"));
+                let tenant = tenant();
                 return Err(Error::InvalidConfig(format!(
                     "the samples and series of {tenant} may use {tenant_bytes} bytes, more than \
                      the {} bytes of all tenants",
@@ -448,6 +460,16 @@ mod tests {
         short_age.max_unflushed_age = Some(short_age.part_interval);
         let mut zero_cuts = IngesterConfig::new("data");
         zero_cuts.max_concurrent_cuts = 0;
+        let mut zero_tenants = IngesterConfig::new("data");
+        zero_tenants.limits.max_tenants = 0;
+        let mut zero_samples = IngesterConfig::new("data");
+        zero_samples.limits.per_tenant.max_sample_bytes = 0;
+        let mut zero_series = IngesterConfig::new("data");
+        zero_series.limits.per_tenant.max_series_bytes = 0;
+        let mut zero_override = IngesterConfig::new("data");
+        zero_override
+            .tenant_limits
+            .insert("small".to_owned(), Limits::new(0, 1 << 20, 1 << 20));
         let mut too_many_series = IngesterConfig::new("data");
         too_many_series.limits.max_total_bytes = 4 << 30;
         too_many_series.limits.per_tenant.max_series_bytes = MAX_TENANT_SERIES_BYTES + 1;
@@ -466,6 +488,10 @@ mod tests {
             bad_override,
             short_age,
             zero_cuts,
+            zero_tenants,
+            zero_samples,
+            zero_series,
+            zero_override,
             too_many_series,
         ] {
             assert!(

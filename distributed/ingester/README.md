@@ -22,12 +22,16 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   distributors write elsewhere instead of piling up samples a crash would lose.
 - Tenants are cut independently. Each tenant's sealed tables are written in order by a task of its
   own, and up to `--ingester.max-concurrent-cuts` (default 2) parts of different tenants are
-  written at a time, so one tenant's large part or a slow `fsync` does not hold up the others.
+  written at a time, so one tenant's large part or a slow `fsync` does not hold up the others. A
+  cut writes only the tables sealed when it started, so a busy tenant cannot keep it going.
+- A part is listed for upload only once it is durable and counted against
+  `--ingester.max-local-bytes`.
 - Part sequence numbers never repeat, even after parts are removed: `<storage.path>/next_seq`
   holds a high-water mark that is raised, durably, 1024 numbers at a time before they are used.
 - On restart, parts left on disk are found again and temporary files of interrupted writes are
   removed. Other files under `parts/` are left alone and logged as warnings. Parts are never
-  replayed into memory.
+  replayed into memory. On first start, a `--storage.path` that already holds other files, such
+  as a Prometheus TSDB, is refused; hidden files and `lost+found` are allowed.
 - Memory and local disk are bounded. `--ingester.max-memory-bytes` (default 1GiB) is the memory of
   the whole ingester: a quarter goes to requests being read and decoded, 32 bytes per table sample
   (128MiB) to each part being written, and the rest to samples and series, of which one tenant
@@ -45,9 +49,15 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   (default 1000) bounds the number of tenants. While local parts are full, `/-/ready` returns 503
   and they are recounted from disk every few seconds, so that parts deleted by hand free room. Tables
   that fill up between ticks, or tenants at half their memory, are written right away instead of
-  at the next tick. A request larger than one table returns 413.
+  at the next tick. Once all tenants use half the table memory, the tenants with the most samples
+  are written early, only as many as it takes to get below half. A request larger than one table
+  returns 413.
 - Requests are admitted in steps, each of which can reject them before the next costs anything:
-  1. Headers are checked, and full memory or local parts return 429 before the body is read.
+  1. Headers are checked, and full memory or local parts return 429 before the body is read. An
+     unsupported `Content-Type` returns 415 with `Accept`, an unsupported `Content-Encoding` 415
+     with `Accept-Encoding`. A missing `Content-Encoding` means snappy. A repeated
+     `X-Prom-Tenant` returns 400. Once content type and encoding are accepted, every response
+     carries the `X-Prometheus-Remote-Write-*-Written` headers, zero if nothing was written.
   2. The request reserves its `Content-Length` (or the 32MiB body limit without one) from the
      request memory. One tenant may hold half of it, so a few slow or large requests of one tenant
      cannot block the others.

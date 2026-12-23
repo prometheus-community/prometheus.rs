@@ -20,6 +20,7 @@ use std::path::Path;
 use common::{Series, TempDir, read_part, rw2_body};
 use prometheus_ingest::RW2_CONTENT_TYPE;
 use prometheus_ingester::{Error, Ingester, IngesterConfig};
+use prometheus_vortex::TEMP_FILE_PREFIX;
 
 const UP: &[(&str, &str)] = &[("__name__", "up"), ("job", "api"), ("instance", "a:9090")];
 const UP_B: &[(&str, &str)] = &[("__name__", "up"), ("job", "api"), ("instance", "b:9090")];
@@ -137,7 +138,9 @@ async fn restart_recovers_parts_and_continues_sequence() {
     assert_eq!(before.len(), 1);
 
     // A write interrupted by a crash leaves a temporary file behind.
-    let tmp = before[0].path.with_file_name(".prom-vortex.tmp.1.0.0");
+    let tmp = before[0]
+        .path
+        .with_file_name(format!("{TEMP_FILE_PREFIX}1.0.0"));
     std::fs::write(&tmp, b"partial").unwrap();
 
     let ingester = open(dir.path());
