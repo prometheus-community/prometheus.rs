@@ -14,8 +14,9 @@
 //! Stateless Rendezvous (HRW) sharding router for Distributed Prometheus.rs (`prom-router`).
 //!
 //! Normalizes incoming Remote Write 2.0 and OTAP payloads into canonical `chunk_hot_variant_v1`
-//! Arrow batches, partitions contiguous `__name__` runs across `prom-ingester` peers by
-//! `(tenant_id, __name__)`, and forwards shard batches concurrently over Arrow Flight `do_put`.
+//! Arrow batches, shards rows across `prom-ingester` peers by `(tenant_id, series_id)` (or by
+//! configured labels such as `__name__`), and forwards shard batches concurrently over Arrow
+//! Flight `do_put`.
 
 mod discovery;
 mod forward;
