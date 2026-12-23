@@ -143,8 +143,13 @@ impl CatalogView {
         self.refresh_failures.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Synchronizes to the latest commit and publishes the result, coalescing concurrent callers
-    /// onto a single object-store listing.
+    /// Refreshes and publishes a snapshot observation, coalescing concurrent callers onto a single
+    /// object-store listing.
+    ///
+    /// Because a caller joining an already in-flight refresh receives that leader's observation,
+    /// `refresh` is not guaranteed to include commits that landed after the leader started listing.
+    /// Callers that need a strictly fresh view after a known commit should use
+    /// [`ObjectStoreCatalogReader`] directly.
     pub async fn refresh(&self) -> Result<CatalogObservation> {
         let seen_gen = self
             .state
