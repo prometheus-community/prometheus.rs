@@ -23,8 +23,8 @@ use arrow_array::RecordBatch;
 use arrow_flight::FlightData;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use prometheus_ingest::{
-    DEFAULT_MAX_CANONICAL_BATCH_BYTES, IngestError, TENANT_HEADER, compact_record_batch,
-    encode_canonical_flight_data,
+    DEFAULT_MAX_INGEST_BATCH_BYTES, IngestError, TENANT_HEADER, compact_record_batch,
+    encode_ingest_flight_data,
 };
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status};
@@ -130,7 +130,7 @@ impl FlightForwarder {
     pub fn new(timeout: Duration) -> Self {
         Self {
             timeout,
-            max_batch_bytes: DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+            max_batch_bytes: DEFAULT_MAX_INGEST_BATCH_BYTES,
             channels: RwLock::new(HashMap::new()),
             peer_limits: RwLock::new(HashMap::new()),
         }
@@ -138,7 +138,7 @@ impl FlightForwarder {
 
     /// Sets the maximum encoded canonical Flight batch size sent to a peer before splitting.
     ///
-    /// Defaults to [`DEFAULT_MAX_CANONICAL_BATCH_BYTES`] (32 MiB). If a peer rejects a batch with
+    /// Defaults to [`DEFAULT_MAX_INGEST_BATCH_BYTES`] (32 MiB). If a peer rejects a batch with
     /// a lower limit, the forwarder also adapts and caches that peer's smaller limit automatically.
     pub fn with_max_batch_bytes(mut self, max_bytes: usize) -> Result<Self, IngestError> {
         if max_bytes == 0 {
@@ -267,7 +267,7 @@ impl ShardForwarder for FlightForwarder {
                 }
 
                 // `Endpoint::timeout` only bounds waiting for initial response headers, whereas
-                // `CanonicalFlightService::do_put` returns headers immediately and runs ingestion
+                // `IngestFlightService::do_put` returns headers immediately and runs ingestion
                 // while the client drains the ack stream. Wrap the whole call under one shared
                 // deadline across any adaptive re-splits.
                 let send_res = tokio::time::timeout(
@@ -403,7 +403,7 @@ fn encode_bounded_flight_chunks(
     hard_limit: usize,
 ) -> Result<EncodedFlightChunks, IngestError> {
     let total_rows = batch.num_rows();
-    let initial = encode_canonical_flight_data(tenant_id, batch)?;
+    let initial = encode_ingest_flight_data(tenant_id, batch)?;
     let initial_bytes = chunk_size_bytes(&initial);
     if initial_bytes <= target_limit {
         return Ok(EncodedFlightChunks {
@@ -436,7 +436,7 @@ fn encode_bounded_flight_chunks(
     let mut stack = vec![(mid, total_rows - mid), (0, mid)];
     while let Some((start, len)) = stack.pop() {
         let compacted = compact_record_batch(&batch.slice(start, len))?;
-        let frames = encode_canonical_flight_data(tenant_id, &compacted)?;
+        let frames = encode_ingest_flight_data(tenant_id, &compacted)?;
         let size_bytes = chunk_size_bytes(&frames);
         if size_bytes <= target_limit || (len <= 1 && size_bytes <= hard_limit) {
             frames_out.extend(frames);
@@ -577,7 +577,7 @@ mod tests {
     fn map_flight_status_preserves_permanent_internal_and_payload_limit_errors() {
         let too_large = map_flight_status(
             IngestError::PayloadTooLarge { limit: 16 * 1024 }.grpc_status(),
-            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+            DEFAULT_MAX_INGEST_BATCH_BYTES,
         );
         assert!(matches!(
             too_large,
@@ -586,7 +586,7 @@ mod tests {
 
         let rate_limited = map_flight_status(
             IngestError::RateLimited("disk 85%".to_owned()).grpc_status(),
-            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+            DEFAULT_MAX_INGEST_BATCH_BYTES,
         );
         assert!(matches!(rate_limited, IngestError::RateLimited(_)));
 
@@ -598,7 +598,7 @@ mod tests {
 
         let from_invalid_cfg = map_flight_status(
             IngestError::InvalidConfig("bad ingester config".to_owned()).grpc_status(),
-            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+            DEFAULT_MAX_INGEST_BATCH_BYTES,
         );
         assert!(matches!(from_invalid_cfg, IngestError::Internal(_)));
         assert_eq!(from_invalid_cfg.http_status_code(), 500);
@@ -606,7 +606,7 @@ mod tests {
 
         let from_internal = map_flight_status(
             IngestError::Internal("corrupt chunk".to_owned()).grpc_status(),
-            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+            DEFAULT_MAX_INGEST_BATCH_BYTES,
         );
         assert!(matches!(from_internal, IngestError::Internal(_)));
 
@@ -617,7 +617,7 @@ mod tests {
             Status::cancelled("reset"),
             Status::unknown("transport error"),
         ] {
-            let mapped = map_flight_status(retryable, DEFAULT_MAX_CANONICAL_BATCH_BYTES);
+            let mapped = map_flight_status(retryable, DEFAULT_MAX_INGEST_BATCH_BYTES);
             assert!(
                 matches!(mapped, IngestError::Unavailable(_)),
                 "expected Unavailable, got {mapped:?}"
@@ -626,7 +626,7 @@ mod tests {
 
         let invalid_arg = map_flight_status(
             IngestError::InvalidRequest("bad schema".to_owned()).grpc_status(),
-            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+            DEFAULT_MAX_INGEST_BATCH_BYTES,
         );
         assert!(matches!(invalid_arg, IngestError::InvalidRequest(_)));
     }

@@ -30,8 +30,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use futures_util::Stream;
 use prometheus_ingest::{
-    CanonicalBatch, CanonicalBatchSink, CanonicalFlightService, HEADER_WRITTEN_SAMPLES,
-    IngestError, OtapConfig, OtapMetricBatch, RW2_CONTENT_TYPE, Rw2Config, TENANT_HEADER,
+    HEADER_WRITTEN_SAMPLES, IngestError, IngestFlightService, IngestRequest, IngestSink,
+    OtapConfig, OtapMetricBatch, RW2_CONTENT_TYPE, Rw2Config, TENANT_HEADER,
     encode_otap_flight_data,
 };
 use prometheus_router::{
@@ -122,10 +122,10 @@ impl MockIngester {
     }
 }
 
-impl CanonicalBatchSink for MockIngester {
+impl IngestSink for MockIngester {
     fn ingest(
         &self,
-        batch: CanonicalBatch,
+        batch: IngestRequest,
     ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>> {
         Box::pin(async move {
             if self.hang.load(Ordering::Acquire) {
@@ -219,7 +219,7 @@ async fn spawn_mock_ingester_with_max_bytes(
     max_batch_bytes: usize,
 ) -> (Peer, Arc<MockIngester>, tokio::task::JoinHandle<()>) {
     let sink = Arc::new(MockIngester::new());
-    let svc = CanonicalFlightService::new(Arc::clone(&sink))
+    let svc = IngestFlightService::new(Arc::clone(&sink))
         .with_max_batch_bytes(max_batch_bytes)
         .unwrap()
         .into_server();
@@ -236,8 +236,7 @@ async fn spawn_mock_ingester_with_max_bytes(
 }
 
 async fn spawn_mock_ingester(id: &str) -> (Peer, Arc<MockIngester>, tokio::task::JoinHandle<()>) {
-    spawn_mock_ingester_with_max_bytes(id, prometheus_ingest::DEFAULT_MAX_CANONICAL_BATCH_BYTES)
-        .await
+    spawn_mock_ingester_with_max_bytes(id, prometheus_ingest::DEFAULT_MAX_INGEST_BATCH_BYTES).await
 }
 
 type Rw2Series<'a> = (&'a str, &'a str, &'a str, &'a [(i64, f64)]);
@@ -941,7 +940,7 @@ async fn forwarder_times_out_when_ingester_sink_hangs_after_response_headers() {
     ));
     let body = encode_rw2_snappy(&[("up", "api", "pod-1", &[(1_000, 1.0)])]);
     let mut decoder = prometheus_ingest::Rw2Decoder::new(Rw2Config::default());
-    let decoded = decoder
+    let (decoded, _) = decoder
         .decode_http(RW2_CONTENT_TYPE, ["snappy"], &body)
         .unwrap();
 
@@ -1075,7 +1074,7 @@ async fn ingester_internal_error_maps_to_http_500_and_grpc_internal() {
     let router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![p0]))));
     let body = encode_rw2_snappy(&[("up", "api", "pod-1", &[(1_000, 1.0)])]);
     let mut decoder = prometheus_ingest::Rw2Decoder::new(Rw2Config::default());
-    let decoded = decoder
+    let (decoded, _) = decoder
         .decode_http(RW2_CONTENT_TYPE, ["snappy"], &body)
         .unwrap();
 
@@ -1100,7 +1099,7 @@ async fn forwarder_reuses_single_connection_across_concurrent_timeouts() {
 
     let accepted = Arc::new(AtomicUsize::new(0));
     let sink = Arc::new(MockIngester::new());
-    let svc = CanonicalFlightService::new(Arc::clone(&sink)).into_server();
+    let svc = IngestFlightService::new(Arc::clone(&sink)).into_server();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let accepted_srv = Arc::clone(&accepted);
@@ -1122,7 +1121,7 @@ async fn forwarder_reuses_single_connection_across_concurrent_timeouts() {
 
     let body = encode_rw2_snappy(&[("up", "api", "pod-1", &[(1_000, 1.0)])]);
     let mut decoder = prometheus_ingest::Rw2Decoder::new(Rw2Config::default());
-    let decoded = decoder
+    let (decoded, _) = decoder
         .decode_http(RW2_CONTENT_TYPE, ["snappy"], &body)
         .unwrap();
 
@@ -1162,7 +1161,7 @@ async fn forwarder_reconnects_automatically_after_ingester_restart() {
 
     let accepted = Arc::new(AtomicUsize::new(0));
     let sink1 = Arc::new(MockIngester::new());
-    let svc1 = CanonicalFlightService::new(Arc::clone(&sink1)).into_server();
+    let svc1 = IngestFlightService::new(Arc::clone(&sink1)).into_server();
     let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener1.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1186,7 +1185,7 @@ async fn forwarder_reconnects_automatically_after_ingester_restart() {
 
     let body = encode_rw2_snappy(&[("up", "api", "pod-1", &[(1_000, 1.0)])]);
     let mut decoder = prometheus_ingest::Rw2Decoder::new(Rw2Config::default());
-    let decoded = decoder
+    let (decoded, _) = decoder
         .decode_http(RW2_CONTENT_TYPE, ["snappy"], &body)
         .unwrap();
 
@@ -1213,7 +1212,7 @@ async fn forwarder_reconnects_automatically_after_ingester_restart() {
 
     // Restart an ingester on the same address: tonic's Channel reconnects with one new connection.
     let sink2 = Arc::new(MockIngester::new());
-    let svc2 = CanonicalFlightService::new(Arc::clone(&sink2)).into_server();
+    let svc2 = IngestFlightService::new(Arc::clone(&sink2)).into_server();
     let listener2 = tokio::net::TcpListener::bind(addr).await.unwrap();
     let accepted2 = Arc::clone(&accepted);
     let handle2 = tokio::spawn(async move {

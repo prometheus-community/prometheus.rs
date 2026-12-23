@@ -30,8 +30,8 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use prometheus_ingest::{
-    DEFAULT_TENANT_ID, IngestBatch, IngestError, OtapBatchSink, OtapConfig, OtapFlightService,
-    Rw2Config, Rw2Decoder, Rw2ResponseHeaders, TENANT_HEADER,
+    DEFAULT_TENANT_ID, IngestError, IngestStats, OtapBatchSink, OtapConfig, OtapFlightService,
+    PromBatch, Rw2Config, Rw2Decoder, Rw2ResponseHeaders, TENANT_HEADER,
 };
 use tonic::metadata::MetadataMap;
 use tonic::{Request as TonicRequest, Response as TonicResponse, Status, Streaming};
@@ -133,8 +133,8 @@ async fn rw2_write_handler(
     };
 
     let mut decoder = Rw2Decoder::new(state.rw2_config.clone());
-    let decoded = match decoder.decode_http(content_type, encodings, &raw_body) {
-        Ok(batch) => batch,
+    let (decoded, _) = match decoder.decode_http(content_type, encodings, &raw_body) {
+        Ok(out) => out,
         Err(err) => {
             let status = StatusCode::from_u16(err.http_status_code())
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -267,7 +267,8 @@ impl RouterOtapSink {
 impl OtapBatchSink for RouterOtapSink {
     fn ingest(
         &self,
-        batch: IngestBatch,
+        batch: PromBatch,
+        _stats: IngestStats,
     ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>> {
         Box::pin(async move {
             self.router
