@@ -902,6 +902,26 @@ impl<'a> BinaryColAccessor<'a> {
     }
 
     #[inline]
+    fn get(&self, row: usize) -> Option<&'a [u8]> {
+        match self {
+            Self::Binary(arr) => arr.is_valid(row).then(|| arr.value(row)),
+            Self::BinaryView(arr) => arr.is_valid(row).then(|| arr.value(row)),
+            Self::DictU8(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+            Self::DictU16(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+            Self::DictU32(d, vals) => d.is_valid(row).then(|| {
+                let idx = d.keys().value(row) as usize;
+                vals.is_valid(idx).then(|| vals.value(idx))
+            })?,
+        }
+    }
+
+    #[inline]
     fn eq_valid_rows(&self, a: usize, b: usize) -> bool {
         match self {
             Self::Binary(arr) => arr.is_valid(a) && arr.is_valid(b) && arr.value(a) == arr.value(b),
@@ -1406,6 +1426,38 @@ fn write_otlp_f64(out: &mut String, v: f64) {
     }
 }
 
+/// Appends RFC 4648 standard Base64 (`+`, `/`, `=` padding) matching Go
+/// `base64.StdEncoding.EncodeToString` without adding a crate dependency.
+fn write_base64_std(out: &mut String, bytes: &[u8]) {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    out.reserve(bytes.len().div_ceil(3) * 4);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+        let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem {
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+}
+
 /// Label value referencing either borrowed Arrow string memory or the reusable numeric scratch
 /// formatting buffer on [`OtapNormalizer`].
 #[derive(Clone, Copy)]
@@ -1600,7 +1652,16 @@ impl<'a> AttrTable<'a> {
                 }
                 LabelVal::Borrowed(if c.value(row) { "true" } else { "false" })
             }
-            // Map, Slice, and Bytes attributes are skipped when converting to flat Prometheus labels.
+            ATTR_TYPE_BYTES => {
+                let bytes = self.bytes_col.as_ref()?.get(row)?;
+                if bytes.is_empty() {
+                    return None;
+                }
+                let start = fmt_buf.len();
+                write_base64_std(fmt_buf, bytes);
+                LabelVal::Arena(start, fmt_buf.len())
+            }
+            // CBOR-encoded Map (5) and Slice (6) attributes (`ser` column) are skipped in MVP.
             _ => return None,
         };
         Some((key, val))
@@ -1638,6 +1699,16 @@ impl<'a> AttrTable<'a> {
                 }
                 Cow::Borrowed(if c.value(row) { "true" } else { "false" })
             }
+            ATTR_TYPE_BYTES => {
+                let bytes = self.bytes_col.as_ref()?.get(row)?;
+                if bytes.is_empty() {
+                    return None;
+                }
+                let mut s = String::new();
+                write_base64_std(&mut s, bytes);
+                Cow::Owned(s)
+            }
+            // CBOR-encoded Map (5) and Slice (6) attributes (`ser` column) are skipped in MVP.
             _ => return None,
         };
         Some((key, val))
@@ -3991,8 +4062,12 @@ mod tests {
         for m in &labels {
             assert_eq!(m.get("slot").map(String::as_str), Some("42"));
             assert!(!m.contains_key("replica"));
-            assert!(!m.contains_key("raw"));
             assert!(!m.contains_key("empty_k"));
+            if m.get("offset").map(String::as_str) == Some("-0") {
+                assert_eq!(m.get("raw").map(String::as_str), Some("3q0="));
+            } else {
+                assert!(!m.contains_key("raw"));
+            }
         }
     }
 
@@ -4358,5 +4433,90 @@ mod tests {
         assert_eq!(labels.get("huge").map(String::as_str), Some("1e+21"));
         assert_eq!(labels.get("pos_inf").map(String::as_str), Some("Infinity"));
         assert_eq!(labels.get("neg_inf").map(String::as_str), Some("-Infinity"));
+    }
+
+    #[test]
+    fn encodes_otlp_bytes_attributes_as_standard_base64() {
+        for &(raw, expected) in &[
+            (b"".as_slice(), ""),
+            (b"f".as_slice(), "Zg=="),
+            (b"fo".as_slice(), "Zm8="),
+            (b"foo".as_slice(), "Zm9v"),
+            (b"\xde\xad\xbe\xef".as_slice(), "3q2+7w=="),
+            (b"\xfb\xff\xfe".as_slice(), "+//+"),
+        ] {
+            let mut out = String::new();
+            write_base64_std(&mut out, raw);
+            assert_eq!(out, expected);
+        }
+
+        // Two data points differing only by a Bytes attribute must remain distinct series, and
+        // promoted ResourceAttrs Bytes must also base64-encode via `read_cow`.
+        let metrics = build_univariate_metrics(&["bin_metric"], &[0], false);
+        let dp = simple_dp(
+            &[0, 1],
+            &[0, 0],
+            &[1_000_000_000, 2_000_000_000],
+            &[1.0, 2.0],
+        );
+        let dp_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("bytes", DataType::Binary, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32, 0, 1])),
+                Arc::new(StringArray::from(vec!["payload", "empty_bin", "payload"])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_BYTES; 3])),
+                Arc::new(BinaryArray::from(vec![
+                    Some(b"f".as_slice()),
+                    Some(b"".as_slice()),
+                    Some(b"fo".as_slice()),
+                ])),
+            ],
+        )
+        .unwrap();
+        let res_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("bytes", DataType::Binary, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(StringArray::from(vec!["res_bin"])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_BYTES])),
+                Arc::new(BinaryArray::from(vec![Some(b"foo".as_slice())])),
+            ],
+        )
+        .unwrap();
+
+        let otap = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, metrics)
+            .with_table(OtapPayloadType::NumberDataPoints, dp)
+            .with_table(OtapPayloadType::NumberDpAttrs, dp_attrs)
+            .with_table(OtapPayloadType::ResourceAttrs, res_attrs);
+        let cfg = OtapConfig::default()
+            .with_promote_all_resource_attributes(true)
+            .unwrap();
+        let (out, stats) = OtapNormalizer::new(cfg).normalize(&otap).unwrap();
+        assert_eq!(out.batch.num_rows(), 2);
+        assert_eq!(stats.series, 2);
+        let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
+        let l0 = decode_labels(&out.batch, &hot_labels, 0);
+        let l1 = decode_labels(&out.batch, &hot_labels, 1);
+        let mut payloads = vec![
+            l0.get("payload").unwrap().as_str(),
+            l1.get("payload").unwrap().as_str(),
+        ];
+        payloads.sort_unstable();
+        assert_eq!(payloads, vec!["Zg==", "Zm8="]);
+        for m in [&l0, &l1] {
+            assert_eq!(m.get("res_bin").map(String::as_str), Some("Zm9v"));
+            assert!(!m.contains_key("empty_bin"));
+        }
     }
 }
