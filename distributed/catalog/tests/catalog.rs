@@ -1135,6 +1135,68 @@ async fn cancelled_refresh_releases_leadership_for_waiter() {
 }
 
 #[tokio::test]
+async fn failed_refresh_releases_leadership_for_waiter() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    writer
+        .register_l0(vec![descriptor("f1", "t1", 0, 100, 200, &["up"])])
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let reader = Arc::new(
+        ObjectStoreCatalog::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap(),
+    );
+    assert_eq!(reader.refresh().await.unwrap(), 1);
+
+    writer
+        .register_l0(vec![descriptor("f2", "t1", 0, 200, 300, &["up"])])
+        .await
+        .unwrap();
+    writer
+        .register_l0(vec![descriptor("f3", "t1", 0, 300, 400, &["up"])])
+        .await
+        .unwrap();
+
+    // Hide commit 2 from the leader's initial listing and its one gap re-list so the leader fails,
+    // then let the waiting caller retry and advance the snapshot to version 3.
+    let (gate, entered, release) = Gate::new();
+    {
+        let mut f = faulty.faults.lock().unwrap();
+        f.hidden_list_path = Some("v1/catalog/commits/00000000000000000002.commit.json".to_owned());
+        f.hidden_list_calls = Some(2);
+        f.gate_list_once = Some(gate);
+    }
+
+    let leader = {
+        let cat = Arc::clone(&reader);
+        tokio::spawn(async move { cat.refresh().await })
+    };
+    entered.notified().await;
+
+    let waiter = {
+        let cat = Arc::clone(&reader);
+        tokio::spawn(async move { cat.refresh().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    release.notify_one();
+
+    let err = leader.await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CatalogError::MissingCommit {
+                expected: 2,
+                found: 3
+            }
+        ),
+        "expected MissingCommit(2, 3), got {err:?}"
+    );
+    assert_eq!(waiter.await.unwrap().unwrap(), 3);
+}
+
+#[tokio::test]
 async fn compaction_retry_does_not_join_stale_in_flight_refresh() {
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let external = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(10)).unwrap();
