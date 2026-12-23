@@ -250,6 +250,9 @@ impl FileDescriptor {
 
 /// Tombstone recorded when a compaction retires an active file, retained for asynchronous GC grace
 /// periods so in-flight queriers finish reading safely.
+///
+/// The GC grace period must exceed the largest [`CatalogView::max_staleness`] across queriers plus
+/// the longest query duration, because a view can still return retired files until it refreshes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetiredFile {
     /// Retired file identifier.
@@ -328,6 +331,10 @@ pub struct CompactionCommit {
     /// Newly uploaded compacted files to activate atomically.
     pub new_outputs: Vec<FileDescriptor>,
     /// Unix millisecond timestamp stamped onto retired tombstones for GC grace periods.
+    ///
+    /// The GC grace period must exceed the largest [`CatalogView::max_staleness`] across queriers
+    /// plus the longest query duration, because a [`CatalogView`] can still return retired files
+    /// until its cached snapshot refreshes and in-flight queries finish.
     pub retired_at_ms: i64,
 }
 
