@@ -1668,20 +1668,18 @@ impl<'a> AttrTable<'a> {
     }
 
     /// Reads `(key, Cow<'a, str>)` for small metadata tables (`ResourceAttrs`, `ScopeAttrs`).
+    ///
+    /// Preserves empty string values so `build_promoted_resources` can distinguish an explicit
+    /// empty `service.namespace=""` (`job="/<service.name>"`) from an absent attribute, matching
+    /// Go `setResourceContext`. Callers filter empty values before emitting Prometheus labels.
     fn read_cow(&self, row: usize) -> Option<(&'a str, Cow<'a, str>)> {
         let key = self.key.get(row)?;
         if key.is_empty() || self.attr_type.is_null(row) {
             return None;
         }
         let val = match self.attr_type.value(row) {
-            ATTR_TYPE_EMPTY => return None,
-            ATTR_TYPE_STR => {
-                let s = self.str_col.as_ref()?.get(row)?;
-                if s.is_empty() {
-                    return None;
-                }
-                Cow::Borrowed(s)
-            }
+            ATTR_TYPE_EMPTY => Cow::Borrowed(""),
+            ATTR_TYPE_STR => Cow::Borrowed(self.str_col.as_ref()?.get(row)?),
             ATTR_TYPE_INT => Cow::Owned(self.int_col.as_ref()?.get(row)?.to_string()),
             ATTR_TYPE_DOUBLE => {
                 let c = self.double_col?;
@@ -1702,11 +1700,12 @@ impl<'a> AttrTable<'a> {
             ATTR_TYPE_BYTES => {
                 let bytes = self.bytes_col.as_ref()?.get(row)?;
                 if bytes.is_empty() {
-                    return None;
+                    Cow::Borrowed("")
+                } else {
+                    let mut s = String::new();
+                    write_base64_std(&mut s, bytes);
+                    Cow::Owned(s)
                 }
-                let mut s = String::new();
-                write_base64_std(&mut s, bytes);
-                Cow::Owned(s)
             }
             // CBOR-encoded Map (5) and Slice (6) attributes (`ser` column) are skipped in MVP.
             _ => return None,
@@ -1826,6 +1825,7 @@ fn build_promoted_resources<'a>(
         let mut instance = None;
         if config.translate_service_to_job_instance {
             if let Some(inst) = service_instance_id
+                && !inst.is_empty()
                 && !config.ingest.is_replica_label("instance")
             {
                 instance = Some(inst.to_owned());
@@ -1833,16 +1833,24 @@ fn build_promoted_resources<'a>(
             if let Some(svc_name) = service_name
                 && !config.ingest.is_replica_label("job")
             {
-                job = Some(match service_namespace {
-                    Some(ns) if !ns.is_empty() => format!("{ns}/{svc_name}"),
-                    _ => svc_name.to_owned(),
-                });
+                // Match Go `setResourceContext`: presence of `service.namespace` prefixes `<ns>/`
+                // even when `<ns>` is empty (`"/<service.name>"`), while empty final `job` is dropped.
+                let derived = match service_namespace {
+                    Some(ns) => format!("{ns}/{svc_name}"),
+                    None => svc_name.to_owned(),
+                };
+                if !derived.is_empty() {
+                    job = Some(derived);
+                }
             }
         }
 
         let mut promoted: Vec<(&'a str, Cow<'a, str>)> = Vec::new();
         for (k, v) in attrs {
-            if config.should_promote_resource_attr(k) && !config.ingest.is_replica_label(k) {
+            if !v.is_empty()
+                && config.should_promote_resource_attr(k)
+                && !config.ingest.is_replica_label(k)
+            {
                 promoted.push((*k, v.clone()));
             }
         }
@@ -1870,6 +1878,9 @@ fn build_scope_attrs<'a>(
     for (&scope_id, attrs) in raw_scope_attrs {
         let mut prefixed = Vec::with_capacity(attrs.len());
         for (k, v) in attrs {
+            if v.is_empty() {
+                continue;
+            }
             let label = format!("otel_scope_{k}");
             if !ingest.is_replica_label(&label) {
                 prefixed.push((label, v.clone()));
@@ -3907,6 +3918,42 @@ mod tests {
         assert_eq!(labels2.get("job").map(String::as_str), Some("dp-job"));
         assert!(!labels2.contains_key("instance"));
         assert!(!labels2.contains_key("otel_scope_name"));
+
+        // Explicit empty `service.namespace=""` prefixes `/` matching Go `setResourceContext`,
+        // while empty promoted resource attributes are still omitted.
+        let empty_ns_res = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16; 3])),
+                Arc::new(StringArray::from(vec![
+                    "service.namespace",
+                    "service.name",
+                    "empty.promoted",
+                ])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR; 3])),
+                Arc::new(StringArray::from(vec![Some(""), Some("api"), Some("")])),
+            ],
+        )
+        .unwrap();
+        let empty_ns_batch = OtapMetricBatch::default()
+            .with_table(
+                OtapPayloadType::UnivariateMetrics,
+                build_univariate_metrics(&["up"], &[0], false),
+            )
+            .with_table(
+                OtapPayloadType::NumberDataPoints,
+                simple_dp(&[0], &[0], &[1_000_000_000], &[1.0]),
+            )
+            .with_table(OtapPayloadType::ResourceAttrs, empty_ns_res);
+        let (out3, _) = norm.normalize(&empty_ns_batch).unwrap();
+        let labels3 = decode_labels(&out3.batch, &hot_labels, 0);
+        assert_eq!(labels3.get("job").map(String::as_str), Some("/api"));
+        assert!(!labels3.contains_key("empty.promoted"));
     }
 
     #[test]
