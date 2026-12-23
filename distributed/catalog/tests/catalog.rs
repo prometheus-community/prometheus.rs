@@ -36,7 +36,7 @@ use prometheus_catalog::{
     ObjectStoreCatalogWriter, PruneQuery, Resolution, run_catalog_refresh,
 };
 use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Barrier, Notify, watch};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -100,11 +100,22 @@ fn fast_config(checkpoint_interval: u64) -> ObjectStoreCatalogConfig {
 
 async fn run_concurrent_register_l0_suite(store: Arc<dyn ObjectStore>) {
     let writers = 12usize;
+    let faulty = Arc::new(FaultStore::new(
+        Arc::clone(&store),
+        Faults {
+            put_barrier: Some((
+                "v1/catalog/commits/00000000000000000001.commit.json".to_owned(),
+                Arc::new(Barrier::new(writers)),
+                writers,
+            )),
+            ..Faults::default()
+        },
+    ));
     let mut handles = Vec::with_capacity(writers);
     for i in 0..writers {
-        let store = Arc::clone(&store);
+        let writer_store = Arc::clone(&faulty) as Arc<dyn ObjectStore>;
         handles.push(tokio::spawn(async move {
-            let cat = ObjectStoreCatalogWriter::new(store, fast_config(5)).unwrap();
+            let cat = ObjectStoreCatalogWriter::new(writer_store, fast_config(5)).unwrap();
             let desc = descriptor(
                 &format!("l0-{i:02}"),
                 "team-a",
@@ -125,6 +136,11 @@ async fn run_concurrent_register_l0_suite(store: Arc<dyn ObjectStore>) {
     }
     versions.sort_unstable();
     assert_eq!(versions, (1..=writers as u64).collect::<Vec<_>>());
+    let collisions = faulty.put_already_exists.load(Ordering::SeqCst);
+    assert!(
+        collisions >= writers - 1,
+        "expected deterministic AlreadyExists contention across {writers} writers, got {collisions}"
+    );
 
     // Fresh reader replays all committed L0 registrations.
     let reader = ObjectStoreCatalogReader::new(store, fast_config(5)).unwrap();
@@ -297,9 +313,22 @@ async fn run_compaction_cas_race_suite(store: Arc<dyn ObjectStore>) {
 
     // Two compactors race on overlapping inputs ["a", "b"]; one must succeed and one must fail
     // with Conflict. A third compactor compacts disjoint ["c", "d"] concurrently and must succeed.
-    let c1_store = Arc::clone(&store);
-    let c2_store = Arc::clone(&store);
-    let c3_store = Arc::clone(&store);
+    // Hold all three before commit 2's PUT so contention is deterministic even on single-threaded
+    // `InMemory` runs.
+    let faulty = Arc::new(FaultStore::new(
+        Arc::clone(&store),
+        Faults {
+            put_barrier: Some((
+                "v1/catalog/commits/00000000000000000002.commit.json".to_owned(),
+                Arc::new(Barrier::new(3)),
+                3,
+            )),
+            ..Faults::default()
+        },
+    ));
+    let c1_store = Arc::clone(&faulty) as Arc<dyn ObjectStore>;
+    let c2_store = Arc::clone(&faulty) as Arc<dyn ObjectStore>;
+    let c3_store = Arc::clone(&faulty) as Arc<dyn ObjectStore>;
 
     let h1 = tokio::spawn(async move {
         let cat = ObjectStoreCatalogWriter::new(c1_store, fast_config(10)).unwrap();
@@ -332,6 +361,11 @@ async fn run_compaction_cas_race_suite(store: Arc<dyn ObjectStore>) {
     let r1 = h1.await.unwrap();
     let r2 = h2.await.unwrap();
     let r3 = h3.await.unwrap();
+    let collisions = faulty.put_already_exists.load(Ordering::SeqCst);
+    assert!(
+        collisions >= 2,
+        "expected deterministic AlreadyExists contention across 3 compactors, got {collisions}"
+    );
 
     assert!(r3.is_ok(), "disjoint compaction must succeed, got {r3:?}");
     match (&r1, &r2) {
@@ -662,6 +696,9 @@ struct Faults {
     capture_then_gate_list_once: Option<Gate>,
     /// One-shot gate pausing the next `put_opts` for an exact object path before writing.
     gate_put_path_once: Option<(String, Gate)>,
+    /// One-shot barrier holding `remaining` concurrent `put_opts` calls on an exact object path
+    /// before writing to `inner`, forcing deterministic `AlreadyExists` contention.
+    put_barrier: Option<(String, Arc<Barrier>, usize)>,
     /// One-shot gate pausing the next `get_opts` matching a prefix before reading.
     gate_get_prefix_once: Option<(String, Gate)>,
 }
@@ -672,6 +709,7 @@ struct FaultStore {
     faults: Mutex<Faults>,
     commit_get_calls: AtomicU64,
     list_calls: AtomicUsize,
+    put_already_exists: AtomicUsize,
     range_gets: Mutex<Vec<(String, Option<GetRange>)>>,
 }
 
@@ -682,6 +720,7 @@ impl FaultStore {
             faults: Mutex::new(faults),
             commit_get_calls: AtomicU64::new(0),
             list_calls: AtomicUsize::new(0),
+            put_already_exists: AtomicUsize::new(0),
             range_gets: Mutex::new(Vec::new()),
         }
     }
@@ -708,6 +747,20 @@ impl FaultStore {
         matches
             .then(|| f.gate_put_path_once.take().map(|(_, g)| g))
             .flatten()
+    }
+
+    fn take_put_barrier(&self, path: &ObjectPath) -> Option<Arc<Barrier>> {
+        let mut f = self.faults.lock().unwrap();
+        let (target, barrier, remaining) = f.put_barrier.as_mut()?;
+        if target.as_str() != path.as_ref() {
+            return None;
+        }
+        let b = Arc::clone(barrier);
+        *remaining -= 1;
+        if *remaining == 0 {
+            f.put_barrier = None;
+        }
+        Some(b)
     }
 
     fn take_get_gate(&self, path: &ObjectPath) -> Option<Gate> {
@@ -787,6 +840,9 @@ impl ObjectStore for FaultStore {
         if let Some(gate) = self.take_put_gate(location) {
             gate.wait().await;
         }
+        if let Some(barrier) = self.take_put_barrier(location) {
+            barrier.wait().await;
+        }
         let (fail_put, fake_exists, fake_timeout) = {
             let mut f = self.faults.lock().unwrap();
             let fail = f
@@ -813,7 +869,15 @@ impl ObjectStore for FaultStore {
                 )),
             });
         }
-        let res = self.inner.put_opts(location, payload, opts).await?;
+        let res = match self.inner.put_opts(location, payload, opts).await {
+            Ok(res) => res,
+            Err(err) => {
+                if matches!(err, object_store::Error::AlreadyExists { .. }) {
+                    self.put_already_exists.fetch_add(1, Ordering::SeqCst);
+                }
+                return Err(err);
+            }
+        };
         if fake_exists {
             return Err(object_store::Error::AlreadyExists {
                 path: location.to_string(),
