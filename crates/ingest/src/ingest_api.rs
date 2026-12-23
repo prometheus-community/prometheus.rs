@@ -424,13 +424,17 @@ impl IngestStreamDecoder {
                         ));
                     }
                 } else {
-                    // Reject unexpected top-level or nested columns by default even without a
-                    // pinned `SchemaConfig`, while still accepting any valid hot-label set.
+                    // Reject unexpected columns, field differences, and bogus or missing schema
+                    // metadata by default even without a pinned `SchemaConfig`, while still
+                    // accepting any valid hot-label set.
                     let canonical_cfg = SchemaConfig::new(hot_labels)
                         .map_err(|e| IngestError::InvalidRequest(e.to_string()))?;
-                    if schema.fields() != hot_variant_schema(&canonical_cfg).fields() {
+                    let expected = hot_variant_schema(&canonical_cfg);
+                    if schema.fields() != expected.fields()
+                        || schema.metadata() != expected.metadata()
+                    {
                         return Err(IngestError::InvalidRequest(
-                            "incoming IngestAPI Flight schema contains unexpected columns or field differences"
+                            "incoming IngestAPI Flight schema does not match canonical chunk_hot_variant_v1 fields or metadata"
                                 .to_owned(),
                         ));
                     }
@@ -1175,17 +1179,68 @@ mod tests {
         ));
         let extended = Schema::new_with_metadata(extra_fields, base.metadata().clone());
         let mut dict_tracker = DictionaryTracker::new(false);
-        let extended_frame = FlightData::from(
+        let mut extended_frame = FlightData::from(
             IpcDataGenerator::default().schema_to_bytes_with_dictionary_tracker(
                 &extended,
                 &mut dict_tracker,
                 &IpcWriteOptions::default(),
             ),
         );
+        extended_frame.flight_descriptor = Some(FlightDescriptor {
+            r#type: DescriptorType::Path as i32,
+            cmd: Vec::new().into(),
+            path: vec![INGEST_API_PATH.to_owned(), "tenant-a".to_owned()],
+        });
         assert!(matches!(
             decode_ingest_flight_data(&[extended_frame], DEFAULT_MAX_INGEST_BATCH_BYTES),
             Err(IngestError::InvalidRequest(_))
         ));
+
+        // Bogus or missing schema metadata (`prom.schema.version`, `prom.layout`, `prom.hot_labels`)
+        // must also be rejected when no `expected_schema` is configured.
+        let base_fields: Vec<arrow_schema::Field> =
+            base.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let mut bogus_meta = base.metadata().clone();
+        bogus_meta.insert(
+            prometheus_schema::META_SCHEMA_VERSION.to_owned(),
+            "bogus".to_owned(),
+        );
+        bogus_meta.insert(
+            prometheus_schema::META_LAYOUT.to_owned(),
+            "bogus".to_owned(),
+        );
+        let mut bad_hot_meta = base.metadata().clone();
+        bad_hot_meta.insert(
+            prometheus_schema::META_HOT_LABELS.to_owned(),
+            "other".to_owned(),
+        );
+        for (case, meta) in [
+            ("bogus_version_and_layout", bogus_meta),
+            ("missing_metadata", Default::default()),
+            ("mismatched_hot_labels", bad_hot_meta),
+        ] {
+            let bad_schema = Schema::new_with_metadata(base_fields.clone(), meta);
+            let mut tracker = DictionaryTracker::new(false);
+            let mut frame = FlightData::from(
+                IpcDataGenerator::default().schema_to_bytes_with_dictionary_tracker(
+                    &bad_schema,
+                    &mut tracker,
+                    &IpcWriteOptions::default(),
+                ),
+            );
+            frame.flight_descriptor = Some(FlightDescriptor {
+                r#type: DescriptorType::Path as i32,
+                cmd: Vec::new().into(),
+                path: vec![INGEST_API_PATH.to_owned(), "tenant-a".to_owned()],
+            });
+            assert!(
+                matches!(
+                    decode_ingest_flight_data(&[frame], DEFAULT_MAX_INGEST_BATCH_BYTES),
+                    Err(IngestError::InvalidRequest(_))
+                ),
+                "expected InvalidRequest for case={case}"
+            );
+        }
 
         // Custom canonical hot-label sets remain accepted when no expected schema is pinned.
         let custom_cfg = SchemaConfig::new(["job"]).unwrap();
