@@ -238,6 +238,7 @@ struct ActiveTableDecoder {
     payload_type: OtapPayloadType,
     schema: Arc<Schema>,
     dictionaries_by_id: HashMap<i64, ArrayRef>,
+    dict_bytes_by_id: HashMap<i64, usize>,
     dict_bytes: usize,
     seen_dicts_in_batch: HashSet<i64>,
 }
@@ -253,6 +254,7 @@ impl ActiveTableDecoder {
             payload_type,
             schema,
             dictionaries_by_id: HashMap::new(),
+            dict_bytes_by_id: HashMap::new(),
             dict_bytes: 0,
             seen_dicts_in_batch: HashSet::new(),
         })
@@ -261,13 +263,16 @@ impl ActiveTableDecoder {
     fn decode_message(
         &mut self,
         msg: &FlightData,
+        message: arrow_ipc::Message<'_>,
         buffered_bytes: &mut usize,
         cached_dict_bytes: &mut usize,
         max_batch_bytes: usize,
     ) -> Result<Option<RecordBatch>, IngestError> {
-        let message = arrow_ipc::root_as_message(&msg.data_header[..])
-            .map_err(|e| IngestError::InvalidRequest(format!("invalid IPC message header: {e}")))?;
-        let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
+        let meta_bytes = msg.data_header.len().saturating_add(msg.app_metadata.len());
+        let body_bytes = msg.data_body.len();
+        // Compressed IPC is rejected below, so uncompressed `data_body` bounds decoded buffer size;
+        // counting wire bytes once (dictionary bodies in `cached_dict_bytes`, everything else in
+        // `buffered_bytes`) avoids double-counting wire and decoded Arrow memory.
         match message.header_type() {
             arrow_ipc::MessageHeader::DictionaryBatch => {
                 let dict_batch = message.header_as_dictionary_batch().ok_or_else(|| {
@@ -290,10 +295,17 @@ impl ActiveTableDecoder {
                         self.payload_type
                     )));
                 }
-                let prev_bytes = self
-                    .dictionaries_by_id
-                    .get(&dict_id)
-                    .map_or(0, |a| a.get_array_memory_size());
+                let prev_bytes = self.dict_bytes_by_id.get(&dict_id).copied().unwrap_or(0);
+                let next_cached = cached_dict_bytes
+                    .saturating_sub(prev_bytes)
+                    .saturating_add(body_bytes);
+                let next_buffered = buffered_bytes.saturating_add(meta_bytes);
+                if next_cached.saturating_add(next_buffered) > max_batch_bytes {
+                    return Err(IngestError::PayloadTooLarge {
+                        limit: max_batch_bytes,
+                    });
+                }
+                let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
                 arrow_ipc::reader::read_dictionary(
                     &body,
                     dict_batch,
@@ -304,22 +316,13 @@ impl ActiveTableDecoder {
                 .map_err(|e| {
                     IngestError::InvalidRequest(format!("invalid IPC dictionary batch: {e}"))
                 })?;
-                let new_bytes = self
-                    .dictionaries_by_id
-                    .get(&dict_id)
-                    .map_or(0, |a| a.get_array_memory_size());
+                self.dict_bytes_by_id.insert(dict_id, body_bytes);
                 self.dict_bytes = self
                     .dict_bytes
                     .saturating_sub(prev_bytes)
-                    .saturating_add(new_bytes);
-                *cached_dict_bytes = cached_dict_bytes
-                    .saturating_sub(prev_bytes)
-                    .saturating_add(new_bytes);
-                if cached_dict_bytes.saturating_add(*buffered_bytes) > max_batch_bytes {
-                    return Err(IngestError::PayloadTooLarge {
-                        limit: max_batch_bytes,
-                    });
-                }
+                    .saturating_add(body_bytes);
+                *cached_dict_bytes = next_cached;
+                *buffered_bytes = next_buffered;
                 Ok(None)
             }
             arrow_ipc::MessageHeader::RecordBatch => {
@@ -331,6 +334,15 @@ impl ActiveTableDecoder {
                         "compressed IPC record batches are not supported".to_owned(),
                     ));
                 }
+                let next_buffered = buffered_bytes
+                    .saturating_add(meta_bytes)
+                    .saturating_add(body_bytes);
+                if cached_dict_bytes.saturating_add(next_buffered) > max_batch_bytes {
+                    return Err(IngestError::PayloadTooLarge {
+                        limit: max_batch_bytes,
+                    });
+                }
+                let body = arrow_buffer::Buffer::from(msg.data_body.as_ref());
                 let batch = arrow_ipc::reader::read_record_batch(
                     &body,
                     record_batch,
@@ -342,12 +354,7 @@ impl ActiveTableDecoder {
                 .map_err(|e| {
                     IngestError::InvalidRequest(format!("invalid IPC record batch: {e}"))
                 })?;
-                *buffered_bytes = buffered_bytes.saturating_add(batch.get_array_memory_size());
-                if cached_dict_bytes.saturating_add(*buffered_bytes) > max_batch_bytes {
-                    return Err(IngestError::PayloadTooLarge {
-                        limit: max_batch_bytes,
-                    });
-                }
+                *buffered_bytes = next_buffered;
                 Ok(Some(batch))
             }
             other => Err(IngestError::InvalidRequest(format!(
@@ -394,12 +401,6 @@ impl OtapFlightStreamDecoder {
             .len()
             .saturating_add(msg.data_body.len())
             .saturating_add(msg.app_metadata.len());
-        self.buffered_bytes = self.buffered_bytes.saturating_add(frame_bytes);
-        if self.cached_dict_bytes.saturating_add(self.buffered_bytes) > self.max_batch_bytes {
-            return Err(IngestError::PayloadTooLarge {
-                limit: self.max_batch_bytes,
-            });
-        }
 
         if msg.data_header.is_empty() {
             if !msg.data_body.is_empty() {
@@ -408,10 +409,25 @@ impl OtapFlightStreamDecoder {
                         .to_owned(),
                 ));
             }
+            self.buffered_bytes = self.buffered_bytes.saturating_add(frame_bytes);
+            if self.cached_dict_bytes.saturating_add(self.buffered_bytes) > self.max_batch_bytes {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: self.max_batch_bytes,
+                });
+            }
             return Ok(());
         }
 
-        if is_schema_flight_message(msg)? {
+        let message = arrow_ipc::root_as_message(&msg.data_header[..])
+            .map_err(|e| IngestError::InvalidRequest(format!("invalid IPC message header: {e}")))?;
+
+        if message.header_type() == arrow_ipc::MessageHeader::Schema {
+            let next_buffered = self.buffered_bytes.saturating_add(frame_bytes);
+            if next_buffered > self.max_batch_bytes {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: self.max_batch_bytes,
+                });
+            }
             let dec = ActiveTableDecoder::from_schema_msg(msg)?;
             let kind = dec.payload_type;
             if self.pending_batch.has_table(kind) {
@@ -419,9 +435,16 @@ impl OtapFlightStreamDecoder {
                     "duplicate OTAP table {kind:?} received before flush"
                 )));
             }
-            if let Some(old) = self.decoders.insert(kind, dec) {
-                self.cached_dict_bytes = self.cached_dict_bytes.saturating_sub(old.dict_bytes);
+            let prev_dict_bytes = self.decoders.get(&kind).map_or(0, |old| old.dict_bytes);
+            let next_cached = self.cached_dict_bytes.saturating_sub(prev_dict_bytes);
+            if next_cached.saturating_add(next_buffered) > self.max_batch_bytes {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: self.max_batch_bytes,
+                });
             }
+            self.cached_dict_bytes = next_cached;
+            self.buffered_bytes = next_buffered;
+            self.decoders.insert(kind, dec);
             self.active_type = Some(kind);
             return Ok(());
         }
@@ -444,6 +467,7 @@ impl OtapFlightStreamDecoder {
         })?;
         if let Some(batch) = dec.decode_message(
             msg,
+            message,
             &mut self.buffered_bytes,
             &mut self.cached_dict_bytes,
             self.max_batch_bytes,
@@ -485,15 +509,6 @@ pub fn decode_otap_flight_data(
     max_batch_bytes: usize,
 ) -> Result<OtapMetricBatch, IngestError> {
     OtapFlightStreamDecoder::new(max_batch_bytes)?.decode_batch(frames)
-}
-
-fn is_schema_flight_message(msg: &FlightData) -> Result<bool, IngestError> {
-    if msg.data_header.is_empty() {
-        return Ok(false);
-    }
-    let message = arrow_ipc::root_as_message(&msg.data_header[..])
-        .map_err(|e| IngestError::InvalidRequest(format!("invalid IPC message header: {e}")))?;
-    Ok(message.header_type() == arrow_ipc::MessageHeader::Schema)
 }
 
 #[tonic::async_trait]
@@ -1356,27 +1371,97 @@ mod tests {
         tx.close();
         assert!(acks.message().await.unwrap().is_none());
 
-        let batches = sink.batches.lock().unwrap();
-        assert_eq!(batches.len(), 3);
-        assert_eq!(batches[0].0.batch, batches[1].0.batch);
-        assert_ne!(batches[1].0.batch, batches[2].0.batch);
-        let mut expected_b3 = OtapNormalizer::new(OtapConfig::default());
-        assert_eq!(
-            batches[2].0.batch,
-            expected_b3.normalize(&batch3).unwrap().0.batch
-        );
+        {
+            let batches = sink.batches.lock().unwrap();
+            assert_eq!(batches.len(), 3);
+            assert_eq!(batches[0].0.batch, batches[1].0.batch);
+            assert_ne!(batches[1].0.batch, batches[2].0.batch);
+            let mut expected_b3 = OtapNormalizer::new(OtapConfig::default());
+            assert_eq!(
+                batches[2].0.batch,
+                expected_b3.normalize(&batch3).unwrap().0.batch
+            );
+        }
 
-        // Cached dictionaries count against max_batch_bytes on subsequent batches.
+        // Cached dictionaries count against max_batch_bytes on subsequent batches,
+        // without double-counting wire and decoded bytes on the initial or steady-state batch.
         let mut dec = OtapFlightStreamDecoder::new(1024 * 1024).unwrap();
         let full = encode_otap_flight_data(&batch1).unwrap();
+        let total_wire: usize = full
+            .iter()
+            .map(|f| f.data_header.len() + f.data_body.len() + f.app_metadata.len())
+            .sum();
         dec.decode_batch(&full).unwrap();
         let cached = dec.cached_dict_bytes;
         assert!(cached > 0);
+        // Exact wire budget must succeed (previously failed below ~2x wire due to double-counting).
+        decode_otap_flight_data(&full, total_wire).unwrap();
+        // One byte under exact wire budget must fail with PayloadTooLarge.
+        assert!(matches!(
+            decode_otap_flight_data(&full, total_wire - 1),
+            Err(IngestError::PayloadTooLarge { .. })
+        ));
         let mut tight = OtapFlightStreamDecoder::new(cached).unwrap();
         assert!(matches!(
             tight.decode_batch(&full),
             Err(IngestError::PayloadTooLarge { .. })
         ));
+
+        // Large single RecordBatch over half of max_batch_bytes must pass both tonic and decoder.
+        let big_n = 2_048usize;
+        let big_dp = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, false)
+                    .with_metadata(HashMap::from([("encoding".to_owned(), "plain".to_owned())])),
+                Field::new("parent_id", DataType::UInt16, false)
+                    .with_metadata(HashMap::from([("encoding".to_owned(), "plain".to_owned())])),
+                Field::new("time_unix_nano", DataType::Int64, false),
+                Field::new("double_value", DataType::Float64, false),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from((0..big_n as u32).collect::<Vec<_>>())),
+                Arc::new(UInt16Array::from(vec![0u16; big_n])),
+                Arc::new(Int64Array::from(
+                    (0..big_n as i64)
+                        .map(|i| 1_700_000_000_000_000_000 + i * 1_000_000)
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(Float64Array::from(vec![1.0; big_n])),
+            ],
+        )
+        .unwrap();
+        let big_batch = OtapMetricBatch::default()
+            .with_table(
+                OtapPayloadType::UnivariateMetrics,
+                sample_otap_batch().univariate_metrics.unwrap(),
+            )
+            .with_table(OtapPayloadType::NumberDataPoints, big_dp);
+        let big_frames = encode_otap_flight_data(&big_batch).unwrap();
+        let big_wire: usize = big_frames
+            .iter()
+            .map(|f| f.data_header.len() + f.data_body.len() + f.app_metadata.len())
+            .sum();
+        // Set limit to ~1.25x wire (so the batch is ~80% of budget, well over half).
+        let budget = big_wire + big_wire / 4;
+        let big_sink = Arc::new(CollectingSink {
+            batches: Mutex::new(Vec::new()),
+        });
+        let (mut big_client, big_srv) = spawn_flight_server(
+            OtapConfig::default().with_max_batch_bytes(budget).unwrap(),
+            Arc::clone(&big_sink),
+        )
+        .await;
+        let mut big_acks = big_client
+            .do_put(futures_util::stream::iter(big_frames))
+            .await
+            .unwrap()
+            .into_inner();
+        let big_ack = big_acks.message().await.unwrap().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(big_ack.app_metadata.as_ref().try_into().unwrap()),
+            big_n as u64
+        );
+        big_srv.abort();
 
         server_task.abort();
     }
