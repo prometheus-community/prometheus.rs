@@ -1051,3 +1051,32 @@ async fn forwarder_splits_expanded_shard_batches_and_returns_413_when_single_row
     h_small.abort();
     h0.abort();
 }
+
+#[tokio::test]
+async fn ingester_internal_error_maps_to_http_500_and_grpc_internal() {
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    ing0.set_fail(Some(|| {
+        IngestError::InvalidConfig("ingester misconfigured".to_owned())
+    }));
+
+    let router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![p0]))));
+    let body = encode_rw2_snappy(&[("up", "api", "pod-1", &[(1_000, 1.0)])]);
+    let mut decoder = prometheus_ingest::Rw2Decoder::new(Rw2Config::default());
+    let decoded = decoder
+        .decode_http(RW2_CONTENT_TYPE, ["snappy"], &body)
+        .unwrap();
+
+    let err = router
+        .route_batch("prod", &decoded.batch)
+        .await
+        .unwrap_err();
+    assert_eq!(err.http_status_code(), 500);
+    let ingest_err = err.into_ingest_error();
+    assert!(
+        matches!(ingest_err, IngestError::Internal(_)),
+        "expected Internal, got {ingest_err:?}"
+    );
+    assert_eq!(ingest_err.grpc_status().code(), tonic::Code::Internal);
+
+    h0.abort();
+}

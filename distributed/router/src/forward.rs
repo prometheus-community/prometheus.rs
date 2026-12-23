@@ -40,6 +40,10 @@ const DEFAULT_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Default timeout waiting for an HTTP/2 keepalive acknowledgment before treating a peer as dead.
 const DEFAULT_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// gRPC metadata header set by `prometheus-ingest`'s `IngestError::grpc_status` for
+/// `PayloadTooLarge` responses (disambiguating 413 from `RateLimited` 429 on `ResourceExhausted`).
+const GRPC_PAYLOAD_LIMIT_HEADER: &str = "x-prometheus-max-batch-bytes";
+
 /// Async transport seam sending one partitioned canonical `chunk_hot_variant_v1` batch to a peer.
 pub trait ShardForwarder: Send + Sync {
     /// Forwards `batch` belonging to `tenant_id` to `peer` and returns the acknowledged written
@@ -134,7 +138,13 @@ impl ShardForwarder for FlightForwarder {
             // the client drains the ack stream. Wrap the whole call to bound stuck ingesters.
             let res = match tokio::time::timeout(
                 self.timeout,
-                send_flight_frames(&mut client, tenant_id, frames, self.max_batch_bytes),
+                send_flight_frames(
+                    &mut client,
+                    tenant_id,
+                    frames,
+                    self.max_batch_bytes,
+                    self.timeout,
+                ),
             )
             .await
             {
@@ -226,11 +236,13 @@ async fn send_flight_frames(
     tenant_id: &str,
     frames: Vec<FlightData>,
     max_batch_bytes: usize,
+    timeout: Duration,
 ) -> Result<u64, IngestError> {
     let mut request = Request::new(futures_util::stream::iter(frames));
     if let Ok(val) = tenant_id.parse() {
         request.metadata_mut().insert(TENANT_HEADER, val);
     }
+    request.set_timeout(timeout);
 
     let response = client
         .do_put(request)
@@ -253,16 +265,99 @@ async fn send_flight_frames(
 
 fn map_flight_status(status: Status, max_batch_bytes: usize) -> IngestError {
     match status.code() {
-        Code::ResourceExhausted => IngestError::RateLimited(status.message().to_owned()),
+        Code::ResourceExhausted => {
+            if let Some(limit) = status
+                .metadata()
+                .get(GRPC_PAYLOAD_LIMIT_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&limit| limit > 0)
+            {
+                return IngestError::PayloadTooLarge { limit };
+            }
+            IngestError::RateLimited(status.message().to_owned())
+        }
         // Tonic returns `OutOfRange` when a received frame exceeds `max_decoding_message_size`.
-        // Map it to 413 instead of 503 so clients do not retry poison pills or evict channels.
+        // Map it to 413 instead of 503 so clients do not retry poison pills.
         Code::OutOfRange => IngestError::PayloadTooLarge {
             limit: max_batch_bytes,
         },
-        Code::Unavailable | Code::DeadlineExceeded => {
-            IngestError::Unavailable(status.message().to_owned())
-        }
+        // Match `prometheus-ingest` canonical Flight client status mapping: tonic uses `Cancelled`
+        // and `Unknown` for transport failures and client-side disconnects.
+        Code::Unavailable
+        | Code::DeadlineExceeded
+        | Code::Aborted
+        | Code::Cancelled
+        | Code::Unknown => IngestError::Unavailable(status.message().to_owned()),
         Code::InvalidArgument => IngestError::InvalidRequest(status.message().to_owned()),
-        _ => IngestError::Unavailable(format!("{}: {}", status.code(), status.message())),
+        Code::FailedPrecondition | Code::AlreadyExists | Code::NotFound => {
+            IngestError::InvalidRequest(format!("{}: {}", status.code(), status.message()))
+        }
+        // Preserve `Code::Internal` and other permanent gRPC failures as non-retryable internal
+        // errors (HTTP 500 / gRPC Internal) instead of turning them into retryable 503s.
+        _ => IngestError::Internal(format!("{}: {}", status.code(), status.message())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_flight_status_preserves_permanent_internal_and_payload_limit_errors() {
+        let too_large = map_flight_status(
+            IngestError::PayloadTooLarge { limit: 16 * 1024 }.grpc_status(),
+            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+        );
+        assert!(matches!(
+            too_large,
+            IngestError::PayloadTooLarge { limit: 16_384 }
+        ));
+
+        let rate_limited = map_flight_status(
+            IngestError::RateLimited("disk 85%".to_owned()).grpc_status(),
+            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+        );
+        assert!(matches!(rate_limited, IngestError::RateLimited(_)));
+
+        let out_of_range = map_flight_status(Status::out_of_range("message too large"), 65_536);
+        assert!(matches!(
+            out_of_range,
+            IngestError::PayloadTooLarge { limit: 65_536 }
+        ));
+
+        let from_invalid_cfg = map_flight_status(
+            IngestError::InvalidConfig("bad ingester config".to_owned()).grpc_status(),
+            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+        );
+        assert!(matches!(from_invalid_cfg, IngestError::Internal(_)));
+        assert_eq!(from_invalid_cfg.http_status_code(), 500);
+        assert_eq!(from_invalid_cfg.grpc_status().code(), Code::Internal);
+
+        let from_internal = map_flight_status(
+            IngestError::Internal("corrupt chunk".to_owned()).grpc_status(),
+            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+        );
+        assert!(matches!(from_internal, IngestError::Internal(_)));
+
+        for retryable in [
+            Status::unavailable("draining"),
+            Status::deadline_exceeded("timeout"),
+            Status::aborted("aborted"),
+            Status::cancelled("reset"),
+            Status::unknown("transport error"),
+        ] {
+            let mapped = map_flight_status(retryable, DEFAULT_MAX_CANONICAL_BATCH_BYTES);
+            assert!(
+                matches!(mapped, IngestError::Unavailable(_)),
+                "expected Unavailable, got {mapped:?}"
+            );
+        }
+
+        let invalid_arg = map_flight_status(
+            IngestError::InvalidRequest("bad schema".to_owned()).grpc_status(),
+            DEFAULT_MAX_CANONICAL_BATCH_BYTES,
+        );
+        assert!(matches!(invalid_arg, IngestError::InvalidRequest(_)));
     }
 }

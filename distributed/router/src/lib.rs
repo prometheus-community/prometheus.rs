@@ -77,11 +77,13 @@ pub enum RouterError {
 }
 
 fn is_internal_error(err: &IngestError) -> bool {
-    matches!(err, IngestError::InvalidConfig(_))
-        || matches!(
-            err,
-            IngestError::Schema(e) if !matches!(e, prometheus_schema::Error::InvalidData(_))
-        )
+    matches!(
+        err,
+        IngestError::InvalidConfig(_) | IngestError::Internal(_)
+    ) || matches!(
+        err,
+        IngestError::Schema(e) if !matches!(e, prometheus_schema::Error::InvalidData(_))
+    )
 }
 
 impl RouterError {
@@ -109,6 +111,12 @@ impl RouterError {
                 }
                 if failures.iter().any(|f| is_internal_error(&f.error)) {
                     return 500;
+                }
+                if failures
+                    .iter()
+                    .any(|f| matches!(f.error, IngestError::PayloadTooLarge { .. }))
+                {
+                    return 413;
                 }
                 failures.first().map_or(500, |f| f.error.http_status_code())
             }
@@ -150,6 +158,7 @@ impl RouterError {
                         IngestError::Schema(_) => {
                             IngestError::Schema(prometheus_schema::Error::InvalidSchema(detail))
                         }
+                        IngestError::Internal(_) => IngestError::Internal(detail),
                         _ => IngestError::InvalidConfig(detail),
                     };
                 }
@@ -160,7 +169,7 @@ impl RouterError {
                     return IngestError::PayloadTooLarge { limit };
                 }
                 if failures.is_empty() {
-                    return IngestError::InvalidConfig(detail);
+                    return IngestError::Internal(detail);
                 }
                 IngestError::InvalidRequest(detail)
             }
@@ -389,6 +398,18 @@ mod tests {
             invalid_data.into_ingest_error().grpc_status().code(),
             tonic::Code::InvalidArgument
         );
+
+        let internal_err = RouterError::PartialFailure {
+            written_samples: 0,
+            failures: vec![
+                shard_failure("ingester-0", IngestError::InvalidRequest("bad".to_owned())),
+                shard_failure("ingester-1", IngestError::Internal("boom".to_owned())),
+            ],
+        };
+        assert_eq!(internal_err.http_status_code(), 500);
+        let mapped_internal = internal_err.into_ingest_error();
+        assert!(matches!(mapped_internal, IngestError::Internal(_)));
+        assert_eq!(mapped_internal.grpc_status().code(), tonic::Code::Internal);
 
         let too_large = RouterError::PartialFailure {
             written_samples: 0,
