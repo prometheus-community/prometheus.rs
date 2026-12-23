@@ -1377,6 +1377,35 @@ impl<'a> TimestampReader<'a> {
     }
 }
 
+/// Formats an `f64` matching Go OpenTelemetry `pcommon.Value.AsString` (ES6-style cutoffs below
+/// `1e-6` and at/above `1e21`, `+` on positive exponents, unpadded single-digit negative
+/// exponents, and `NaN` / `Infinity` / `-Infinity`).
+fn write_otlp_f64(out: &mut String, v: f64) {
+    if v.is_nan() {
+        out.push_str("NaN");
+    } else if v.is_infinite() {
+        out.push_str(if v.is_sign_positive() {
+            "Infinity"
+        } else {
+            "-Infinity"
+        });
+    } else {
+        let abs = v.abs();
+        if abs != 0.0 && !(1e-6..1e21).contains(&abs) {
+            let start = out.len();
+            let _ = write!(out, "{v:e}");
+            if abs >= 1e21
+                && let Some(rel_e) = out[start..].find('e')
+            {
+                // Rust `{:e}` omits `+` on positive exponents (`1e21`); Go emits `1e+21`.
+                out.insert(start + rel_e + 1, '+');
+            }
+        } else {
+            let _ = write!(out, "{v}");
+        }
+    }
+}
+
 /// Label value referencing either borrowed Arrow string memory or the reusable numeric scratch
 /// formatting buffer on [`OtapNormalizer`].
 #[derive(Clone, Copy)]
@@ -1561,7 +1590,7 @@ impl<'a> AttrTable<'a> {
                     return None;
                 }
                 let start = fmt_buf.len();
-                let _ = write!(fmt_buf, "{}", c.value(row));
+                write_otlp_f64(fmt_buf, c.value(row));
                 LabelVal::Arena(start, fmt_buf.len())
             }
             ATTR_TYPE_BOOL => {
@@ -1598,7 +1627,9 @@ impl<'a> AttrTable<'a> {
                 if !c.is_valid(row) {
                     return None;
                 }
-                Cow::Owned(c.value(row).to_string())
+                let mut s = String::new();
+                write_otlp_f64(&mut s, c.value(row));
+                Cow::Owned(s)
             }
             ATTR_TYPE_BOOL => {
                 let c = self.bool_col?;
@@ -4244,5 +4275,88 @@ mod tests {
         let names = out.batch.column(0).as_string_view();
         assert_eq!(names.value(0), "cum_requests_total");
         assert_eq!(names.value(1), "gauge_temp");
+    }
+
+    #[test]
+    fn formats_otlp_double_attributes_matching_go_pdata() {
+        let cases: &[(f64, &str)] = &[
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+            (1.0, "1"),
+            (-1.0, "-1"),
+            (42.5, "42.5"),
+            (1e-6, "0.000001"),
+            (9.999_999e-7, "9.999999e-7"),
+            (1e-7, "1e-7"),
+            (-1e-7, "-1e-7"),
+            (1e-10, "1e-10"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (-1e21, "-1e+21"),
+            (1.5e21, "1.5e+21"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (f64::from_bits(1), "5e-324"),
+        ];
+        for &(val, expected) in cases {
+            let mut out = String::new();
+            write_otlp_f64(&mut out, val);
+            assert_eq!(out, expected, "for f64={val:?}");
+        }
+
+        // Verify both `read_label` (NumberDpAttrs) and `read_cow` (ResourceAttrs) use the helper.
+        let metrics = build_univariate_metrics(&["m"], &[0], false);
+        let dp = simple_dp(&[0], &[0], &[1_000_000_000], &[1.0]);
+        let dp_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("double", DataType::Float64, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32, 0, 0])),
+                Arc::new(StringArray::from(vec!["tiny", "huge", "pos_inf"])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_DOUBLE; 3])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1e-7),
+                    Some(1e21),
+                    Some(f64::INFINITY),
+                ])),
+            ],
+        )
+        .unwrap();
+        let res_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("double", DataType::Float64, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(StringArray::from(vec!["neg_inf"])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_DOUBLE])),
+                Arc::new(Float64Array::from(vec![Some(f64::NEG_INFINITY)])),
+            ],
+        )
+        .unwrap();
+        let otap = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, metrics)
+            .with_table(OtapPayloadType::NumberDataPoints, dp)
+            .with_table(OtapPayloadType::NumberDpAttrs, dp_attrs)
+            .with_table(OtapPayloadType::ResourceAttrs, res_attrs);
+        let cfg = OtapConfig::default()
+            .with_promote_all_resource_attributes(true)
+            .unwrap();
+        let (out, _) = OtapNormalizer::new(cfg).normalize(&otap).unwrap();
+        let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
+        let labels = decode_labels(&out.batch, &hot_labels, 0);
+        assert_eq!(labels.get("tiny").map(String::as_str), Some("1e-7"));
+        assert_eq!(labels.get("huge").map(String::as_str), Some("1e+21"));
+        assert_eq!(labels.get("pos_inf").map(String::as_str), Some("Infinity"));
+        assert_eq!(labels.get("neg_inf").map(String::as_str), Some("-Infinity"));
     }
 }
