@@ -11,7 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Deterministic tests for [`ObjectStoreCatalog`] on both `InMemory` and `LocalFileSystem` stores.
+//! Deterministic tests for [`ObjectStoreCatalogReader`] and [`ObjectStoreCatalogWriter`] on both
+//! `InMemory` and `LocalFileSystem` stores.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -29,8 +30,9 @@ use object_store::{
     ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use prometheus_catalog::{
-    Catalog, CatalogError, CompactionCommit, FileDescriptor, ObjectStoreCatalog,
-    ObjectStoreCatalogConfig, PruneQuery, Resolution,
+    CatalogError, CatalogReader, CatalogWriter, CommitRequest, CompactionCommit, FileDescriptor,
+    ObjectStoreCatalogConfig, ObjectStoreCatalogReader, ObjectStoreCatalogWriter, PruneQuery,
+    Resolution,
 };
 use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
 
@@ -100,7 +102,7 @@ async fn run_concurrent_register_l0_suite(store: Arc<dyn ObjectStore>) {
     for i in 0..writers {
         let store = Arc::clone(&store);
         handles.push(tokio::spawn(async move {
-            let cat = ObjectStoreCatalog::new(store, fast_config(5)).unwrap();
+            let cat = ObjectStoreCatalogWriter::new(store, fast_config(5)).unwrap();
             let desc = descriptor(
                 &format!("l0-{i:02}"),
                 "team-a",
@@ -109,7 +111,9 @@ async fn run_concurrent_register_l0_suite(store: Arc<dyn ObjectStore>) {
                 (i as i64) * 1_000 + 999,
                 &["up", &format!("metric_{i:02}")],
             );
-            cat.register_l0(vec![desc]).await.unwrap()
+            cat.commit(CommitRequest::RegisterL0(vec![desc]))
+                .await
+                .unwrap()
         }));
     }
 
@@ -121,8 +125,8 @@ async fn run_concurrent_register_l0_suite(store: Arc<dyn ObjectStore>) {
     assert_eq!(versions, (1..=writers as u64).collect::<Vec<_>>());
 
     // Fresh reader replays all committed L0 registrations.
-    let reader = ObjectStoreCatalog::new(store, fast_config(5)).unwrap();
-    assert_eq!(reader.refresh().await.unwrap(), writers as u64);
+    let reader = ObjectStoreCatalogReader::new(store, fast_config(5)).unwrap();
+    assert_eq!(reader.latest_version().await.unwrap(), writers as u64);
     let all = reader
         .prune_files(&PruneQuery::new("team-a", 0, 100_000))
         .await
@@ -143,18 +147,18 @@ async fn concurrent_register_l0_local_fs() {
 }
 
 async fn run_checkpoint_and_incremental_tail_suite(store: Arc<dyn ObjectStore>) {
-    let writer = ObjectStoreCatalog::new(Arc::clone(&store), fast_config(4)).unwrap();
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), fast_config(4)).unwrap();
 
     for i in 1..=6u64 {
         writer
-            .register_l0(vec![descriptor(
+            .commit(CommitRequest::RegisterL0(vec![descriptor(
                 &format!("f-{i}"),
                 "prod",
                 0,
                 (i as i64) * 100,
                 (i as i64) * 100 + 50,
                 &["http_requests_total"],
-            )])
+            )]))
             .await
             .unwrap();
         if i == 4 {
@@ -168,8 +172,8 @@ async fn run_checkpoint_and_incremental_tail_suite(store: Arc<dyn ObjectStore>) 
         store.delete(&p).await.unwrap();
     }
 
-    let reader = ObjectStoreCatalog::new(Arc::clone(&store), fast_config(4)).unwrap();
-    assert_eq!(reader.refresh().await.unwrap(), 6);
+    let reader = ObjectStoreCatalogReader::new(Arc::clone(&store), fast_config(4)).unwrap();
+    assert_eq!(reader.latest_version().await.unwrap(), 6);
     let files = reader
         .prune_files(&PruneQuery::new("prod", 0, 10_000))
         .await
@@ -178,14 +182,14 @@ async fn run_checkpoint_and_incremental_tail_suite(store: Arc<dyn ObjectStore>) 
 
     // Append commit 7 and verify incremental `list_with_offset` picks up only commit 7.
     writer
-        .register_l0(vec![descriptor(
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
             "f-7",
             "prod",
             0,
             700,
             750,
             &["http_requests_total"],
-        )])
+        )]))
         .await
         .unwrap();
     let files = reader
@@ -210,7 +214,8 @@ async fn checkpoint_reload_and_incremental_tail_local_fs() {
 #[tokio::test]
 async fn pruning_filters_by_tenant_time_metric_resolution_and_schema_version() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let cat = ObjectStoreCatalog::new(store, fast_config(10)).unwrap();
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), fast_config(10)).unwrap();
+    let reader = ObjectStoreCatalogReader::new(store, fast_config(10)).unwrap();
 
     // Also exercise FileDescriptor::from_file_meta against prometheus_schema::ChunkBatchBuilder.
     let mut b = ChunkBatchBuilder::new(SchemaConfig::default());
@@ -237,18 +242,19 @@ async fn pruning_filters_by_tenant_time_metric_resolution_and_schema_version() {
     let mut v2_file = descriptor("v2-1", "t1", 0, 1_000, 2_000, &["up"]);
     v2_file.schema_version = "2".to_owned();
 
-    cat.register_l0(vec![
-        from_meta,
-        descriptor("other-tenant", "t2", 0, 1_000, 2_000, &["up"]),
-        descriptor("later-time", "t1", 0, 5_000, 6_000, &["up"]),
-        descriptor("other-metric", "t1", 0, 1_000, 2_000, &["cpu_total"]),
-        rollup,
-        v2_file,
-    ])
-    .await
-    .unwrap();
+    writer
+        .commit(CommitRequest::RegisterL0(vec![
+            from_meta,
+            descriptor("other-tenant", "t2", 0, 1_000, 2_000, &["up"]),
+            descriptor("later-time", "t1", 0, 5_000, 6_000, &["up"]),
+            descriptor("other-metric", "t1", 0, 1_000, 2_000, &["cpu_total"]),
+            rollup,
+            v2_file,
+        ]))
+        .await
+        .unwrap();
 
-    let hits = cat
+    let hits = reader
         .prune_files(
             &PruneQuery::new("t1", 1_500, 2_500)
                 .with_metric_names(["up"])
@@ -259,7 +265,7 @@ async fn pruning_filters_by_tenant_time_metric_resolution_and_schema_version() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].file_id, "meta-1");
 
-    let rollup_hits = cat
+    let rollup_hits = reader
         .prune_files(&PruneQuery::new("t1", 1_000, 5_000).with_resolution(Resolution::FiveMin))
         .await
         .unwrap();
@@ -268,7 +274,8 @@ async fn pruning_filters_by_tenant_time_metric_resolution_and_schema_version() {
 
     // Inverted range yields empty result.
     assert!(
-        cat.prune_files(&PruneQuery::new("t1", 3_000, 1_000))
+        reader
+            .prune_files(&PruneQuery::new("t1", 3_000, 1_000))
             .await
             .unwrap()
             .is_empty()
@@ -276,13 +283,13 @@ async fn pruning_filters_by_tenant_time_metric_resolution_and_schema_version() {
 }
 
 async fn run_compaction_cas_race_suite(store: Arc<dyn ObjectStore>) {
-    let seed = ObjectStoreCatalog::new(Arc::clone(&store), fast_config(10)).unwrap();
-    seed.register_l0(vec![
+    let seed = ObjectStoreCatalogWriter::new(Arc::clone(&store), fast_config(10)).unwrap();
+    seed.commit(CommitRequest::RegisterL0(vec![
         descriptor("a", "t1", 0, 1_000, 2_000, &["up"]),
         descriptor("b", "t1", 0, 1_500, 2_500, &["up"]),
         descriptor("c", "t1", 0, 3_000, 4_000, &["cpu"]),
         descriptor("d", "t1", 0, 3_500, 4_500, &["cpu"]),
-    ])
+    ]))
     .await
     .unwrap();
 
@@ -293,30 +300,30 @@ async fn run_compaction_cas_race_suite(store: Arc<dyn ObjectStore>) {
     let c3_store = Arc::clone(&store);
 
     let h1 = tokio::spawn(async move {
-        let cat = ObjectStoreCatalog::new(c1_store, fast_config(10)).unwrap();
-        cat.commit_compaction(CompactionCommit {
+        let cat = ObjectStoreCatalogWriter::new(c1_store, fast_config(10)).unwrap();
+        cat.commit(CommitRequest::Compact(CompactionCommit {
             expected_active_inputs: vec!["a".to_owned(), "b".to_owned()],
             new_outputs: vec![descriptor("l1-ab-1", "t1", 1, 1_000, 2_500, &["up"])],
             retired_at_ms: 10_000,
-        })
+        }))
         .await
     });
     let h2 = tokio::spawn(async move {
-        let cat = ObjectStoreCatalog::new(c2_store, fast_config(10)).unwrap();
-        cat.commit_compaction(CompactionCommit {
+        let cat = ObjectStoreCatalogWriter::new(c2_store, fast_config(10)).unwrap();
+        cat.commit(CommitRequest::Compact(CompactionCommit {
             expected_active_inputs: vec!["a".to_owned(), "b".to_owned()],
             new_outputs: vec![descriptor("l1-ab-2", "t1", 1, 1_000, 2_500, &["up"])],
             retired_at_ms: 10_000,
-        })
+        }))
         .await
     });
     let h3 = tokio::spawn(async move {
-        let cat = ObjectStoreCatalog::new(c3_store, fast_config(10)).unwrap();
-        cat.commit_compaction(CompactionCommit {
+        let cat = ObjectStoreCatalogWriter::new(c3_store, fast_config(10)).unwrap();
+        cat.commit(CommitRequest::Compact(CompactionCommit {
             expected_active_inputs: vec!["c".to_owned(), "d".to_owned()],
             new_outputs: vec![descriptor("l1-cd", "t1", 1, 3_000, 4_500, &["cpu"])],
             retired_at_ms: 10_000,
-        })
+        }))
         .await
     });
 
@@ -333,14 +340,15 @@ async fn run_compaction_cas_race_suite(store: Arc<dyn ObjectStore>) {
         other => panic!("expected exactly one winner and one Conflict, got {other:?}"),
     }
 
-    let active = seed
+    let reader = ObjectStoreCatalogReader::new(store, fast_config(10)).unwrap();
+    let active = reader
         .prune_files(&PruneQuery::new("t1", 0, 10_000))
         .await
         .unwrap();
     assert_eq!(active.len(), 2);
     assert!(active.iter().all(|f| f.level == 1));
 
-    let retired = seed.retired_files().await.unwrap();
+    let retired = reader.retired_files().await.unwrap();
     assert_eq!(retired.len(), 4);
     assert!(retired.iter().all(|r| r.retired_at_ms == 10_000));
 }
@@ -360,12 +368,15 @@ async fn compaction_cas_conflict_local_fs() {
 #[tokio::test]
 async fn rejects_unsorted_or_duplicate_metric_names() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let cat = ObjectStoreCatalog::new(store, fast_config(10)).unwrap();
+    let writer = ObjectStoreCatalogWriter::new(store, fast_config(10)).unwrap();
 
     for names in [vec!["up", "cpu", "a"], vec!["cpu", "cpu"]] {
         let mut desc = descriptor("bad", "t1", 0, 1_000, 2_000, &[]);
         desc.metric_names = names.into_iter().map(str::to_owned).collect();
-        let err = cat.register_l0(vec![desc]).await.unwrap_err();
+        let err = writer
+            .commit(CommitRequest::RegisterL0(vec![desc]))
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, CatalogError::InvalidInput(_)),
             "expected InvalidInput, got {err:?}"
@@ -378,18 +389,18 @@ async fn checkpoint_reload_with_encoded_prefix() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut cfg = fast_config(4);
     cfg.prefix = "team~a/catalog".to_owned();
-    let writer = ObjectStoreCatalog::new(Arc::clone(&store), cfg.clone()).unwrap();
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), cfg.clone()).unwrap();
 
     for i in 1..=5u64 {
         writer
-            .register_l0(vec![descriptor(
+            .commit(CommitRequest::RegisterL0(vec![descriptor(
                 &format!("f-{i}"),
                 "team~a",
                 0,
                 (i as i64) * 100,
                 (i as i64) * 100 + 50,
                 &["up"],
-            )])
+            )]))
             .await
             .unwrap();
         if i == 4 {
@@ -401,8 +412,8 @@ async fn checkpoint_reload_with_encoded_prefix() {
         store.delete(&p).await.unwrap();
     }
 
-    let reader = ObjectStoreCatalog::new(store, cfg).unwrap();
-    assert_eq!(reader.refresh().await.unwrap(), 5);
+    let reader = ObjectStoreCatalogReader::new(store, cfg).unwrap();
+    assert_eq!(reader.latest_version().await.unwrap(), 5);
     let files = reader
         .prune_files(&PruneQuery::new("team~a", 0, 10_000))
         .await
@@ -413,40 +424,58 @@ async fn checkpoint_reload_with_encoded_prefix() {
 #[tokio::test]
 async fn retired_files_cannot_be_resurrected_or_reused_as_outputs() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let cat = ObjectStoreCatalog::new(store, fast_config(10)).unwrap();
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), fast_config(10)).unwrap();
+    let reader = ObjectStoreCatalogReader::new(store, fast_config(10)).unwrap();
 
-    cat.register_l0(vec![descriptor("a", "t1", 0, 1_000, 2_000, &["up"])])
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "a",
+            "t1",
+            0,
+            1_000,
+            2_000,
+            &["up"],
+        )]))
         .await
         .unwrap();
-    cat.commit_compaction(CompactionCommit {
-        expected_active_inputs: vec!["a".to_owned()],
-        new_outputs: vec![descriptor("l1", "t1", 1, 1_000, 2_000, &["up"])],
-        retired_at_ms: 5_000,
-    })
-    .await
-    .unwrap();
+    writer
+        .commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec!["a".to_owned()],
+            new_outputs: vec![descriptor("l1", "t1", 1, 1_000, 2_000, &["up"])],
+            retired_at_ms: 5_000,
+        }))
+        .await
+        .unwrap();
 
     // A late blind-append retry of `a` must not bring `a` back or remove its tombstone.
-    cat.register_l0(vec![descriptor("a", "t1", 0, 1_000, 2_000, &["up"])])
+    writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "a",
+            "t1",
+            0,
+            1_000,
+            2_000,
+            &["up"],
+        )]))
         .await
         .unwrap();
-    let active = cat
+    let active = reader
         .prune_files(&PruneQuery::new("t1", 0, 10_000))
         .await
         .unwrap();
     let active_ids: Vec<&str> = active.iter().map(|f| f.file_id.as_str()).collect();
     assert_eq!(active_ids, vec!["l1"]);
-    let retired = cat.retired_files().await.unwrap();
+    let retired = reader.retired_files().await.unwrap();
     assert_eq!(retired.len(), 1);
     assert_eq!(retired[0].file_id, "a");
 
     // Reusing a retired file ID as a compaction output is also rejected.
-    let err = cat
-        .commit_compaction(CompactionCommit {
+    let err = writer
+        .commit(CommitRequest::Compact(CompactionCommit {
             expected_active_inputs: vec!["l1".to_owned()],
             new_outputs: vec![descriptor("a", "t1", 2, 1_000, 2_000, &["up"])],
             retired_at_ms: 6_000,
-        })
+        }))
         .await
         .unwrap_err();
     assert!(
@@ -458,17 +487,19 @@ async fn retired_files_cannot_be_resurrected_or_reused_as_outputs() {
 #[tokio::test]
 async fn compaction_rejects_mixed_tenant_or_resolution() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let cat = ObjectStoreCatalog::new(store, fast_config(10)).unwrap();
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), fast_config(10)).unwrap();
+    let reader = ObjectStoreCatalogReader::new(store, fast_config(10)).unwrap();
 
     let mut t1_5m = descriptor("t1-5m", "t1", 0, 1_000, 2_000, &["up"]);
     t1_5m.resolution = Resolution::FiveMin;
-    cat.register_l0(vec![
-        descriptor("t1-a", "t1", 0, 1_000, 2_000, &["up"]),
-        descriptor("t2-a", "t2", 0, 1_000, 2_000, &["up"]),
-        t1_5m,
-    ])
-    .await
-    .unwrap();
+    writer
+        .commit(CommitRequest::RegisterL0(vec![
+            descriptor("t1-a", "t1", 0, 1_000, 2_000, &["up"]),
+            descriptor("t2-a", "t2", 0, 1_000, 2_000, &["up"]),
+            t1_5m,
+        ]))
+        .await
+        .unwrap();
 
     let mut out_5m = descriptor("out-5m", "t1", 1, 1_000, 2_000, &["up"]);
     out_5m.resolution = Resolution::FiveMin;
@@ -490,12 +521,12 @@ async fn compaction_rejects_mixed_tenant_or_resolution() {
     ];
 
     for (inputs, output) in cases {
-        let err = cat
-            .commit_compaction(CompactionCommit {
+        let err = writer
+            .commit(CommitRequest::Compact(CompactionCommit {
                 expected_active_inputs: inputs.into_iter().map(str::to_owned).collect(),
                 new_outputs: vec![output],
                 retired_at_ms: 5_000,
-            })
+            }))
             .await
             .unwrap_err();
         assert!(
@@ -505,7 +536,7 @@ async fn compaction_rejects_mixed_tenant_or_resolution() {
     }
 
     // All original inputs remain active.
-    assert_eq!(cat.retired_files().await.unwrap().len(), 0);
+    assert_eq!(reader.retired_files().await.unwrap().len(), 0);
 }
 
 #[derive(Default, Debug)]
@@ -686,28 +717,35 @@ async fn already_exists_after_own_write_persisted_succeeds() {
             ..Faults::default()
         },
     ));
-    let cat = ObjectStoreCatalog::new(store, fast_config(10)).unwrap();
+    let writer = ObjectStoreCatalogWriter::new(store, fast_config(10)).unwrap();
 
-    // `register_l0` sees its own `commit_id` at version 1 and does not append a duplicate commit 2.
-    let v1 = cat
-        .register_l0(vec![descriptor("a", "t1", 0, 1_000, 2_000, &["up"])])
+    // `RegisterL0` sees its own `commit_id` at version 1 and does not append a duplicate commit 2.
+    let v1 = writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "a",
+            "t1",
+            0,
+            1_000,
+            2_000,
+            &["up"],
+        )]))
         .await
         .unwrap();
     assert_eq!(v1, 1);
 
-    // `commit_compaction` sees its own `commit_id` at version 2 instead of returning Conflict.
-    let v2 = cat
-        .commit_compaction(CompactionCommit {
+    // `Compact` sees its own `commit_id` at version 2 instead of returning Conflict.
+    let v2 = writer
+        .commit(CommitRequest::Compact(CompactionCommit {
             expected_active_inputs: vec!["a".to_owned()],
             new_outputs: vec![descriptor("l1", "t1", 1, 1_000, 2_000, &["up"])],
             retired_at_ms: 5_000,
-        })
+        }))
         .await
         .unwrap();
     assert_eq!(v2, 2);
 
-    let reader = ObjectStoreCatalog::new(inner, fast_config(10)).unwrap();
-    assert_eq!(reader.refresh().await.unwrap(), 2);
+    let reader = ObjectStoreCatalogReader::new(inner, fast_config(10)).unwrap();
+    assert_eq!(reader.latest_version().await.unwrap(), 2);
     let active = reader
         .prune_files(&PruneQuery::new("t1", 0, 10_000))
         .await
@@ -719,31 +757,52 @@ async fn already_exists_after_own_write_persisted_succeeds() {
 #[tokio::test]
 async fn sync_stops_at_missing_commit_and_recovers() {
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let writer = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(10)).unwrap();
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();
     writer
-        .register_l0(vec![descriptor("f1", "t1", 0, 100, 200, &["up"])])
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f1",
+            "t1",
+            0,
+            100,
+            200,
+            &["up"],
+        )]))
         .await
         .unwrap();
 
     let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
     let reader =
-        ObjectStoreCatalog::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+        ObjectStoreCatalogReader::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
             .unwrap();
-    assert_eq!(reader.refresh().await.unwrap(), 1);
+    assert_eq!(reader.latest_version().await.unwrap(), 1);
 
     writer
-        .register_l0(vec![descriptor("f2", "t1", 0, 200, 300, &["up"])])
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f2",
+            "t1",
+            0,
+            200,
+            300,
+            &["up"],
+        )]))
         .await
         .unwrap();
     writer
-        .register_l0(vec![descriptor("f3", "t1", 0, 300, 400, &["up"])])
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f3",
+            "t1",
+            0,
+            300,
+            400,
+            &["up"],
+        )]))
         .await
         .unwrap();
 
     // Hide commit 2 persistently so both the initial list and re-list see [3] after version 1.
     let commit_2 = "v1/catalog/commits/00000000000000000002.commit.json".to_owned();
     faulty.faults.lock().unwrap().hidden_list_path = Some(commit_2.clone());
-    let err = reader.refresh().await.unwrap_err();
+    let err = reader.latest_version().await.unwrap_err();
     assert!(
         matches!(
             err,
@@ -757,7 +816,7 @@ async fn sync_stops_at_missing_commit_and_recovers() {
 
     // Restore commit 2: warm reader did not advance past 1 and now sees all three files.
     faulty.faults.lock().unwrap().hidden_list_path = None;
-    assert_eq!(reader.refresh().await.unwrap(), 3);
+    assert_eq!(reader.latest_version().await.unwrap(), 3);
     let ids: Vec<String> = reader
         .prune_files(&PruneQuery::new("t1", 0, 1_000))
         .await
@@ -776,32 +835,39 @@ async fn sync_stops_at_missing_commit_and_recovers() {
             ..Faults::default()
         },
     ));
-    let transient_reader = ObjectStoreCatalog::new(transient, fast_config(10)).unwrap();
-    assert_eq!(transient_reader.refresh().await.unwrap(), 3);
+    let transient_reader = ObjectStoreCatalogReader::new(transient, fast_config(10)).unwrap();
+    assert_eq!(transient_reader.latest_version().await.unwrap(), 3);
 }
 
 #[tokio::test]
 async fn sync_reloads_newer_checkpoint_when_commits_pruned() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let writer = ObjectStoreCatalog::new(Arc::clone(&store), fast_config(4)).unwrap();
-    let reader = ObjectStoreCatalog::new(Arc::clone(&store), fast_config(4)).unwrap();
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), fast_config(4)).unwrap();
+    let reader = ObjectStoreCatalogReader::new(Arc::clone(&store), fast_config(4)).unwrap();
 
     writer
-        .register_l0(vec![descriptor("f1", "t1", 0, 100, 150, &["up"])])
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f1",
+            "t1",
+            0,
+            100,
+            150,
+            &["up"],
+        )]))
         .await
         .unwrap();
-    assert_eq!(reader.refresh().await.unwrap(), 1);
+    assert_eq!(reader.latest_version().await.unwrap(), 1);
 
     for i in 2..=5u64 {
         writer
-            .register_l0(vec![descriptor(
+            .commit(CommitRequest::RegisterL0(vec![descriptor(
                 &format!("f{i}"),
                 "t1",
                 0,
                 (i as i64) * 100,
                 (i as i64) * 100 + 50,
                 &["up"],
-            )])
+            )]))
             .await
             .unwrap();
         if i == 4 {
@@ -813,7 +879,7 @@ async fn sync_reloads_newer_checkpoint_when_commits_pruned() {
         store.delete(&p).await.unwrap();
     }
 
-    assert_eq!(reader.refresh().await.unwrap(), 5);
+    assert_eq!(reader.latest_version().await.unwrap(), 5);
     assert_eq!(
         reader
             .prune_files(&PruneQuery::new("t1", 0, 10_000))
@@ -834,59 +900,59 @@ async fn automatic_checkpoint_failure_is_counted_without_failing_commit() {
             ..Faults::default()
         },
     ));
-    let cat = ObjectStoreCatalog::new(store, fast_config(1)).unwrap();
+    let writer = ObjectStoreCatalogWriter::new(store, fast_config(1)).unwrap();
 
-    assert_eq!(cat.checkpoint_failures(), 0);
-    let v1 = cat
-        .register_l0(vec![descriptor("f1", "t1", 0, 100, 200, &["up"])])
+    assert_eq!(writer.checkpoint_failures(), 0);
+    let v1 = writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f1",
+            "t1",
+            0,
+            100,
+            200,
+            &["up"],
+        )]))
         .await
         .unwrap();
     assert_eq!(v1, 1);
-    assert_eq!(cat.checkpoint_failures(), 0);
+    assert_eq!(writer.checkpoint_failures(), 0);
 
-    let v2 = cat
-        .commit_compaction(CompactionCommit {
+    let v2 = writer
+        .commit(CommitRequest::Compact(CompactionCommit {
             expected_active_inputs: vec!["f1".to_owned()],
             new_outputs: vec![descriptor("l1", "t1", 1, 100, 200, &["up"])],
             retired_at_ms: 5_000,
-        })
+        }))
         .await
         .unwrap();
     assert_eq!(v2, 2);
-    assert_eq!(cat.checkpoint_failures(), 1);
+    assert_eq!(writer.checkpoint_failures(), 1);
 }
 
 #[tokio::test]
 async fn register_l0_skips_checkpoints_and_compaction_checkpoints_on_version_delta() {
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let ingester_store = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
-    let ingester = ObjectStoreCatalog::new(
+    let ingester = ObjectStoreCatalogWriter::new(
         Arc::clone(&ingester_store) as Arc<dyn ObjectStore>,
         fast_config(4),
     )
     .unwrap();
-    let compactor_a = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(4)).unwrap();
-    let compactor_b = ObjectStoreCatalog::new(Arc::clone(&inner), fast_config(4)).unwrap();
+    let compactor_a = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(4)).unwrap();
+    let compactor_b = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(4)).unwrap();
 
-    // Warm compactor_b before any checkpoint exists so its local `last_checkpoint_version` stays 0.
-    ingester
-        .register_l0(vec![descriptor("f1", "t1", 0, 100, 150, &["up"])])
-        .await
-        .unwrap();
-    assert_eq!(compactor_b.refresh().await.unwrap(), 1);
-
-    // Commits 2..=4 reach the interval of 4, yet `register_l0` stays blind-append with zero commit
+    // Commits 1..=4 reach the interval of 4, yet `RegisterL0` stays blind-append with zero commit
     // GETs and writes no checkpoint.
-    for i in 2..=4u64 {
+    for i in 1..=4u64 {
         ingester
-            .register_l0(vec![descriptor(
+            .commit(CommitRequest::RegisterL0(vec![descriptor(
                 &format!("f{i}"),
                 "t1",
                 0,
                 (i as i64) * 100,
                 (i as i64) * 100 + 50,
                 &["up"],
-            )])
+            )]))
             .await
             .unwrap();
     }
@@ -900,11 +966,11 @@ async fn register_l0_skips_checkpoints_and_compaction_checkpoints_on_version_del
 
     // Compaction lands at version 5 (not a multiple of 4, but 5 - 0 >= 4) and writes checkpoint 5.
     let v5 = compactor_a
-        .commit_compaction(CompactionCommit {
+        .commit(CommitRequest::Compact(CompactionCommit {
             expected_active_inputs: vec!["f1".to_owned(), "f2".to_owned()],
             new_outputs: vec![descriptor("l1-a", "t1", 1, 100, 250, &["up"])],
             retired_at_ms: 5_000,
-        })
+        }))
         .await
         .unwrap();
     assert_eq!(v5, 5);
@@ -917,14 +983,14 @@ async fn register_l0_skips_checkpoints_and_compaction_checkpoints_on_version_del
             .is_ok()
     );
 
-    // Warm compactor_b commits version 6 (6 - 5 < 4): re-reading `_last_checkpoint` suppresses a
-    // duplicate checkpoint at version 6.
+    // `compactor_b` still has local `last_checkpoint_version == 0` when committing version 6
+    // (6 - 5 < 4): re-reading `_last_checkpoint` suppresses a duplicate checkpoint at version 6.
     let v6 = compactor_b
-        .commit_compaction(CompactionCommit {
+        .commit(CommitRequest::Compact(CompactionCommit {
             expected_active_inputs: vec!["f3".to_owned()],
             new_outputs: vec![descriptor("l1-b", "t1", 1, 300, 350, &["up"])],
             retired_at_ms: 6_000,
-        })
+        }))
         .await
         .unwrap();
     assert_eq!(v6, 6);
@@ -941,23 +1007,23 @@ async fn register_l0_skips_checkpoints_and_compaction_checkpoints_on_version_del
     // not a multiple of 4) triggers checkpoint 9.
     for i in 5..=6u64 {
         ingester
-            .register_l0(vec![descriptor(
+            .commit(CommitRequest::RegisterL0(vec![descriptor(
                 &format!("f{i}"),
                 "t1",
                 0,
                 (i as i64) * 100,
                 (i as i64) * 100 + 50,
                 &["up"],
-            )])
+            )]))
             .await
             .unwrap();
     }
     let v9 = compactor_b
-        .commit_compaction(CompactionCommit {
+        .commit(CommitRequest::Compact(CompactionCommit {
             expected_active_inputs: vec!["f4".to_owned()],
             new_outputs: vec![descriptor("l1-c", "t1", 1, 400, 450, &["up"])],
             retired_at_ms: 9_000,
-        })
+        }))
         .await
         .unwrap();
     assert_eq!(v9, 9);

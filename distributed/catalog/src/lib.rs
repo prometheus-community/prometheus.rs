@@ -11,8 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Minimal [`Catalog`] trait and embedded [`ObjectStoreCatalog`] commit log for Distributed
-//! Prometheus.rs.
+//! Minimal `CatalogAPI` contract ([`CatalogReader`], [`CatalogWriter`]) and embedded object-store
+//! commit log for Distributed Prometheus.rs.
 //!
 //! Tracks active and retired `.vortex` file descriptors directly on object storage via
 //! `PutMode::Create` numbered commits, periodic checkpoints, and `list_with_offset` incremental
@@ -22,7 +22,7 @@ mod object_store_catalog;
 
 pub use object_store_catalog::{
     DEFAULT_CATALOG_PREFIX, DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_COMMIT_RETRIES,
-    ObjectStoreCatalog, ObjectStoreCatalogConfig,
+    ObjectStoreCatalogConfig, ObjectStoreCatalogReader, ObjectStoreCatalogWriter,
 };
 
 use async_trait::async_trait;
@@ -30,7 +30,7 @@ use prometheus_schema::FileMeta;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Errors returned by [`Catalog`] implementations.
+/// Errors returned by `CatalogAPI` implementations.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CatalogError {
@@ -227,7 +227,7 @@ pub struct RetiredFile {
     pub retired_at_ms: i64,
 }
 
-/// Query predicate passed to [`Catalog::prune_files`].
+/// Query predicate passed to [`CatalogReader::prune_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PruneQuery {
     /// Tenant whose active files should be pruned.
@@ -295,26 +295,46 @@ pub struct CompactionCommit {
     pub retired_at_ms: i64,
 }
 
-/// Backend-agnostic catalog contract shared by `prom-ingester`, `prom-querier`, and
-/// `prom-compactor`.
-#[async_trait]
-pub trait Catalog: Send + Sync {
-    /// Appends one or more newly uploaded L0 `.vortex` file descriptors and returns the committed
-    /// log sequence version.
-    async fn register_l0(&self, files: Vec<FileDescriptor>) -> Result<u64>;
-
-    /// Returns active file descriptors overlapping `query` from the catalog's synced snapshot.
-    async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<FileDescriptor>>;
-
+/// Mutation submitted to [`CatalogWriter::commit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitRequest {
+    /// Appends one or more newly uploaded L0 `.vortex` file descriptors.
+    RegisterL0(Vec<FileDescriptor>),
     /// Atomically verifies `expected_active_inputs` are active, retires them with `retired_at_ms`,
     /// and activates `new_outputs`. All inputs and outputs must share one tenant and resolution.
-    /// Returns [`CatalogError::Conflict`] if any expected input was already retired or missing, or
-    /// [`CatalogError::InvalidInput`] if invariants are violated.
-    async fn commit_compaction(&self, commit: CompactionCommit) -> Result<u64>;
+    Compact(CompactionCommit),
+}
 
-    /// Returns retired file tombstones from the synced snapshot for garbage collection.
+/// Validates `query` before hitting a backend. Returns `Ok(false)` for an inverted time range.
+pub(crate) fn validate_prune_query(query: &PruneQuery) -> Result<bool> {
+    if query.tenant_id.is_empty() {
+        return Err(CatalogError::InvalidInput(
+            "prune_files tenant_id must not be empty".to_owned(),
+        ));
+    }
+    Ok(query.min_ts <= query.max_ts)
+}
+
+/// Backend-agnostic read contract for `CatalogAPI`.
+///
+/// Authoritative readers such as [`ObjectStoreCatalogReader`] synchronize to the latest committed
+/// state before returning and should be used by `prom-compactor` planning and garbage collection.
+#[async_trait]
+pub trait CatalogReader: Send + Sync {
+    /// Returns active file descriptors overlapping `query`.
+    async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<FileDescriptor>>;
+
+    /// Returns retired file tombstones for garbage collection.
     async fn retired_files(&self) -> Result<Vec<RetiredFile>>;
+}
 
-    /// Refreshes the local snapshot to the latest committed version and returns that version.
-    async fn refresh(&self) -> Result<u64>;
+/// Backend-agnostic write contract for `CatalogAPI`, shared by `prom-ingester` and
+/// `prom-compactor`.
+#[async_trait]
+pub trait CatalogWriter: Send + Sync {
+    /// Applies `request` to the catalog and returns the committed log sequence version.
+    ///
+    /// For [`CommitRequest::Compact`], returns [`CatalogError::Conflict`] if any expected input was
+    /// already retired or missing, or [`CatalogError::InvalidInput`] if invariants are violated.
+    async fn commit(&self, request: CommitRequest) -> Result<u64>;
 }
