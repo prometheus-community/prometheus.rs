@@ -11,13 +11,17 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
 
 - Remote Write 2.0 bodies are decoded straight into `chunk_hot_variant_v1` Arrow batches and
   committed to one in-memory `MemTable` per tenant (`X-Scope-OrgID`, default `anonymous`).
+  Tenant IDs may only hold lowercase ASCII letters, digits, `-`, `_`, and `.`, and must not start
+  with `.`, so that they map to distinct directories on case-insensitive filesystems too.
 - Every part interval (default 10s), committed samples are cut into an immutable local `.vortex`
   part with `write`, `fsync`, and rename. Samples leave memory only once their part is durable,
   so there is no separate WAL: a crash loses at most one part interval of acknowledged samples.
 - On restart, parts left on disk are found again and temporary files of interrupted writes are
   removed. Parts are never replayed into memory.
-- Memory and local disk are bounded. Full memory (`--ingester.max-memory-bytes`) or full local
-  parts (`--ingester.max-local-bytes`) return HTTP 429, so senders retry. Tables that fill up
+- Memory and local disk are bounded. Full memory (`--ingester.max-memory-bytes`, of which one
+  tenant gets half for samples and a quarter for series) or full local parts
+  (`--ingester.max-local-bytes`) return HTTP 429, so senders retry. While local parts are full,
+  they are recounted from disk every few seconds, so that parts deleted by hand free room. Tables that fill up
   between ticks, or tenants at half their memory, are written right away instead of at the next
   tick. A request larger than one table returns 413.
 - At most `IngesterConfig::max_inflight_requests` (twice the cores) requests are read and decoded
@@ -26,7 +30,8 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   series land in one series and duplicate timestamps are kept once.
 - A lock file keeps two ingesters off one data directory.
 - On `SIGTERM` or `SIGINT` the ingester stops accepting writes, waits up to 20s for in-flight ones,
-  and cuts a last part before it exits.
+  and cuts a last part before it exits. If that cut still fails after three attempts, it exits
+  with a non-zero status, because the samples in memory are lost.
 - The ingester never serves queries.
 
 ## Not done yet

@@ -21,21 +21,25 @@ pub const MAX_TENANT_ID_LEN: usize = 150;
 /// Checks that `tenant_id` can name a tenant.
 ///
 /// Tenant IDs become directory names on local disk and path segments on object storage, so only
-/// ASCII letters, digits, `-`, `_`, and `.` are allowed, and `.` and `..` are rejected. That is a
-/// subset of what Cortex and Mimir accept, which also allow `!*'()`.
+/// lowercase ASCII letters, digits, `-`, `_`, and `.` are allowed, and IDs must not start with `.`.
+/// That is a subset of what Cortex and Mimir accept, which also allow uppercase letters and `!*'()`.
+///
+/// Uppercase is rejected because case-insensitive filesystems, such as the defaults on macOS and
+/// Windows, would put `Team-A` and `team-a` into one directory. A leading `.` is rejected because
+/// hidden entries of the parts directory are not tenants, and because it covers `.` and `..`.
 pub fn validate_tenant_id(tenant_id: &str) -> Result<()> {
     let id = tenant_id;
     let reason = if id.is_empty() {
         "must not be empty"
     } else if id.len() > MAX_TENANT_ID_LEN {
         "must be at most 150 bytes long"
-    } else if id == "." || id == ".." {
-        "must not be `.` or `..`"
+    } else if id.starts_with('.') {
+        "must not start with `.`"
     } else if !id
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
     {
-        "may only contain ASCII letters, digits, `-`, `_`, and `.`"
+        "may only contain lowercase ASCII letters, digits, `-`, `_`, and `.`"
     } else {
         return Ok(());
     };
@@ -55,6 +59,7 @@ mod tests {
             "anonymous",
             "team-a",
             "a_b.c",
+            "a..b.",
             "0",
             &"x".repeat(MAX_TENANT_ID_LEN),
         ] {
@@ -65,7 +70,10 @@ mod tests {
     #[test]
     fn rejects_unsafe_ids() {
         let long = "x".repeat(MAX_TENANT_ID_LEN + 1);
-        for id in ["", ".", "..", "a/b", "a\\b", "a b", "tenant=a", "ü", &long] {
+        for id in [
+            "", ".", "..", ".team", "...", "Team-A", "TEAM", "a/b", "a\\b", "a b", "tenant=a", "ü",
+            &long,
+        ] {
             assert!(
                 matches!(validate_tenant_id(id), Err(Error::InvalidTenant { .. })),
                 "{id:?}"

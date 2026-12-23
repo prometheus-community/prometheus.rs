@@ -13,7 +13,8 @@
 
 //! The [`Ingester`]: Remote Write into memory, memory into local parts.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use prometheus_ingest::{Rw2Decoder, Rw2ResponseHeaders};
 use prometheus_storage::{MemTable, Tenants};
@@ -21,6 +22,10 @@ use prometheus_vortex::{VortexSession, default_session, write_vortex_file};
 
 use crate::parts::LocalParts;
 use crate::{Error, IngesterConfig, Part, Result, validate_tenant_id};
+
+/// Least time between recounts of local parts while they are at
+/// [`IngesterConfig::max_local_bytes`].
+const RECOUNT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// What one [`Ingester::cut_parts`] call wrote.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +57,10 @@ pub struct CutReport {
 pub struct Ingester {
     config: IngesterConfig,
     tenants: Tenants,
-    parts: LocalParts,
+    parts: Arc<LocalParts>,
+    /// When local parts were last recounted after reaching
+    /// [`IngesterConfig::max_local_bytes`].
+    last_recount: Mutex<Option<Instant>>,
     session: VortexSession,
     /// Idle decoders, at most [`IngesterConfig::max_inflight_requests`]. Each keeps scratch buffers
     /// sized by recent requests and trims them after spikes.
@@ -60,8 +68,9 @@ pub struct Ingester {
     /// Woken when sealed tables are waiting or memory runs low, so that they are written before the
     /// next tick.
     flush_needed: tokio::sync::Notify,
-    /// Serializes cuts so that sequence numbers follow the order in which tables were sealed.
-    cut: tokio::sync::Mutex<()>,
+    /// Serializes cuts so that sequence numbers follow the order in which tables were sealed. Held
+    /// until the last part write of a cut finishes, even if the cut was cancelled.
+    cut: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for Ingester {
@@ -84,11 +93,12 @@ impl Ingester {
         Ok(Self {
             config,
             tenants,
-            parts,
+            parts: Arc::new(parts),
+            last_recount: Mutex::new(None),
             session: default_session(),
             decoders: Mutex::default(),
             flush_needed: tokio::sync::Notify::new(),
-            cut: tokio::sync::Mutex::const_new(()),
+            cut: Arc::new(tokio::sync::Mutex::const_new(())),
         })
     }
 
@@ -116,7 +126,10 @@ impl Ingester {
     ) -> Result<Rw2ResponseHeaders> {
         validate_tenant_id(tenant_id)?;
         // Reject before decoding when there is no room, so that a backlog costs no CPU.
-        let used = self.parts.bytes();
+        let mut used = self.parts.bytes();
+        if used >= self.config.max_local_bytes {
+            used = self.recount_local_bytes(used);
+        }
         if used >= self.config.max_local_bytes {
             return Err(Error::LocalPartsFull {
                 used,
@@ -161,11 +174,33 @@ impl Ingester {
         Ok(Rw2ResponseHeaders::from(stats))
     }
 
+    /// Recounts local parts from disk, at most once per [`RECOUNT_INTERVAL`] and never during a
+    /// cut, in case parts were deleted without [`remove_part`](Self::remove_part). Returns the
+    /// bytes they take up.
+    fn recount_local_bytes(&self, used: u64) -> u64 {
+        {
+            let mut last = self
+                .last_recount
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            if last.is_some_and(|last| now.duration_since(last) < RECOUNT_INTERVAL) {
+                return used;
+            }
+            *last = Some(now);
+        }
+        // A cut adds parts while it runs, which the count could miss or count twice.
+        let Ok(_cutting) = self.cut.try_lock() else {
+            return used;
+        };
+        self.parts.recount()
+    }
+
     /// Wakes the cut loop if `table` holds a full table's worth of samples, which means a table
     /// was sealed by size, or half of its sample memory.
     fn maybe_request_flush(&self, table: &MemTable) {
         let limits = &self.config.limits.per_tenant;
-        if table.len() >= limits.max_table_samples
+        if table.len() >= table.max_table_samples()
             || table.sample_bytes() >= limits.max_sample_bytes / 2
         {
             self.flush_needed.notify_one();
@@ -182,7 +217,8 @@ impl Ingester {
     ///
     /// Samples leave memory only after their part is durable. If writing a part fails, its table
     /// stays in memory and is written by a later call; other tenants are still cut, and the first
-    /// error is returned. Cancelling the future is safe in the same way.
+    /// error is returned. Cancelling the future is safe: a part whose write has started is still
+    /// finished and accounted for in the background, and the tables not reached yet stay in memory.
     ///
     /// A table that cannot be built into a batch at all, because its labels exceed what one batch
     /// holds, would fail on every retry. Its samples are dropped and counted in
@@ -200,7 +236,7 @@ impl Ingester {
     }
 
     async fn cut(&self, rotate_all: bool) -> Result<CutReport> {
-        let _cutting = self.cut.lock().await;
+        let cutting = Arc::new(Arc::clone(&self.cut).lock_owned().await);
         let mut report = CutReport::default();
         let mut first_error = None;
         let limits = &self.config.limits;
@@ -214,7 +250,10 @@ impl Ingester {
             {
                 table.rotate();
             }
-            if let Err(e) = self.cut_tenant(&tenant_id, &table, &mut report).await {
+            if let Err(e) = self
+                .cut_tenant(&tenant_id, &table, &cutting, &mut report)
+                .await
+            {
                 first_error.get_or_insert(e);
             }
         }
@@ -226,6 +265,7 @@ impl Ingester {
         &self,
         tenant_id: &str,
         table: &MemTable,
+        cutting: &Arc<tokio::sync::OwnedMutexGuard<()>>,
         report: &mut CutReport,
     ) -> Result<()> {
         while let Some(sealed) = table.next_flush() {
@@ -250,18 +290,29 @@ impl Ingester {
                 }
             };
             let (_, path) = self.parts.next(tenant_id)?;
-            let meta =
-                match write_vortex_file(&self.session, &path, &built, self.config.preset).await {
-                    Ok(meta) => meta,
+            let parts = Arc::clone(&self.parts);
+            let session = self.session.clone();
+            let preset = self.config.preset;
+            let cutting = Arc::clone(cutting);
+            // Write in a task of its own, so that cancelling this future cannot stop between the
+            // rename and the bookkeeping, which would write the samples into a second part.
+            let written = tokio::spawn(async move {
+                let _cutting = cutting;
+                match write_vortex_file(&session, &path, &built, preset).await {
+                    Ok(meta) => {
+                        parts.added(meta.size_bytes);
+                        sealed.finish();
+                        Ok(meta)
+                    }
                     Err(e) => {
                         // A failed directory `fsync` after the rename leaves a file that may not be
                         // durable. Remove it, so that the retry writes the table into a new part.
                         let _ = std::fs::remove_file(&path);
-                        return Err(e.into());
+                        Err(e)
                     }
-                };
-            self.parts.added(meta.size_bytes);
-            sealed.finish();
+                }
+            });
+            let meta = written.await??;
             report.parts += 1;
             report.samples += meta.sample_count;
             report.bytes += meta.size_bytes;

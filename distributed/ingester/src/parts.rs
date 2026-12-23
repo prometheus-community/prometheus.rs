@@ -158,6 +158,24 @@ impl LocalParts {
         Ok(())
     }
 
+    /// Recounts the bytes of the parts on disk, so that parts deleted behind
+    /// [`remove`](Self::remove)'s back stop counting. Returns the new count.
+    ///
+    /// Must not run while a part is being written, which [`added`](Self::added) could otherwise
+    /// count twice or not at all. Keeps the old count if the directory cannot be read.
+    pub(crate) fn recount(&self) -> u64 {
+        match self.scan(false) {
+            Ok(found) => {
+                let bytes = found.iter().map(|p| p.size_bytes).sum();
+                self.bytes.store(bytes, Ordering::Relaxed);
+                bytes
+            }
+            Err(_) => self.bytes(),
+        }
+    }
+
+    /// Lists the parts. Entries that disappear while scanning, because a part was removed at the
+    /// same time, are skipped.
     fn scan(&self, remove_tmp: bool) -> Result<Vec<Part>> {
         let mut parts = Vec::new();
         for tenant in fs::read_dir(&self.dir)? {
@@ -169,11 +187,17 @@ impl LocalParts {
             if name.starts_with('.') {
                 continue;
             }
-            if !tenant.file_type()?.is_dir() || validate_tenant_id(name).is_err() {
+            let Some(file_type) = skip_not_found(tenant.file_type())? else {
+                continue;
+            };
+            if !file_type.is_dir() || validate_tenant_id(name).is_err() {
                 return Err(Error::UnexpectedFile(tenant.path()));
             }
+            let Some(files) = skip_not_found(fs::read_dir(tenant.path()))? else {
+                continue;
+            };
             let mut removed = false;
-            for file in fs::read_dir(tenant.path())? {
+            for file in files {
                 let file = file?;
                 let path = file.path();
                 let file_name = file.file_name();
@@ -181,8 +205,7 @@ impl LocalParts {
                     return Err(Error::UnexpectedFile(path));
                 };
                 if file_name.starts_with(TMP_PREFIX) {
-                    if remove_tmp {
-                        fs::remove_file(&path)?;
+                    if remove_tmp && skip_not_found(fs::remove_file(&path))?.is_some() {
                         removed = true;
                     }
                     continue;
@@ -193,7 +216,9 @@ impl LocalParts {
                 let Some(seq) = parse_part_file_name(file_name) else {
                     return Err(Error::UnexpectedFile(path));
                 };
-                let metadata = file.metadata()?;
+                let Some(metadata) = skip_not_found(file.metadata())? else {
+                    continue;
+                };
                 if !metadata.is_file() {
                     return Err(Error::UnexpectedFile(path));
                 }
@@ -210,6 +235,15 @@ impl LocalParts {
         }
         parts.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id).then(a.seq.cmp(&b.seq)));
         Ok(parts)
+    }
+}
+
+/// Turns `NotFound` into `None`, for entries that were removed after the directory was read.
+fn skip_not_found<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 

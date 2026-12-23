@@ -18,13 +18,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Request, State};
 use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::Ingester;
 
@@ -37,14 +37,21 @@ pub struct AppState {
     ingester: Arc<Ingester>,
     ready: AtomicBool,
     /// Permits for [`IngesterConfig::max_inflight_requests`](crate::IngesterConfig) writes.
-    inflight: Semaphore,
+    inflight: Arc<Semaphore>,
+}
+
+/// The permit of one write in flight. The handler moves a clone into the blocking task, so that
+/// the permit is held until decoding and committing finish, even if the client goes away first.
+#[derive(Clone)]
+struct InflightPermit {
+    _permit: Arc<OwnedSemaphorePermit>,
 }
 
 impl AppState {
     /// Creates the state for `ingester`. It starts out not ready.
     #[must_use]
     pub fn new(ingester: Arc<Ingester>) -> Self {
-        let inflight = Semaphore::new(ingester.config().max_inflight_requests);
+        let inflight = Arc::new(Semaphore::new(ingester.config().max_inflight_requests));
         Self {
             ingester,
             ready: AtomicBool::new(false),
@@ -82,19 +89,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Holds a permit while the body is read, decoded, and committed. Runs before the body extractor.
+/// Takes a permit for the request to hold while its body is read, decoded, and committed. Runs
+/// before the body extractor.
 async fn limit_inflight(
     State(state): State<Arc<AppState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let Ok(_permit) = state.inflight.acquire().await else {
+    let Ok(permit) = Arc::clone(&state.inflight).acquire_owned().await else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "ingester is shutting down\n",
         )
             .into_response();
     };
+    request.extensions_mut().insert(InflightPermit {
+        _permit: Arc::new(permit),
+    });
     next.run(request).await
 }
 
@@ -110,7 +121,12 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn write(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn write(
+    State(state): State<Arc<AppState>>,
+    Extension(permit): Extension<InflightPermit>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if !state.is_ready() {
         return (StatusCode::SERVICE_UNAVAILABLE, "ingester is not ready\n").into_response();
     }
@@ -137,6 +153,7 @@ async fn write(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Byt
 
     let ingester = Arc::clone(&state.ingester);
     let pushed = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         ingester.push_rw2(
             &tenant_id,
             &content_type,

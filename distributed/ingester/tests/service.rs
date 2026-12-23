@@ -72,6 +72,7 @@ async fn cuts_on_every_interval_and_on_shutdown() {
     // Shutting down cuts what was committed since, without waiting for the interval.
     push(&ingester, 2_000);
     stop.send(()).unwrap();
-    task.await.unwrap();
+    let last = task.await.unwrap().unwrap();
+    assert_eq!(last.parts, 1);
     assert_eq!(ingester.list_parts().unwrap().len(), 2);
 }

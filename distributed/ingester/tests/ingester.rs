@@ -242,6 +242,30 @@ async fn rejects_writes_while_local_parts_are_full() {
 }
 
 #[tokio::test]
+async fn recounts_local_parts_deleted_from_disk() {
+    let dir = TempDir::new("deleted");
+    let mut config = IngesterConfig::new(dir.path());
+    config.max_local_bytes = 1;
+    let ingester = Ingester::open(config).unwrap();
+    let up = |samples| {
+        [Series {
+            labels: UP,
+            samples,
+        }]
+    };
+    push(&ingester, "team-a", &up(&[(1_000, 1.0)])).unwrap();
+    ingester.cut_parts().await.unwrap();
+    assert!(ingester.local_bytes() > 0);
+
+    // An operator deletes the parts by hand instead of through `remove_part`.
+    for part in ingester.list_parts().unwrap() {
+        std::fs::remove_file(&part.path).unwrap();
+    }
+    push(&ingester, "team-a", &up(&[(2_000, 1.0)])).unwrap();
+    assert_eq!(ingester.local_bytes(), 0);
+}
+
+#[tokio::test]
 async fn rejects_invalid_requests() {
     let dir = TempDir::new("invalid");
     let ingester = open(dir.path());
@@ -250,9 +274,13 @@ async fn rejects_invalid_requests() {
         samples: &[(1_000, 1.0)],
     }];
 
-    let err = push(&ingester, "../etc", &series).unwrap_err();
-    assert!(matches!(err, Error::InvalidTenant { .. }), "{err}");
-    assert_eq!(err.http_status_code(), 400);
+    // `.team` would hide in the parts directory, and `Team-A` would share a directory with
+    // `team-a` on case-insensitive filesystems.
+    for tenant_id in ["../etc", ".team", "Team-A"] {
+        let err = push(&ingester, tenant_id, &series).unwrap_err();
+        assert!(matches!(err, Error::InvalidTenant { .. }), "{err}");
+        assert_eq!(err.http_status_code(), 400);
+    }
 
     let body = rw2_body(&series);
     let err = ingester
