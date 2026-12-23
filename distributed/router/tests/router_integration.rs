@@ -1360,3 +1360,116 @@ async fn forwarder_adapts_to_lower_ingester_max_batch_bytes_without_router_confi
 
     h0.abort();
 }
+
+#[tokio::test]
+async fn router_prunes_learned_peer_limit_when_peer_is_removed_and_endpoint_reused() {
+    let small_limit = 64 * 1024;
+    let sink1 = Arc::new(MockIngester::new());
+    let svc1 = IngestFlightService::new(Arc::clone(&sink1))
+        .with_max_batch_bytes(small_limit)
+        .unwrap()
+        .into_server();
+    let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reused_addr = listener1.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle1 = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(svc1)
+            .serve_with_incoming_shutdown(tcp_incoming(listener1), async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let (peer_other, _ing_other, handle_other) = spawn_mock_ingester("ingester-other").await;
+    let reused_peer = Peer::new("ingester-reused", format!("http://{reused_addr}"));
+    let discovery = Arc::new(StaticDiscovery::new(vec![reused_peer.clone()]));
+    let router = Arc::new(Router::new(Arc::clone(&discovery) as _));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+
+    // 1. Trigger adaptive learning of the 64 KiB hard limit on `reused_peer`.
+    let big_job = "a".repeat(8 * 1024);
+    let insts: Vec<String> = (0..12).map(|i| format!("10.0.0.{i}:8080")).collect();
+    let series: Vec<Rw2Series<'_>> = insts
+        .iter()
+        .map(|inst| {
+            (
+                "learn_limit",
+                big_job.as_str(),
+                inst.as_str(),
+                &[(1_000i64, 1.0)][..],
+            )
+        })
+        .collect();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&series)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // 2. Remove `reused_peer` from discovery and route a write to `peer_other` so stale state is
+    //    pruned, then shut down the old 64 KiB ingester.
+    discovery.update(vec![peer_other]);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&[(
+                    "prune_trigger",
+                    "api",
+                    "pod-0",
+                    &[(2_000, 1.0)],
+                )])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let _ = shutdown_tx.send(());
+    handle1.await.unwrap();
+
+    // 3. Start a new ingester with the default 32 MiB limit on the recycled address and add it
+    //    back. A single > 64 KiB row must succeed instead of inheriting the old pod's 64 KiB cap.
+    let sink2 = Arc::new(MockIngester::new());
+    let svc2 = IngestFlightService::new(Arc::clone(&sink2)).into_server();
+    let listener2 = tokio::net::TcpListener::bind(reused_addr).await.unwrap();
+    let handle2 = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(svc2)
+            .serve_with_incoming(tcp_incoming(listener2))
+            .await;
+    });
+    discovery.update(vec![reused_peer]);
+
+    let huge_job = "b".repeat(70 * 1024);
+    let resp = app
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&[(
+                    "after_reuse",
+                    huge_job.as_str(),
+                    "pod-0",
+                    &[(3_000, 1.0)],
+                )])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(sink2.total_samples(), 1);
+
+    handle2.abort();
+    handle_other.abort();
+}

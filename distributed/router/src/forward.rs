@@ -13,7 +13,7 @@
 
 //! Arrow Flight shard forwarding with per-peer connection pooling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{PoisonError, RwLock};
@@ -106,6 +106,24 @@ pub trait ShardForwarder: Send + Sync {
         tenant_id: &'a str,
         batch: RecordBatch,
     ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + 'a>>;
+
+    /// Prunes cached per-peer transport state (such as pooled channels and learned batch limits)
+    /// for endpoints no longer present in `peers`.
+    fn retain_peers(&self, _peers: &[Peer]) {}
+}
+
+fn prune_stale_endpoints<V>(map: &RwLock<HashMap<String, V>>, is_live: &impl Fn(&str) -> bool) {
+    // Check under a shared read lock first so steady-state batches avoid write-lock contention.
+    let has_stale = map
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .any(|ep| !is_live(ep));
+    if has_stale {
+        map.write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|ep, _| is_live(ep));
+    }
 }
 
 /// Pooled tonic Arrow Flight `do_put` forwarder maintaining one multiplexed HTTP/2 [`Channel`] per
@@ -197,6 +215,20 @@ impl FlightForwarder {
                 map.insert(endpoint.to_owned(), PeerBatchLimit::SoftTarget(target));
             }
             _ => {}
+        }
+    }
+
+    /// Drops cached channels and learned per-peer batch limits for endpoints not in `peers`.
+    pub fn retain_peers(&self, peers: &[Peer]) {
+        if peers.len() <= 32 {
+            let is_live = |ep: &str| peers.iter().any(|p| p.endpoint == ep);
+            prune_stale_endpoints(&self.channels, &is_live);
+            prune_stale_endpoints(&self.peer_limits, &is_live);
+        } else {
+            let live: HashSet<&str> = peers.iter().map(|p| p.endpoint.as_str()).collect();
+            let is_live = |ep: &str| live.contains(ep);
+            prune_stale_endpoints(&self.channels, &is_live);
+            prune_stale_endpoints(&self.peer_limits, &is_live);
         }
     }
 
@@ -358,6 +390,10 @@ impl ShardForwarder for FlightForwarder {
 
             Err(IngestError::PayloadTooLarge { limit: hard_limit })
         })
+    }
+
+    fn retain_peers(&self, peers: &[Peer]) {
+        FlightForwarder::retain_peers(self, peers);
     }
 }
 
@@ -661,5 +697,52 @@ mod tests {
                 "expected InvalidConfig for {invalid:?}, got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn retain_peers_prunes_stale_channels_and_learned_limits() {
+        let forwarder = FlightForwarder::default();
+        let peer_a = Peer::new("10.0.0.1", "http://10.0.0.1:9095");
+        let peer_b = Peer::new("10.0.0.2", "http://10.0.0.2:9095");
+
+        let _ = forwarder.channel(&peer_a.endpoint).unwrap();
+        let _ = forwarder.channel(&peer_b.endpoint).unwrap();
+        forwarder.record_peer_limit(&peer_a.endpoint, PeerBatchLimit::Hard(64 * 1024));
+        forwarder.record_peer_limit(&peer_b.endpoint, PeerBatchLimit::Hard(32 * 1024));
+
+        assert_eq!(forwarder.channels.read().unwrap().len(), 2);
+        assert_eq!(forwarder.peer_limits.read().unwrap().len(), 2);
+
+        forwarder.retain_peers(std::slice::from_ref(&peer_a));
+        assert_eq!(forwarder.channels.read().unwrap().len(), 1);
+        assert!(
+            forwarder
+                .channels
+                .read()
+                .unwrap()
+                .contains_key(&peer_a.endpoint)
+        );
+        assert_eq!(
+            forwarder.effective_limits(&peer_a.endpoint),
+            (64 * 1024, 64 * 1024)
+        );
+        assert_eq!(
+            forwarder.effective_limits(&peer_b.endpoint),
+            (
+                DEFAULT_MAX_INGEST_BATCH_BYTES,
+                DEFAULT_MAX_INGEST_BATCH_BYTES
+            )
+        );
+
+        forwarder.retain_peers(&[]);
+        assert!(forwarder.channels.read().unwrap().is_empty());
+        assert!(forwarder.peer_limits.read().unwrap().is_empty());
+        assert_eq!(
+            forwarder.effective_limits(&peer_a.endpoint),
+            (
+                DEFAULT_MAX_INGEST_BATCH_BYTES,
+                DEFAULT_MAX_INGEST_BATCH_BYTES
+            )
+        );
     }
 }

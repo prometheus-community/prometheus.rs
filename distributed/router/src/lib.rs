@@ -257,6 +257,7 @@ impl Router {
         batch: &RecordBatch,
     ) -> Result<RouteOutcome, RouterError> {
         let peers = self.discovery.peers();
+        self.forwarder.retain_peers(&peers);
         if peers.is_empty() {
             return Err(RouterError::NoPeers);
         }
