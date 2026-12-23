@@ -109,12 +109,14 @@ async fn build_shards(
 }
 
 fn main() {
+    // Use a fixed 2-worker multi-thread runtime (unlike `current_thread` in `merge.rs`) so
+    // Vortex's `spawn_cpu` column compression runs on worker threads while keeping variance
+    // bounded across hosts with different core counts.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let _guard = rt.enter();
     let session = default_session();
 
     let mut suite = Suite::from_env("prometheus-vortex").with_alloc(&ALLOC);
