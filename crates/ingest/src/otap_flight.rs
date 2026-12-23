@@ -612,9 +612,12 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
 
                             if flush_requested {
                                 // Unconditionally drain the assembler on flush so orphan
-                                // attribute-only tables can never leak into the next batch.
+                                // attribute-only tables can never leak into the next batch, and
+                                // always ack so clients awaiting one PutResult per flush never hang.
                                 let batch_to_flush = st.assembler.take_batch();
-                                if !batch_to_flush.is_empty() {
+                                let written = if batch_to_flush.is_empty() {
+                                    0u64
+                                } else {
                                     let (normalized, stats) =
                                         match st.normalizer.normalize(&batch_to_flush) {
                                             Ok(n) => n,
@@ -628,13 +631,14 @@ impl<S: OtapBatchSink> FlightService for OtapFlightService<S> {
                                         st.done = true;
                                         return Some((Err(e.grpc_status()), st));
                                     }
-                                    return Some((
-                                        Ok(PutResult {
-                                            app_metadata: written.to_le_bytes().to_vec().into(),
-                                        }),
-                                        st,
-                                    ));
-                                }
+                                    written
+                                };
+                                return Some((
+                                    Ok(PutResult {
+                                        app_metadata: written.to_le_bytes().to_vec().into(),
+                                    }),
+                                    st,
+                                ));
                             }
                         }
                         None => {
@@ -1042,7 +1046,8 @@ mod tests {
             1
         );
 
-        // Orphan attribute-only flush: must drain pending attributes so they do not poison batch 2.
+        // Orphan attribute-only flush: must drain pending attributes so they do not poison batch 2
+        // and still emit a `written = 0` ack so clients awaiting one ack per flush do not hang.
         let orphan = OtapMetricBatch::default().with_table(
             OtapPayloadType::ResourceAttrs,
             batch1.resource_attrs.clone().unwrap(),
@@ -1052,6 +1057,22 @@ mod tests {
         for f in orphan_frames {
             tx.send(f);
         }
+        let orphan_ack = acks.message().await.unwrap().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(orphan_ack.app_metadata.as_ref().try_into().unwrap()),
+            0
+        );
+
+        // Standalone empty flush frame (e.g. empty scrape) must also ack with `written = 0`.
+        tx.send(FlightData {
+            app_metadata: OTAP_FLUSH_APP_METADATA.to_vec().into(),
+            ..Default::default()
+        });
+        let empty_ack = acks.message().await.unwrap().unwrap();
+        assert_eq!(
+            u64::from_le_bytes(empty_ack.app_metadata.as_ref().try_into().unwrap()),
+            0
+        );
 
         // Batch 2: uses `otap.payload_type` schema metadata (no FlightDescriptor.cmd) and no
         // ResourceAttrs; verifies metadata fallback AND no leaked `job="tenant-a"` from orphan.
