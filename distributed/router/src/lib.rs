@@ -25,7 +25,8 @@ mod shard;
 
 pub use discovery::{DnsDiscovery, PeerDiscovery, StaticDiscovery};
 pub use forward::{
-    DEFAULT_FORWARD_TIMEOUT, FlightForwarder, ShardForwarder, validate_ingester_endpoint,
+    DEFAULT_FORWARD_TIMEOUT, FlightForwarder, ForwardError, ShardForwarder,
+    validate_ingester_endpoint,
 };
 pub use server::{
     HttpState, RouterOtapFlightService, RouterOtapSink, http_router, otap_flight_service,
@@ -70,9 +71,10 @@ pub enum RouterError {
     InvalidBatch(String),
 
     /// One or more target shards failed during concurrent fan-out.
-    #[error("failed forwarding to {} shard(s) ({written_samples} samples written to other shards)", failures.len())]
+    #[error("failed forwarding to {} shard(s) ({written_samples} samples written)", failures.len())]
     PartialFailure {
-        /// Total samples acknowledged by shards that succeeded before reporting the failure.
+        /// Total samples acknowledged before reporting the failure (across succeeded shards and
+        /// earlier split chunks of failed shards).
         written_samples: u64,
         /// Per-shard errors collected across failed targets.
         failures: Vec<ShardFailure>,
@@ -293,11 +295,14 @@ impl Router {
         for (peer, res) in results {
             match res {
                 Ok(n) => written_samples = written_samples.saturating_add(n),
-                Err(error) => failures.push(ShardFailure {
-                    peer_id: peer.id,
-                    endpoint: peer.endpoint,
-                    error,
-                }),
+                Err(err) => {
+                    written_samples = written_samples.saturating_add(err.written_samples);
+                    failures.push(ShardFailure {
+                        peer_id: peer.id,
+                        endpoint: peer.endpoint,
+                        error: err.error,
+                    });
+                }
             }
         }
 

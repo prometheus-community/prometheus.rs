@@ -50,10 +50,13 @@ struct ReceivedBatch {
     sample_count: u64,
 }
 
+type FailFn = fn() -> IngestError;
+
 /// Mock `prom-ingester` receiving canonical `chunk_hot_variant_v1` batches over Arrow Flight.
 struct MockIngester {
     received: Mutex<Vec<ReceivedBatch>>,
-    fail_mode: Mutex<Option<fn() -> IngestError>>,
+    fail_mode: Mutex<Option<FailFn>>,
+    fail_after: Mutex<Option<(usize, FailFn)>>,
     hang: AtomicBool,
 }
 
@@ -62,6 +65,7 @@ impl MockIngester {
         Self {
             received: Mutex::new(Vec::new()),
             fail_mode: Mutex::new(None),
+            fail_after: Mutex::new(None),
             hang: AtomicBool::new(false),
         }
     }
@@ -70,8 +74,12 @@ impl MockIngester {
         self.hang.store(hang, Ordering::Release);
     }
 
-    fn set_fail(&self, f: Option<fn() -> IngestError>) {
+    fn set_fail(&self, f: Option<FailFn>) {
         *self.fail_mode.lock().unwrap() = f;
+    }
+
+    fn set_fail_after(&self, ok_batches: usize, f: FailFn) {
+        *self.fail_after.lock().unwrap() = Some((ok_batches, f));
     }
 
     fn metric_keys(&self) -> HashSet<(String, String)> {
@@ -132,6 +140,11 @@ impl IngestSink for MockIngester {
                 std::future::pending::<()>().await;
             }
             if let Some(f) = *self.fail_mode.lock().unwrap() {
+                return Err(f());
+            }
+            if let Some((ok_batches, f)) = *self.fail_after.lock().unwrap()
+                && self.received.lock().unwrap().len() >= ok_batches
+            {
                 return Err(f());
             }
             let names = batch
@@ -1472,4 +1485,91 @@ async fn router_prunes_learned_peer_limit_when_peer_is_removed_and_endpoint_reus
 
     handle2.abort();
     handle_other.abort();
+}
+
+#[tokio::test]
+async fn forwarder_preserves_partial_written_samples_when_later_split_chunk_fails() {
+    let limit = 64 * 1024;
+    let (p0, ing0, h0) = spawn_mock_ingester_with_max_bytes("ingester-0", limit).await;
+    let forwarder = Arc::new(
+        FlightForwarder::default()
+            .with_max_batch_bytes(limit)
+            .unwrap(),
+    );
+    let router = Arc::new(Router::with_components(
+        Arc::new(StaticDiscovery::new(vec![p0])),
+        Arc::new(RendezvousRouter),
+        forwarder,
+        ShardByLabels::default(),
+    ));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+
+    let shared_big_job = "x".repeat(8 * 1024);
+    let instances: Vec<String> = (0..20).map(|i| format!("10.0.0.{i}:8080")).collect();
+    let series: Vec<Rw2Series<'_>> = instances
+        .iter()
+        .map(|inst| {
+            (
+                "split_partial",
+                shared_big_job.as_str(),
+                inst.as_str(),
+                &[(1_000i64, 1.0)][..],
+            )
+        })
+        .collect();
+
+    // 1. Chunk 1 succeeds and is acked, then chunk 2 hits a non-limit error (429 RateLimited).
+    ing0.set_fail_after(1, || IngestError::RateLimited("disk 85% full".to_owned()));
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&series)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let reported: u64 = resp
+        .headers()
+        .get(HEADER_WRITTEN_SAMPLES)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let actually_written = ing0.total_samples();
+    assert!(actually_written > 0 && actually_written < 20);
+    assert_eq!(reported, actually_written);
+
+    // 2. Chunk 1 succeeds and is acked, then chunk 2 is rejected with PayloadTooLarge (smaller
+    //    limit that cannot fit a single 8 KiB series) -> 413 must still report chunk 1's samples.
+    ing0.clear();
+    ing0.set_fail_after(1, || IngestError::PayloadTooLarge { limit: 1024 });
+    let resp = app
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&series)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let reported_413: u64 = resp
+        .headers()
+        .get(HEADER_WRITTEN_SAMPLES)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let actually_written_413 = ing0.total_samples();
+    assert!(actually_written_413 > 0 && actually_written_413 < 20);
+    assert_eq!(reported_413, actually_written_413);
+
+    h0.abort();
 }

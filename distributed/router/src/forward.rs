@@ -96,6 +96,48 @@ fn parse_ingester_endpoint(endpoint: &str) -> Result<Endpoint, IngestError> {
     Ok(ep)
 }
 
+/// Error returned by [`ShardForwarder::forward`], preserving any samples already acknowledged by
+/// the target peer before the failure (for example when an earlier split chunk succeeded).
+#[derive(Debug)]
+pub struct ForwardError {
+    /// Underlying forwarding or ingester error.
+    pub error: IngestError,
+    /// Samples acknowledged by the target peer before the failure occurred.
+    pub written_samples: u64,
+}
+
+impl ForwardError {
+    /// Creates a [`ForwardError`] carrying `written_samples` already acknowledged by the peer.
+    #[must_use]
+    pub const fn with_written(error: IngestError, written_samples: u64) -> Self {
+        Self {
+            error,
+            written_samples,
+        }
+    }
+}
+
+impl From<IngestError> for ForwardError {
+    fn from(error: IngestError) -> Self {
+        Self {
+            error,
+            written_samples: 0,
+        }
+    }
+}
+
+impl std::fmt::Display for ForwardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for ForwardError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Async transport seam sending one partitioned canonical `chunk_hot_variant_v1` batch to a peer.
 pub trait ShardForwarder: Send + Sync {
     /// Forwards `batch` belonging to `tenant_id` to `peer` and returns the acknowledged written
@@ -105,7 +147,7 @@ pub trait ShardForwarder: Send + Sync {
         peer: &'a Peer,
         tenant_id: &'a str,
         batch: RecordBatch,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<u64, ForwardError>> + Send + 'a>>;
 
     /// Prunes cached per-peer transport state (such as pooled channels and learned batch limits)
     /// for endpoints no longer present in `peers`.
@@ -270,7 +312,7 @@ impl ShardForwarder for FlightForwarder {
         peer: &'a Peer,
         tenant_id: &'a str,
         batch: RecordBatch,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<u64, ForwardError>> + Send + 'a>> {
         Box::pin(async move {
             let channel = self.channel(&peer.endpoint)?;
             let mut client = FlightServiceClient::new(channel);
@@ -285,23 +327,30 @@ impl ShardForwarder for FlightForwarder {
                     batch.clone()
                 } else {
                     // Compact the sliced tail so already-acknowledged rows' buffers are dropped.
-                    compact_record_batch(&batch.slice(offset, batch.num_rows() - offset))?
+                    compact_record_batch(&batch.slice(offset, batch.num_rows() - offset))
+                        .map_err(|e| ForwardError::with_written(e, total_written))?
                 };
                 let encoded =
-                    encode_bounded_flight_chunks(tenant_id, &remaining, target_limit, hard_limit)?;
+                    encode_bounded_flight_chunks(tenant_id, &remaining, target_limit, hard_limit)
+                        .map_err(|e| ForwardError::with_written(e, total_written))?;
                 let remaining_timeout =
                     deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining_timeout.is_zero() {
-                    return Err(IngestError::Unavailable(format!(
-                        "forwarding to ingester {} ({}) timed out after {:?}",
-                        peer.id, peer.endpoint, self.timeout
-                    )));
+                    return Err(ForwardError::with_written(
+                        IngestError::Unavailable(format!(
+                            "forwarding to ingester {} ({}) timed out after {:?}",
+                            peer.id, peer.endpoint, self.timeout
+                        )),
+                        total_written,
+                    ));
                 }
 
                 // `Endpoint::timeout` only bounds waiting for initial response headers, whereas
                 // `IngestFlightService::do_put` returns headers immediately and runs ingestion
                 // while the client drains the ack stream. Wrap the whole call under one shared
-                // deadline across any adaptive re-splits.
+                // deadline across any adaptive re-splits, updating `round_written` per ack so
+                // already-acked chunks are preserved on any subsequent error or timeout.
+                let mut round_written = 0u64;
                 let send_res = tokio::time::timeout(
                     remaining_timeout,
                     send_flight_frames(
@@ -310,31 +359,37 @@ impl ShardForwarder for FlightForwarder {
                         encoded.frames,
                         hard_limit,
                         remaining_timeout,
+                        &mut round_written,
                     ),
                 )
                 .await;
+                total_written = total_written.saturating_add(round_written);
 
                 match send_res {
                     Err(_) => {
-                        return Err(IngestError::Unavailable(format!(
-                            "forwarding to ingester {} ({}) timed out after {:?}",
-                            peer.id, peer.endpoint, self.timeout
-                        )));
+                        return Err(ForwardError::with_written(
+                            IngestError::Unavailable(format!(
+                                "forwarding to ingester {} ({}) timed out after {:?}",
+                                peer.id, peer.endpoint, self.timeout
+                            )),
+                            total_written,
+                        ));
                     }
-                    Ok(Ok(written)) => {
+                    Ok(Ok(())) => {
                         if shrunk_from_out_of_range {
                             self.record_peer_limit(
                                 &peer.endpoint,
                                 PeerBatchLimit::SoftTarget(target_limit),
                             );
                         }
-                        return Ok(total_written.saturating_add(written));
+                        return Ok(total_written);
                     }
-                    Ok(Err(SendError::Other(err))) => return Err(err),
+                    Ok(Err(SendError::Other(err))) => {
+                        return Err(ForwardError::with_written(err, total_written));
+                    }
                     Ok(Err(SendError::PeerLimit {
                         limit,
                         acked_chunks,
-                        written_samples,
                     })) => {
                         self.record_peer_limit(&peer.endpoint, PeerBatchLimit::Hard(limit));
                         let acked_rows: usize = encoded
@@ -349,18 +404,17 @@ impl ShardForwarder for FlightForwarder {
                             || limit >= hard_limit
                             || remaining_rows <= 1
                         {
-                            return Err(IngestError::PayloadTooLarge { limit });
+                            return Err(ForwardError::with_written(
+                                IngestError::PayloadTooLarge { limit },
+                                total_written,
+                            ));
                         }
-                        total_written = total_written.saturating_add(written_samples);
                         offset = offset.saturating_add(acked_rows);
                         hard_limit = limit;
                         target_limit = target_limit.min(limit);
                         shrunk_from_out_of_range = false;
                     }
-                    Ok(Err(SendError::FrameTooLarge {
-                        acked_chunks,
-                        written_samples,
-                    })) => {
+                    Ok(Err(SendError::FrameTooLarge { acked_chunks })) => {
                         let acked_rows: usize = encoded
                             .chunks
                             .iter()
@@ -378,9 +432,11 @@ impl ShardForwarder for FlightForwarder {
                             || failed_chunk_rows <= 1
                             || next_target == 0
                         {
-                            return Err(IngestError::PayloadTooLarge { limit: hard_limit });
+                            return Err(ForwardError::with_written(
+                                IngestError::PayloadTooLarge { limit: hard_limit },
+                                total_written,
+                            ));
                         }
-                        total_written = total_written.saturating_add(written_samples);
                         offset = offset.saturating_add(acked_rows);
                         target_limit = next_target;
                         shrunk_from_out_of_range = true;
@@ -388,7 +444,10 @@ impl ShardForwarder for FlightForwarder {
                 }
             }
 
-            Err(IngestError::PayloadTooLarge { limit: hard_limit })
+            Err(ForwardError::with_written(
+                IngestError::PayloadTooLarge { limit: hard_limit },
+                total_written,
+            ))
         })
     }
 
@@ -495,39 +554,23 @@ fn encode_bounded_flight_chunks(
 }
 
 enum SendError {
-    PeerLimit {
-        limit: usize,
-        acked_chunks: usize,
-        written_samples: u64,
-    },
-    FrameTooLarge {
-        acked_chunks: usize,
-        written_samples: u64,
-    },
+    PeerLimit { limit: usize, acked_chunks: usize },
+    FrameTooLarge { acked_chunks: usize },
     Other(IngestError),
 }
 
-fn classify_send_status(
-    status: Status,
-    hard_limit: usize,
-    acked_chunks: usize,
-    written_samples: u64,
-) -> SendError {
+fn classify_send_status(status: Status, hard_limit: usize, acked_chunks: usize) -> SendError {
     match status.code() {
         Code::ResourceExhausted => {
             if let Some(limit) = parse_payload_limit_header(&status) {
                 return SendError::PeerLimit {
                     limit,
                     acked_chunks,
-                    written_samples,
                 };
             }
             SendError::Other(IngestError::RateLimited(status.message().to_owned()))
         }
-        Code::OutOfRange => SendError::FrameTooLarge {
-            acked_chunks,
-            written_samples,
-        },
+        Code::OutOfRange => SendError::FrameTooLarge { acked_chunks },
         _ => SendError::Other(map_flight_status(status, hard_limit)),
     }
 }
@@ -538,7 +581,8 @@ async fn send_flight_frames(
     frames: Vec<FlightData>,
     hard_limit: usize,
     timeout: Duration,
-) -> Result<u64, SendError> {
+    written_samples: &mut u64,
+) -> Result<(), SendError> {
     let mut request = Request::new(futures_util::stream::iter(frames));
     if let Ok(val) = tenant_id.parse() {
         request.metadata_mut().insert(TENANT_HEADER, val);
@@ -548,22 +592,21 @@ async fn send_flight_frames(
     let response = client
         .do_put(request)
         .await
-        .map_err(|s| classify_send_status(s, hard_limit, 0, 0))?;
+        .map_err(|s| classify_send_status(s, hard_limit, 0))?;
     let mut acks = response.into_inner();
     let mut acked_chunks = 0usize;
-    let mut total_written = 0u64;
     while let Some(ack) = acks
         .message()
         .await
-        .map_err(|s| classify_send_status(s, hard_limit, acked_chunks, total_written))?
+        .map_err(|s| classify_send_status(s, hard_limit, acked_chunks))?
     {
         acked_chunks = acked_chunks.saturating_add(1);
         if ack.app_metadata.len() == 8 {
             let bytes: [u8; 8] = ack.app_metadata.as_ref().try_into().expect("checked len 8");
-            total_written = total_written.saturating_add(u64::from_le_bytes(bytes));
+            *written_samples = written_samples.saturating_add(u64::from_le_bytes(bytes));
         }
     }
-    Ok(total_written)
+    Ok(())
 }
 
 fn parse_payload_limit_header(status: &Status) -> Option<usize> {
