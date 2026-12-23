@@ -67,6 +67,25 @@ impl IngestError {
             Self::InvalidConfig(_) | Self::Schema(_) => 500,
         }
     }
+
+    /// Maps this error to the corresponding gRPC [`tonic::Status`] for Arrow Flight receivers,
+    /// mirroring [`Self::http_status_code`].
+    #[cfg(feature = "flight")]
+    #[must_use]
+    pub fn grpc_status(&self) -> tonic::Status {
+        match self {
+            Self::PayloadTooLarge { .. } => tonic::Status::resource_exhausted(self.to_string()),
+            Self::UnsupportedContentType(_)
+            | Self::UnsupportedContentEncoding(_)
+            | Self::Decompress(_)
+            | Self::ProtoDecode(_)
+            | Self::InvalidRequest(_)
+            | Self::Schema(prometheus_schema::Error::InvalidData(_)) => {
+                tonic::Status::invalid_argument(self.to_string())
+            }
+            Self::InvalidConfig(_) | Self::Schema(_) => tonic::Status::internal(self.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -101,6 +120,58 @@ mod tests {
         ];
         for (err, expected) in cases {
             assert_eq!(err.http_status_code(), expected, "for error: {err}");
+        }
+    }
+
+    #[cfg(feature = "flight")]
+    #[test]
+    fn maps_every_variant_to_expected_grpc_status_code() {
+        use tonic::Code;
+
+        let cases = [
+            (
+                IngestError::UnsupportedContentType("text/plain".into()),
+                Code::InvalidArgument,
+            ),
+            (
+                IngestError::UnsupportedContentEncoding("br".into()),
+                Code::InvalidArgument,
+            ),
+            (
+                IngestError::PayloadTooLarge { limit: 128 },
+                Code::ResourceExhausted,
+            ),
+            (
+                IngestError::Decompress("corrupt".into()),
+                Code::InvalidArgument,
+            ),
+            (
+                IngestError::ProtoDecode("bad wire".into()),
+                Code::InvalidArgument,
+            ),
+            (
+                IngestError::InvalidRequest("missing __name__".into()),
+                Code::InvalidArgument,
+            ),
+            (
+                IngestError::InvalidConfig("bad config".into()),
+                Code::Internal,
+            ),
+            (
+                IngestError::Schema(prometheus_schema::Error::InvalidData("empty".into())),
+                Code::InvalidArgument,
+            ),
+            (
+                IngestError::Schema(prometheus_schema::Error::InvalidConfig("bad".into())),
+                Code::Internal,
+            ),
+            (
+                IngestError::Schema(prometheus_schema::Error::InvalidSchema("bad".into())),
+                Code::Internal,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.grpc_status().code(), expected, "for error: {err}");
         }
     }
 }

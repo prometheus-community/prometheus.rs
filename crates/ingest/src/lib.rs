@@ -18,6 +18,9 @@
 
 mod decompress;
 mod error;
+mod otap;
+#[cfg(feature = "flight")]
+mod otap_flight;
 mod rw2;
 mod schema;
 mod wire;
@@ -27,6 +30,17 @@ pub use decompress::{
     RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE, parse_content_encoding, parse_rw2_content_type,
 };
 pub use error::IngestError;
+pub use otap::{
+    DATA_POINT_FLAG_NO_RECORDED_VALUE, DEFAULT_MAX_OTAP_LABELS_PER_SERIES,
+    DEFAULT_MAX_OTAP_SAMPLES_PER_BATCH, DEFAULT_MAX_OTAP_TOTAL_LABELS_PER_BATCH, OtapConfig,
+    OtapMetricBatch, OtapNormalizer, OtapPayloadType,
+};
+#[cfg(feature = "flight")]
+pub use otap_flight::{
+    OTAP_FLUSH_APP_METADATA, OTAP_PAYLOAD_TYPE_METADATA_KEY, OtapBatchSink, OtapFlightService,
+    OtapFlightStreamDecoder, OtapFlightStreamEncoder, decode_otap_flight_data,
+    encode_otap_flight_data,
+};
 pub use prometheus_schema::{FileMeta, PromBatch, SchemaConfig};
 pub use rw2::{
     DEFAULT_MAX_EXPANDED_LABEL_BYTES, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS,

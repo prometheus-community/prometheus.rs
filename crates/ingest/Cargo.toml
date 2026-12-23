@@ -10,12 +10,23 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Optional Arrow Flight `do_put` gRPC receiver for streaming OTAP batches.
+flight = ["dep:arrow-buffer", "dep:arrow-flight", "dep:arrow-ipc", "dep:futures-util", "dep:tonic"]
+
 [dependencies]
 arrow-array.workspace = true
+arrow-buffer = { workspace = true, optional = true }
+arrow-flight = { workspace = true, optional = true }
+arrow-ipc = { workspace = true, optional = true }
+arrow-schema.workspace = true
+futures-util = { workspace = true, optional = true }
 prometheus-schema.workspace = true
 ruzstd.workspace = true
 snap.workspace = true
 thiserror.workspace = true
+tonic = { workspace = true, optional = true }
 
 [dev-dependencies]
 benchfmt.workspace = true
@@ -23,7 +34,12 @@ parquet-variant.workspace = true
 parquet-variant-compute.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [[bench]]
 name = "rw2_decode"
+harness = false
+
+[[bench]]
+name = "otap_ingest"
 harness = false
