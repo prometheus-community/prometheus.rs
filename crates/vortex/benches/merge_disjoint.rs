@@ -127,7 +127,7 @@ fn main() {
                     let (out, rows) = rt_ref
                         .block_on(merge_disjoint(sess_ref, &shards, preset))
                         .expect("merge disjoint");
-                    debug_assert_eq!(rows, expected_rows);
+                    assert_eq!(rows, expected_rows);
                     black_box((out, rows));
                 }
             });
