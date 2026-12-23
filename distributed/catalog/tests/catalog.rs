@@ -384,6 +384,19 @@ async fn rejects_unsorted_or_duplicate_metric_names() {
             "expected InvalidInput, got {err:?}"
         );
     }
+
+    for bad_path in ["/", "v1//bad.vortex", "v1/../bad.vortex"] {
+        let mut desc = descriptor("bad-path", "t1", 0, 1_000, 2_000, &["up"]);
+        desc.path = bad_path.to_owned();
+        let err = writer
+            .commit(CommitRequest::RegisterL0(vec![desc]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CatalogError::InvalidInput(_)),
+            "expected InvalidInput for path `{bad_path}`, got {err:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1919,6 +1932,10 @@ async fn run_catalog_refresh_prewarms_added_tails_and_publishes() {
     let mut f1 = descriptor("f1", "t1", 0, 100, 200, &["up"]);
     f1.size_bytes = 100;
     let mut f2 = descriptor("f2", "t1", 0, 200, 300, &["up"]);
+    // Exercise a percent-encoded `ObjectPath` (for example `team~a` -> `team%7Ea`) to ensure
+    // prewarming parses `FileDescriptor::path` without double-encoding.
+    f2.path = ObjectPath::from("v1/data/tenant=team~a/res=raw/f2_L0.vortex").to_string();
+    assert!(f2.path.contains("team%7Ea"));
     f2.size_bytes = 100;
     let mut f3 = descriptor("f3", "t1", 0, 300, 400, &["up"]);
     f3.size_bytes = 16;
@@ -1926,7 +1943,7 @@ async fn run_catalog_refresh_prewarms_added_tails_and_publishes() {
     for f in [&f1, &f2, &f3] {
         inner
             .put(
-                &ObjectPath::from(f.path.as_str()),
+                &ObjectPath::parse(f.path.as_str()).unwrap(),
                 PutPayload::from(vec![0u8; f.size_bytes as usize]),
             )
             .await
@@ -1988,13 +2005,12 @@ async fn run_catalog_refresh_prewarms_added_tails_and_publishes() {
     // Only newly added `f2` (68..100) and `f3` (0..16, clamped) were fetched; `f1` was skipped.
     let mut gets = prewarm_store.range_gets.lock().unwrap().clone();
     gets.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(
-        gets,
-        vec![
-            (f2.path, Some(GetRange::Bounded(68..100))),
-            (f3.path, Some(GetRange::Bounded(0..16))),
-        ]
-    );
+    let mut expected = vec![
+        (f2.path, Some(GetRange::Bounded(68..100))),
+        (f3.path, Some(GetRange::Bounded(0..16))),
+    ];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(gets, expected);
 }
 
 #[tokio::test]

@@ -31,6 +31,7 @@ pub use view::{
 };
 
 use async_trait::async_trait;
+use object_store::path::Path as ObjectPath;
 use prometheus_schema::FileMeta;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -116,7 +117,9 @@ pub enum Resolution {
 pub struct FileDescriptor {
     /// Globally unique file identifier (for example a ULID).
     pub file_id: String,
-    /// Object-store path relative to the bucket root.
+    /// Canonical `object_store::path::Path` string relative to the bucket root (already encoded
+    /// as returned by `Path::as_ref()` / `Path::to_string()`, parsed with `Path::parse` without
+    /// re-encoding).
     pub path: String,
     /// Tenant owning this file.
     pub tenant_id: String,
@@ -187,6 +190,21 @@ impl FileDescriptor {
                 "path must not be empty".to_owned(),
             ));
         }
+        match ObjectPath::parse(&self.path) {
+            Ok(parsed) if !parsed.as_ref().is_empty() => {}
+            Ok(_) => {
+                return Err(CatalogError::InvalidInput(format!(
+                    "file `{}` has empty object path",
+                    self.file_id
+                )));
+            }
+            Err(err) => {
+                return Err(CatalogError::InvalidInput(format!(
+                    "file `{}` has invalid object path `{}`: {err}",
+                    self.file_id, self.path
+                )));
+            }
+        }
         if self.tenant_id.is_empty() {
             return Err(CatalogError::InvalidInput(
                 "tenant_id must not be empty".to_owned(),
@@ -236,7 +254,8 @@ impl FileDescriptor {
 pub struct RetiredFile {
     /// Retired file identifier.
     pub file_id: String,
-    /// Object-store path of the retired file.
+    /// Canonical `object_store::path::Path` string of the retired file (matching
+    /// [`FileDescriptor::path`]).
     pub path: String,
     /// Tenant owning the retired file.
     pub tenant_id: String,

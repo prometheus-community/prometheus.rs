@@ -376,7 +376,11 @@ async fn prewarm_tails(
             if file.size_bytes == 0 {
                 return;
             }
-            let path = ObjectPath::from(file.path.as_str());
+            // `FileDescriptor::path` stores a canonical `ObjectPath` string; parse without
+            // re-encoding so percent-encoded segments (such as `team%7Ea`) are preserved.
+            let Ok(path) = ObjectPath::parse(file.path.as_str()) else {
+                return;
+            };
             let end = file.size_bytes;
             let start = end.saturating_sub(tail_bytes);
             let _ = store.get_range(&path, start..end).await;
