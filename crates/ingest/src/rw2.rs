@@ -1986,6 +1986,81 @@ mod tests {
         assert_eq!(decode_row_labels(&out.batch, &hot, 1), expected_valid);
     }
 
+    /// Records the name and labels of each registered series.
+    #[derive(Default)]
+    struct RecordingSink {
+        series: Vec<(String, BTreeMap<String, String>)>,
+    }
+
+    impl SeriesSink for RecordingSink {
+        type SeriesRef = usize;
+        type Error = std::convert::Infallible;
+
+        fn register<'a>(
+            &mut self,
+            name: &str,
+            labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+        ) -> Result<usize, Self::Error> {
+            let labels = labels
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            self.series.push((name.to_owned(), labels));
+            Ok(self.series.len() - 1)
+        }
+
+        fn append_columns(&mut self, _: &[usize], _: &[i64], _: &[f64]) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn labels_of_histogram_only_entries_stay_out_of_the_next_series() {
+        let symbols = [
+            "",
+            "__name__",
+            "rpc_duration_seconds",
+            "le",
+            "0.5",
+            "up",
+            "job",
+            "api",
+        ];
+        let request = make_req(
+            &symbols,
+            vec![
+                TestTimeSeries {
+                    labels_refs: vec![1, 2, 3, 4],
+                    histograms: vec![TestHistogram::default()],
+                    ..Default::default()
+                },
+                TestTimeSeries {
+                    labels_refs: vec![1, 5, 6, 7],
+                    samples: vec![TestSample {
+                        value: 1.0,
+                        timestamp: 1,
+                        start_timestamp: 0,
+                    }],
+                    ..Default::default()
+                },
+            ],
+        )
+        .encode_to_vec();
+        let expected = BTreeMap::from([("job".to_owned(), "api".to_owned())]);
+
+        let mut decoder = Rw2Decoder::default();
+        let (out, stats) = decoder.decode_protobuf(&request).unwrap();
+        assert_eq!(stats.skipped_histograms, 1);
+        assert_eq!(out.batch.num_rows(), 1);
+        let hot = validate_schema(out.batch.schema().as_ref()).unwrap();
+        assert_eq!(decode_row_labels(&out.batch, &hot, 0), expected);
+
+        let decoded = decoder.decode_protobuf_series(&request).unwrap();
+        let mut sink = RecordingSink::default();
+        decoded.write_to(&mut sink).unwrap();
+        assert_eq!(sink.series, vec![("up".to_owned(), expected)]);
+    }
+
     #[test]
     fn isolates_sym_class_across_requests_and_handles_nonzero_empty_symbols() {
         let cfg = Rw2Config::default().with_ingest(
