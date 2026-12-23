@@ -13,6 +13,7 @@
 
 //! Series registry that maps label sets to small integer indexes.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use prometheus_schema::{COL_NAME, compute_series_id};
+use prometheus_schema::{COL_NAME, compute_sorted_series_id};
 
 use crate::budget::{Budget, Exceeded};
 use crate::{Error, Result};
@@ -44,7 +45,7 @@ pub struct SeriesRef {
 #[derive(Debug)]
 pub(crate) struct CanonicalLabels<'n, 'l> {
     name: &'n str,
-    labels: Vec<(&'l str, &'l str)>,
+    labels: Cow<'l, [(&'l str, &'l str)]>,
     series_id: u64,
 }
 
@@ -74,12 +75,29 @@ impl<'n, 'l> CanonicalLabels<'n, 'l> {
         }
         // Only after deduplication, because an empty value clears earlier values of the key.
         labels.retain(|(_, value)| !value.is_empty());
-        let series_id = compute_series_id(name, labels.iter().copied());
-        Ok(Self {
+        Ok(Self::canonical(name, Cow::Owned(labels)))
+    }
+
+    /// Like [`new`](Self::new), but borrows `labels` instead of copying them if they are already
+    /// canonical.
+    pub(crate) fn from_slice(name: &'n str, labels: &'l [(&'l str, &'l str)]) -> Result<Self> {
+        let canonical = labels.is_sorted_by(|a, b| a.0 < b.0)
+            && labels
+                .iter()
+                .all(|&(key, value)| !key.is_empty() && !value.is_empty() && key != COL_NAME);
+        if name.is_empty() || !canonical {
+            return Self::new(name, labels.iter().copied());
+        }
+        Ok(Self::canonical(name, Cow::Borrowed(labels)))
+    }
+
+    fn canonical(name: &'n str, labels: Cow<'l, [(&'l str, &'l str)]>) -> Self {
+        let series_id = compute_sorted_series_id(name, labels.iter().copied());
+        Self {
             name,
             labels,
             series_id,
-        })
+        }
     }
 
     /// Returns the name, then each key and value.
@@ -156,6 +174,59 @@ impl SeriesLabels {
 
     fn matches(&self, other: &CanonicalLabels<'_, '_>) -> bool {
         self.name() == other.name && self.iter().eq(other.labels.iter().copied())
+    }
+
+    fn num_labels(&self) -> usize {
+        self.ends.len() / 2
+    }
+
+    /// Returns the key of the label at `index` in key order.
+    fn key(&self, index: usize) -> &str {
+        let ends = &self.ends[2 * index..];
+        &self.text[ends[0] as usize..ends[1] as usize]
+    }
+
+    /// Returns the value of the label at `index` in key order.
+    fn value(&self, index: usize) -> &str {
+        let ends = &self.ends[2 * index + 1..];
+        &self.text[ends[0] as usize..ends[1] as usize]
+    }
+
+    /// Returns true if `name` and `labels` are exactly this label set, with the labels in any order.
+    ///
+    /// Unlike [`matches`](Self::matches) this does not need the labels in canonical form, so any
+    /// difference, such as an empty value or a repeated key, is a mismatch. Label sets with more
+    /// than 64 labels are never matched.
+    fn matches_any_order(&self, name: &str, labels: &[(&str, &str)]) -> bool {
+        let num_labels = self.num_labels();
+        if self.name() != name || labels.len() != num_labels || num_labels > 64 {
+            return false;
+        }
+        // Each of `labels` has to match a different stored label, so that together they match all.
+        let mut matched = 0u64;
+        labels.iter().all(|&(key, value)| {
+            let index = self.find_key(key);
+            let hit = index < num_labels
+                && self.key(index) == key
+                && self.value(index) == value
+                && matched & (1 << index) == 0;
+            matched |= 1 << index.min(63);
+            hit
+        })
+    }
+
+    /// Returns the index of the first label whose key is not less than `key`.
+    fn find_key(&self, key: &str) -> usize {
+        let (mut low, mut high) = (0, self.num_labels());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.key(mid) < key {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
     }
 }
 
@@ -303,6 +374,31 @@ impl SeriesRegistry {
         }
         self.slots[index as usize].touch(now_ms);
         Ok(Some((index, state)))
+    }
+
+    /// Returns the slot and state of the series with `series_id` if it is exactly `name` and
+    /// `labels`, in any order, and not retired.
+    ///
+    /// Skips canonicalizing and hashing the labels, for callers that already have a `series_id`.
+    /// A wrong `series_id` finds nothing or a different label set, so it only returns `None`, and
+    /// [`get_or_insert`](Self::get_or_insert) then decides.
+    pub(crate) fn get_by_id(
+        &self,
+        series_id: u64,
+        name: &str,
+        labels: &[(&str, &str)],
+        now_ms: u64,
+    ) -> Option<(u32, u32)> {
+        let &index = self.by_id.get(&series_id)?;
+        if !self.labels(index).matches_any_order(name, labels) {
+            return None;
+        }
+        let state = self.states.get(index);
+        if state & RETIRED != 0 {
+            return None;
+        }
+        self.slots[index as usize].touch(now_ms);
+        Some((index, state))
     }
 
     /// Returns the slot and state of a series, adding or reviving it if necessary.
@@ -481,6 +577,8 @@ impl Hasher for SeriesIdHasher {
 
 #[cfg(test)]
 mod tests {
+    use prometheus_schema::compute_series_id;
+
     use super::*;
 
     #[test]
@@ -505,6 +603,116 @@ mod tests {
             [("job", "new"), ("pod", "p-1")]
         );
         assert!(owned.matches(&canonical));
+    }
+
+    #[test]
+    fn borrows_labels_only_if_they_are_canonical() {
+        let sorted = [("instance", "a:9090"), ("job", "api")];
+        let borrowed = CanonicalLabels::from_slice("up", &sorted).unwrap();
+        assert!(matches!(borrowed.labels, Cow::Borrowed(_)));
+        assert_eq!(borrowed.series_id, compute_series_id("up", sorted));
+
+        for raw in [
+            &[("job", "api"), ("instance", "a:9090")][..],
+            &[("instance", "a:9090"), ("instance", "b:9090")],
+            &[("instance", ""), ("job", "api")],
+            &[("", "x"), ("job", "api")],
+            &[("__name__", "x"), ("job", "api")],
+        ] {
+            let canonical = CanonicalLabels::from_slice("up", raw).unwrap();
+            let expected = CanonicalLabels::new("up", raw.iter().copied()).unwrap();
+            assert!(matches!(canonical.labels, Cow::Owned(_)), "{raw:?}");
+            assert_eq!(canonical.labels, expected.labels);
+            assert_eq!(canonical.series_id, expected.series_id);
+        }
+        assert!(matches!(
+            CanonicalLabels::from_slice("", &sorted),
+            Err(Error::EmptyMetricName)
+        ));
+    }
+
+    #[test]
+    fn matches_labels_in_any_order_but_nothing_else() {
+        let canonical = CanonicalLabels::new(
+            "up",
+            [("instance", "a:9090"), ("job", "api"), ("zone", "z1")],
+        )
+        .unwrap();
+        let owned = SeriesLabels::new(&canonical);
+        let matches = |name: &str, labels: &[(&str, &str)]| owned.matches_any_order(name, labels);
+
+        assert!(matches(
+            "up",
+            &[("instance", "a:9090"), ("job", "api"), ("zone", "z1")]
+        ));
+        assert!(matches(
+            "up",
+            &[("job", "api"), ("zone", "z1"), ("instance", "a:9090")]
+        ));
+        assert!(!matches(
+            "down",
+            &[("instance", "a:9090"), ("job", "api"), ("zone", "z1")]
+        ));
+        assert!(!matches("up", &[("instance", "a:9090"), ("job", "api")]));
+        assert!(!matches(
+            "up",
+            &[("instance", "a:9090"), ("job", "web"), ("zone", "z1")]
+        ));
+        assert!(!matches(
+            "up",
+            &[("instance", "a:9090"), ("job", "api"), ("zzz", "z1")]
+        ));
+        // A repeated label must not stand in for a missing one.
+        assert!(!matches(
+            "up",
+            &[("job", "api"), ("job", "api"), ("zone", "z1")]
+        ));
+        // Not canonical, although `register` would accept it as the same series.
+        assert!(!matches(
+            "up",
+            &[
+                ("instance", "a:9090"),
+                ("job", "api"),
+                ("zone", "z1"),
+                ("x", "")
+            ]
+        ));
+
+        let empty = SeriesLabels::new(&CanonicalLabels::new("up", []).unwrap());
+        assert!(empty.matches_any_order("up", &[]));
+        assert!(!empty.matches_any_order("up", &[("job", "api")]));
+
+        let keys: Vec<String> = (0..65).map(|i| format!("k{i:02}")).collect();
+        let many: Vec<_> = keys.iter().map(|k| (k.as_str(), "v")).collect();
+        let owned = SeriesLabels::new(&CanonicalLabels::new("up", many.iter().copied()).unwrap());
+        assert!(!owned.matches_any_order("up", &many));
+        assert!(owned.matches(&CanonicalLabels::new("up", many.iter().copied()).unwrap()));
+    }
+
+    #[test]
+    fn finds_series_by_id_only_with_their_labels() {
+        let mut registry = SeriesRegistry::new(Budget::new(usize::MAX, None));
+        let api = labels("a");
+        let id = api.series_id;
+        assert_eq!(registry.get_or_insert(&api, 0).unwrap(), (0, 0));
+
+        assert_eq!(
+            registry.get_by_id(id, "a", &[("job", "api")], 5),
+            Some((0, 0))
+        );
+        assert_eq!(registry.slots[0].last_used.load(Ordering::Relaxed), 5);
+        assert_eq!(registry.get_by_id(id, "b", &[("job", "api")], 5), None);
+        assert_eq!(registry.get_by_id(id, "a", &[("job", "web")], 5), None);
+        assert_eq!(registry.get_by_id(id ^ 1, "a", &[("job", "api")], 5), None);
+
+        // Retired series are revived by `get_or_insert`, not found.
+        registry.retire_idle(1_000, Duration::from_millis(1));
+        assert_eq!(registry.get_by_id(id, "a", &[("job", "api")], 1_000), None);
+        assert_eq!(registry.get_or_insert(&api, 1_000).unwrap(), (0, 0));
+        assert_eq!(
+            registry.get_by_id(id, "a", &[("job", "api")], 1_000),
+            Some((0, 0))
+        );
     }
 
     fn labels(name: &str) -> CanonicalLabels<'_, 'static> {

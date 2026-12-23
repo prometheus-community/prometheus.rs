@@ -13,7 +13,7 @@
 
 //! Direct-to-Arrow decoder for Prometheus Remote Write `2.0-rc.7` (`io.prometheus.write.v2.Request`).
 
-use prometheus_schema::{COL_NAME, ChunkBatchBuilder, PromBatch, Sample};
+use prometheus_schema::{COL_NAME, ChunkBatchBuilder, PromBatch, Sample, SchemaConfig, SeriesSink};
 
 use crate::decompress::{
     Compression, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ZSTD_WINDOW_BYTES, Decompressor,
@@ -34,12 +34,17 @@ pub const HEADER_WRITTEN_EXEMPLARS: &str = "X-Prometheus-Remote-Write-Exemplars-
 const MAX_RETAINED_SYMBOLS: usize = 4096;
 /// Maximum UTF-8 symbol arena byte capacity retained between calls on [`Rw2Decoder`] (64 KiB).
 const MAX_RETAINED_SYMBOL_BYTES: usize = 64 * 1024;
-/// Maximum `TimeSeries` span `Vec` capacity retained between calls on [`Rw2Decoder`].
+/// Maximum `TimeSeries` span and decoded series `Vec` capacity retained between calls on
+/// [`Rw2Decoder`].
 const MAX_RETAINED_SERIES: usize = 4096;
 /// Maximum per-series label scratch capacity retained between calls on [`Rw2Decoder`].
 const MAX_RETAINED_LABELS: usize = 128;
-/// Maximum per-series sample scratch capacity retained between calls on [`Rw2Decoder`].
-const MAX_RETAINED_SAMPLES: usize = 4096;
+/// Maximum capacity for the decoded label pairs of a whole request retained between calls on
+/// [`Rw2Decoder`] (256 KiB).
+const MAX_RETAINED_LABEL_PAIRS: usize = 32 * 1024;
+/// Maximum capacity for the decoded samples of a whole request retained between calls on
+/// [`Rw2Decoder`] (256 KiB).
+const MAX_RETAINED_SAMPLES: usize = 16 * 1024;
 
 const SYM_UNCLASSIFIED: u8 = 0;
 const SYM_NORMAL: u8 = 1;
@@ -219,6 +224,17 @@ impl Rw2Config {
     }
 }
 
+/// One decoded `TimeSeries` entry with samples, as ranges into [`Rw2Scratch`].
+#[derive(Clone, Copy)]
+struct DecodedSeries {
+    name_sym: u32,
+    /// End of the series' pairs in [`Rw2Scratch::label_pairs`]. They start where the previous
+    /// series' end.
+    labels_end: usize,
+    /// End of the series' samples in [`Rw2Scratch::samples`], like `labels_end`.
+    samples_end: usize,
+}
+
 /// Reusable scratch buffers kept separate from [`Decompressor`] so wire bytes can be scanned
 /// directly from the decompressed buffer without intermediate per-series allocations.
 #[derive(Default)]
@@ -226,11 +242,14 @@ struct Rw2Scratch {
     symbols: wire::SymbolArena,
     ts_spans: Vec<(usize, usize)>,
     raw_label_refs: Vec<u32>,
-    label_pairs: Vec<(u32, u32)>,
     unsorted_keys: Vec<u32>,
-    samples: Vec<Sample>,
     /// Lazy per-symbol key classification (`SYM_*`) reset once per request.
     sym_class: Vec<u8>,
+    /// Canonical `(key_sym, value_sym)` pairs of all decoded series, without `__name__`.
+    label_pairs: Vec<(u32, u32)>,
+    /// Samples of all decoded series, each series sorted by unique timestamp.
+    samples: Vec<Sample>,
+    series: Vec<DecodedSeries>,
 }
 
 impl Rw2Scratch {
@@ -245,32 +264,40 @@ impl Rw2Scratch {
         if self.raw_label_refs.capacity() > MAX_RETAINED_LABELS * 2 {
             self.raw_label_refs.shrink_to(MAX_RETAINED_LABELS * 2);
         }
-        self.label_pairs.clear();
-        if self.label_pairs.capacity() > MAX_RETAINED_LABELS {
-            self.label_pairs.shrink_to(MAX_RETAINED_LABELS);
-        }
         self.unsorted_keys.clear();
         if self.unsorted_keys.capacity() > MAX_RETAINED_LABELS {
             self.unsorted_keys.shrink_to(MAX_RETAINED_LABELS);
-        }
-        self.samples.clear();
-        if self.samples.capacity() > MAX_RETAINED_SAMPLES {
-            self.samples.shrink_to(MAX_RETAINED_SAMPLES);
         }
         self.sym_class.clear();
         if self.sym_class.capacity() > MAX_RETAINED_SYMBOLS {
             self.sym_class.shrink_to(MAX_RETAINED_SYMBOLS);
         }
+        self.label_pairs.clear();
+        if self.label_pairs.capacity() > MAX_RETAINED_LABEL_PAIRS {
+            self.label_pairs.shrink_to(MAX_RETAINED_LABEL_PAIRS);
+        }
+        self.samples.clear();
+        if self.samples.capacity() > MAX_RETAINED_SAMPLES {
+            self.samples.shrink_to(MAX_RETAINED_SAMPLES);
+        }
+        self.series.clear();
+        if self.series.capacity() > MAX_RETAINED_SERIES {
+            self.series.shrink_to(MAX_RETAINED_SERIES);
+        }
     }
 
+    /// Decodes and validates a whole request into the scratch buffers, without writing it anywhere.
     fn decode_protobuf_bytes(
         &mut self,
         ingest: &IngestConfig,
         max_expanded_label_bytes: usize,
         raw: &[u8],
-    ) -> Result<(PromBatch, IngestStats), IngestError> {
+    ) -> Result<IngestStats, IngestError> {
         self.symbols.prepare();
         self.ts_spans.clear();
+        self.label_pairs.clear();
+        self.samples.clear();
+        self.series.clear();
         wire::scan_request(raw, &mut self.symbols, &mut self.ts_spans)?;
 
         if !self.symbols.is_empty() && !self.symbols.get(0).is_empty() {
@@ -287,12 +314,12 @@ impl Rw2Scratch {
             series: self.ts_spans.len() as u64,
             ..IngestStats::default()
         };
-        let mut builder = ChunkBatchBuilder::new(ingest.schema().clone());
         let chunk_cap = ingest.schema().max_samples_per_chunk();
         let mut expanded_label_bytes = 0usize;
 
         for ts_idx in 0..self.ts_spans.len() {
             let (start, end) = self.ts_spans[ts_idx];
+            let samples_start = self.samples.len();
             let parsed = wire::parse_timeseries(
                 ts_idx,
                 &raw[start..end],
@@ -300,11 +327,12 @@ impl Rw2Scratch {
                 &mut self.raw_label_refs,
                 &mut self.samples,
             )?;
+            let num_samples = self.samples.len() - samples_start;
 
             // Mirror Go storage/remote/write_handler.go: every TimeSeries must carry at least one
             // float sample or native histogram (exemplar-only series are rejected, while mixed
             // samples + histograms are allowed).
-            if self.samples.is_empty() && parsed.histograms == 0 {
+            if num_samples == 0 && parsed.histograms == 0 {
                 return Err(IngestError::InvalidRequest(format!(
                     "timeseries[{ts_idx}] must contain at least one sample or histogram"
                 )));
@@ -312,6 +340,7 @@ impl Rw2Scratch {
             stats.skipped_histograms += parsed.histograms;
             stats.skipped_exemplars += parsed.exemplars;
 
+            let labels_start = self.label_pairs.len();
             let (name_sym, series_label_bytes) = validate_and_prepare_labels_inner(
                 ts_idx,
                 ingest,
@@ -329,13 +358,14 @@ impl Rw2Scratch {
                 return Err(err);
             }
 
-            if self.samples.is_empty() {
+            if num_samples == 0 {
+                self.label_pairs.truncate(labels_start);
                 continue;
             }
 
             // Guard against quadratic symbol-table fan-out where one large symbol is referenced by
             // many series (or split across many chunks).
-            let chunks = chunk_cap.map_or(1, |cap| self.samples.len().div_ceil(cap));
+            let chunks = chunk_cap.map_or(1, |cap| num_samples.div_ceil(cap));
             expanded_label_bytes =
                 expanded_label_bytes.saturating_add(series_label_bytes.saturating_mul(chunks));
             if expanded_label_bytes > max_expanded_label_bytes {
@@ -344,30 +374,109 @@ impl Rw2Scratch {
                 });
             }
 
-            let name = self.symbols.get(name_sym as usize);
-            builder.push_series(
-                name,
-                self.label_pairs.iter().map(|&(k_sym, v_sym)| {
-                    (
-                        self.symbols.get(k_sym as usize),
-                        self.symbols.get(v_sym as usize),
-                    )
-                }),
-                self.samples.iter().copied(),
-            )?;
+            // Last write wins on equal timestamps within each entry, like `ChunkBatchBuilder`.
+            sort_keep_last(&mut self.samples, samples_start);
+            stats.written_samples += (self.samples.len() - samples_start) as u64;
+            self.series.push(DecodedSeries {
+                name_sym,
+                labels_end: self.label_pairs.len(),
+                samples_end: self.samples.len(),
+            });
         }
+        Ok(stats)
+    }
+}
 
-        let built = builder.finish()?;
-        // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
-        // identical timestamps within each pushed TimeSeries entry.
-        stats.written_samples = built.meta.sample_count;
-        Ok((built, stats))
+/// Sorts `samples[start..]` by timestamp and keeps the last of each timestamp.
+fn sort_keep_last(samples: &mut Vec<Sample>, start: usize) {
+    let tail = &mut samples[start..];
+    if tail.is_sorted_by(|a, b| a.timestamp_ms < b.timestamp_ms) {
+        return;
+    }
+    // Stable, so that equal timestamps keep the order they came in.
+    tail.sort_by_key(|s| s.timestamp_ms);
+    let mut kept = 0;
+    for read in 0..tail.len() {
+        if kept > 0 && tail[kept - 1].timestamp_ms == tail[read].timestamp_ms {
+            tail[kept - 1] = tail[read];
+        } else {
+            tail[kept] = tail[read];
+            kept += 1;
+        }
+    }
+    samples.truncate(start + kept);
+}
+
+/// A validated Remote Write 2.0 request, ready to be written to a [`SeriesSink`].
+///
+/// Returned by the `decode_*_series` methods of [`Rw2Decoder`]. It borrows the decoder's scratch
+/// buffers, which are cleared when it is dropped. Every check that can reject the request has
+/// already passed, so writing it only fails if the sink fails.
+pub struct Rw2Decoded<'d> {
+    scratch: &'d mut Rw2Scratch,
+    schema: &'d SchemaConfig,
+    stats: IngestStats,
+}
+
+impl Rw2Decoded<'_> {
+    /// Returns the request's accounting. [`IngestStats::written_samples`] counts the samples that
+    /// [`write_to`](Self::write_to) writes.
+    #[must_use]
+    pub fn stats(&self) -> IngestStats {
+        self.stats
+    }
+
+    /// Writes every `TimeSeries` entry with samples to `sink`, in request order.
+    ///
+    /// Calls [`SeriesSink::reserve`] first with the total number of samples. Labels have HA
+    /// replica labels and empty values stripped, and the samples of each entry are sorted by
+    /// timestamp with the last one of equal timestamps kept. Entries that resolve to the same
+    /// label set are written separately, like the rows of [`to_batch`](Self::to_batch).
+    pub fn write_to<S: SeriesSink + ?Sized>(&self, sink: &mut S) -> Result<(), S::Error> {
+        let scratch = &*self.scratch;
+        sink.reserve(scratch.samples.len())?;
+        let mut labels: Vec<(&str, &str)> = Vec::new();
+        let (mut labels_start, mut samples_start) = (0, 0);
+        for series in &scratch.series {
+            labels.clear();
+            labels.extend(
+                scratch.label_pairs[labels_start..series.labels_end]
+                    .iter()
+                    .map(|&(k, v)| {
+                        (
+                            scratch.symbols.get(k as usize),
+                            scratch.symbols.get(v as usize),
+                        )
+                    }),
+            );
+            sink.write_series(
+                scratch.symbols.get(series.name_sym as usize),
+                &labels,
+                &scratch.samples[samples_start..series.samples_end],
+            )?;
+            (labels_start, samples_start) = (series.labels_end, series.samples_end);
+        }
+        Ok(())
+    }
+
+    /// Builds the canonical [`PromBatch`] of the request.
+    pub fn to_batch(&self) -> Result<PromBatch, IngestError> {
+        let mut builder = ChunkBatchBuilder::new(self.schema.clone());
+        self.write_to(&mut builder)?;
+        Ok(builder.finish()?)
+    }
+}
+
+impl Drop for Rw2Decoded<'_> {
+    fn drop(&mut self) {
+        // Trim oversized scratch buffers after spikes.
+        self.scratch.reset();
     }
 }
 
 /// Validates `labels_refs`, checks for duplicate label names and missing `__name__`,
-/// strips configured HA replica labels and empty values, writes canonical
-/// `(key_sym, val_sym)` pairs (excluding `__name__`) into `label_pairs`, and returns
+/// strips configured HA replica labels and empty values, appends canonical
+/// `(key_sym, val_sym)` pairs (excluding `__name__`) to `label_pairs`, and returns
 /// `(name_sym, expanded_label_bytes)`.
 fn validate_and_prepare_labels_inner(
     ts_idx: usize,
@@ -388,7 +497,6 @@ fn validate_and_prepare_labels_inner(
     let sym_len = symbols.len();
     let has_replica_labels = !ingest.replica_labels().is_empty();
 
-    label_pairs.clear();
     let mut prev_raw_key: Option<(u32, &str)> = None;
     let mut name_sym: Option<u32> = None;
     let mut expanded_bytes = 0usize;
@@ -512,6 +620,9 @@ fn validate_and_prepare_labels_inner(
 /// max_ts]` ranges and duplicate timestamps. Last-write-wins timestamp deduplication runs within
 /// each entry; cross-entry and cross-request deduplication is left to downstream storage or
 /// compaction layers.
+///
+/// The `decode_*_series` methods return an [`Rw2Decoded`] instead, which writes the validated
+/// request to any [`SeriesSink`], such as an in-memory table, without building the batch.
 pub struct Rw2Decoder {
     config: Rw2Config,
     decompressor: Decompressor,
@@ -552,11 +663,26 @@ impl Rw2Decoder {
     where
         I: IntoIterator<Item = &'a str>,
     {
+        let decoded = self.decode_http_series(content_type, content_encodings, body)?;
+        Ok((decoded.to_batch()?, decoded.stats()))
+    }
+
+    /// Like [`decode_http`](Self::decode_http), but returns the validated request so that it can
+    /// be written to a [`SeriesSink`] without building a [`PromBatch`].
+    pub fn decode_http_series<'a, I>(
+        &mut self,
+        content_type: &str,
+        content_encodings: I,
+        body: &[u8],
+    ) -> Result<Rw2Decoded<'_>, IngestError>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
         // Validate Content-Type before Content-Encoding and before decompressing so unsupported
         // media types fail fast with 415 per RW 2.0.
         parse_rw2_content_type(content_type)?;
         let encoding = parse_content_encoding(content_encodings)?;
-        self.decode_compressed(encoding, body)
+        self.decode_compressed_series(encoding, body)
     }
 
     /// Decompresses a Snappy- or Zstd-encoded RW 2.0 protobuf body and converts it into Arrow.
@@ -565,6 +691,17 @@ impl Rw2Decoder {
         encoding: Compression,
         compressed: &[u8],
     ) -> Result<(PromBatch, IngestStats), IngestError> {
+        let decoded = self.decode_compressed_series(encoding, compressed)?;
+        Ok((decoded.to_batch()?, decoded.stats()))
+    }
+
+    /// Like [`decode_compressed`](Self::decode_compressed), but returns the validated request, see
+    /// [`decode_http_series`](Self::decode_http_series).
+    pub fn decode_compressed_series(
+        &mut self,
+        encoding: Compression,
+        compressed: &[u8],
+    ) -> Result<Rw2Decoded<'_>, IngestError> {
         let raw = self.decompressor.decompress(
             encoding,
             compressed,
@@ -577,10 +714,9 @@ impl Rw2Decoder {
             self.config.max_expanded_label_bytes,
             raw,
         );
-        // Release raw wire bytes immediately and trim oversized scratch buffers after spikes.
+        // Symbols are copied out of the wire bytes, so release them immediately.
         self.decompressor.trim_buffers();
-        self.scratch.reset();
-        result
+        self.decoded(result)
     }
 
     /// Decodes an uncompressed protobuf `io.prometheus.write.v2.Request` byte slice.
@@ -588,6 +724,16 @@ impl Rw2Decoder {
         &mut self,
         protobuf: &[u8],
     ) -> Result<(PromBatch, IngestStats), IngestError> {
+        let decoded = self.decode_protobuf_series(protobuf)?;
+        Ok((decoded.to_batch()?, decoded.stats()))
+    }
+
+    /// Like [`decode_protobuf`](Self::decode_protobuf), but returns the validated request, see
+    /// [`decode_http_series`](Self::decode_http_series).
+    pub fn decode_protobuf_series(
+        &mut self,
+        protobuf: &[u8],
+    ) -> Result<Rw2Decoded<'_>, IngestError> {
         if protobuf.len() > self.config.max_decoded_bytes {
             return Err(IngestError::PayloadTooLarge {
                 limit: self.config.max_decoded_bytes,
@@ -598,8 +744,24 @@ impl Rw2Decoder {
             self.config.max_expanded_label_bytes,
             protobuf,
         );
-        self.scratch.reset();
-        result
+        self.decoded(result)
+    }
+
+    fn decoded(
+        &mut self,
+        result: Result<IngestStats, IngestError>,
+    ) -> Result<Rw2Decoded<'_>, IngestError> {
+        match result {
+            Ok(stats) => Ok(Rw2Decoded {
+                scratch: &mut self.scratch,
+                schema: self.config.ingest.schema(),
+                stats,
+            }),
+            Err(e) => {
+                self.scratch.reset();
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1260,7 +1422,7 @@ mod tests {
         assert!(decoder.scratch.raw_label_refs.is_empty());
         assert!(decoder.scratch.raw_label_refs.capacity() <= MAX_RETAINED_LABELS * 2);
         assert!(decoder.scratch.label_pairs.is_empty());
-        assert!(decoder.scratch.label_pairs.capacity() <= MAX_RETAINED_LABELS);
+        assert!(decoder.scratch.label_pairs.capacity() <= MAX_RETAINED_LABEL_PAIRS);
         assert!(decoder.scratch.unsorted_keys.is_empty());
         assert!(decoder.scratch.unsorted_keys.capacity() <= MAX_RETAINED_LABELS);
         assert!(decoder.scratch.samples.is_empty());

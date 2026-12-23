@@ -39,13 +39,15 @@ where
         .collect();
     // Drop empty values only after deduplication, because they clear earlier values of the key.
     sort_keep_last(&mut pairs, 0, |(k, _)| k);
-    hash_sorted_labels(name, pairs.into_iter().filter(|(_, v)| !v.is_empty()))
+    compute_sorted_series_id(name, pairs.into_iter().filter(|(_, v)| !v.is_empty()))
 }
 
-/// Hashes `name` and `labels` like [`compute_series_id`] without allocating.
+/// Computes the same `series_id` as [`compute_series_id`] without allocating, for labels that are
+/// already canonical.
 ///
 /// `labels` must be sorted by unique key and contain no empty keys, empty values, or `__name__`.
-pub(crate) fn hash_sorted_labels<'a>(
+/// Otherwise the result is not the canonical `series_id`.
+pub fn compute_sorted_series_id<'a>(
     name: &str,
     labels: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> u64 {

@@ -275,7 +275,7 @@ pub(crate) struct ParsedTimeSeries {
 }
 
 /// Parses a single `io.prometheus.write.v2.TimeSeries` wire frame directly into reusable
-/// `label_refs` and `samples` scratch buffers.
+/// `label_refs` and `samples` scratch buffers. Replaces `label_refs` and appends to `samples`.
 pub(crate) fn parse_timeseries(
     ts_idx: usize,
     mut buf: &[u8],
@@ -284,7 +284,6 @@ pub(crate) fn parse_timeseries(
     samples: &mut Vec<Sample>,
 ) -> Result<ParsedTimeSeries, IngestError> {
     label_refs.clear();
-    samples.clear();
 
     let mut histograms = 0u64;
     let mut exemplars = 0u64;

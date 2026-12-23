@@ -26,6 +26,7 @@ mod meta;
 mod pending_labels;
 mod schema;
 mod series_id;
+mod sink;
 mod stale;
 
 pub use builder::{ChunkBatchBuilder, PromBatch, Sample};
@@ -39,7 +40,8 @@ pub use schema::{
     hot_variant_schema, sample_struct_fields, samples_list_field, timestamp_ms_type,
     validate_schema,
 };
-pub use series_id::compute_series_id;
+pub use series_id::{compute_series_id, compute_sorted_series_id};
+pub use sink::SeriesSink;
 pub use stale::{STALE_NAN, STALE_NAN_BITS, is_stale_nan};
 
 use thiserror::Error;

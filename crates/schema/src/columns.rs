@@ -17,7 +17,7 @@ use arrow_array::builder::StringViewBuilder;
 
 use crate::builder::{BatchColumns, check_num_samples, extend_time_range, file_meta};
 use crate::pending_labels::{PendingLabels, sort_keep_last};
-use crate::series_id::hash_sorted_labels;
+use crate::series_id::compute_sorted_series_id;
 use crate::{Error, PromBatch, Result, SchemaConfig, hot_variant_schema};
 
 /// Builds a `chunk_hot_variant_v1` batch from whole sample columns, which become part of the batch
@@ -80,7 +80,7 @@ impl SeriesBatchBuilder {
         let series = self.labels.push(name, labels, self.config.hot_labels());
         let labels = self.labels.labels(series);
         self.series_ids
-            .push(hash_sorted_labels(name, labels.iter()));
+            .push(compute_sorted_series_id(name, labels.iter()));
         Ok(())
     }
 

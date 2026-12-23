@@ -33,6 +33,7 @@ while let Some(sealed) = table.next_flush() {
 
 - `register` hashes the label set and returns a small copyable `SeriesRef`. Keep it for later appends.
 - `append` stages one sample, `append_columns` stages slices, `append_batch` stages an Arrow batch of another schema that a `BatchLayout` describes, and `append_chunk_batch` stages a canonical `chunk_hot_variant_v1` Arrow batch directly.
+- `Appender` is a `prometheus_schema::SeriesSink`, so decoders such as `prometheus-ingest`'s `Rw2Decoder` write series and samples into it without building an Arrow batch first. `reserve` takes the memory for a whole request up front.
 - `commit` moves the staged columns to the active table under one short lock. It cannot fail, and is never split between tables.
 
 ### Consistency

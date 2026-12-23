@@ -21,6 +21,7 @@ thiserror = { workspace = true }
 [dev-dependencies]
 benchfmt = { workspace = true }
 parquet-variant-compute = { workspace = true }
+prometheus-ingest = { workspace = true }
 
 [[bench]]
 name = "mem_table"
