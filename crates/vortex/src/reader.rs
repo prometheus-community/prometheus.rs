@@ -20,14 +20,15 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef as ArrowArrayRef, RecordBatch, StructArray as ArrowStructArray};
 use arrow_schema::{DataType, Field, Fields, Schema};
 use prometheus_schema::{
-    COL_LABELS, Error as SchemaError, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS, META_LAYOUT,
-    META_SCHEMA_VERSION, SCHEMA_VERSION, validate_schema,
+    COL_LABELS, Error as SchemaError, FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS,
+    META_LAYOUT, META_SCHEMA_VERSION, SCHEMA_VERSION, validate_schema,
 };
 use vortex::array::arrays::chunked::ChunkedArrayExt;
 use vortex::array::arrays::masked::MaskedArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
 use vortex::array::arrays::variant::VariantArraySlotsExt;
 use vortex::array::arrays::{Chunked, Masked, StructArray, Variant};
+use vortex::array::memory::MemorySessionExt;
 use vortex::array::stream::ArrayStreamExt;
 use vortex::array::{ArrayRef as VxArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex::arrow::ExecuteArrowExt;
@@ -35,9 +36,13 @@ use vortex::buffer::ByteBuffer;
 use vortex::dtype::DType;
 use vortex::encodings::parquet_variant::{ParquetVariant, ParquetVariantArraySlotsExt};
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
+use vortex::io::VortexReadAt;
+use vortex::io::session::RuntimeSessionExt;
+use vortex::io::std_file::FileReadAt;
 use vortex::session::VortexSession;
 
 use crate::Result;
+use crate::meta::decode_file_meta;
 
 /// Opens a `.vortex` file from an in-memory [`ByteBuffer`].
 pub fn open_vortex_buffer(session: &VortexSession, bytes: ByteBuffer) -> Result<VortexFile> {
@@ -58,6 +63,48 @@ pub async fn open_vortex_file(
         .include_metadata()
         .open_path(path.as_ref())
         .await?)
+}
+
+/// Reads [`FileMeta`] from the footer of an already-opened [`VortexFile`] without scanning data
+/// blocks.
+///
+/// `file` must have been opened with user-defined metadata segments included (as
+/// [`open_vortex_file`] and [`open_vortex_buffer`] do). Because `size_bytes` is only known after a
+/// file is written and [`VortexFile`] does not retain the backing file's byte length, callers
+/// supply `size_bytes` (for example from filesystem metadata or buffer length). Use
+/// [`read_file_meta_from_path`] or [`read_file_meta_from_buffer`] when opening a file solely to
+/// inspect its footer metadata.
+pub fn read_file_meta(file: &VortexFile, size_bytes: u64) -> Result<FileMeta> {
+    decode_file_meta(file, size_bytes)
+}
+
+/// Reads [`FileMeta`] from the footer of an in-memory `.vortex` [`ByteBuffer`] without scanning
+/// data blocks, setting `size_bytes` from `bytes.len()`.
+pub fn read_file_meta_from_buffer(session: &VortexSession, bytes: ByteBuffer) -> Result<FileMeta> {
+    let size_bytes = bytes.len() as u64;
+    let file = open_vortex_buffer(session, bytes)?;
+    decode_file_meta(&file, size_bytes)
+}
+
+/// Reads [`FileMeta`] from the footer of a local `.vortex` file on disk without scanning data
+/// blocks, opening the file once and deriving `size_bytes` from that file descriptor.
+pub async fn read_file_meta_from_path(
+    session: &VortexSession,
+    path: impl AsRef<Path>,
+) -> Result<FileMeta> {
+    let source = Arc::new(FileReadAt::open_with_allocator(
+        path.as_ref(),
+        session.handle(),
+        session.allocator(),
+    )?);
+    let size_bytes = source.size().await?;
+    let file = session
+        .open_options()
+        .include_metadata()
+        .with_file_size(size_bytes)
+        .open(source)
+        .await?;
+    decode_file_meta(&file, size_bytes)
 }
 
 /// Scans all rows of a `.vortex` file into Arrow [`RecordBatch`]es matching `schema`.

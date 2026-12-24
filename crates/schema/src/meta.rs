@@ -76,6 +76,9 @@ pub struct FileMeta {
     pub layout: String,
     /// Shredded hot label names stored in the file's `labels` Variant column (in sort-key order).
     pub hot_labels: Vec<String>,
+    /// Direct input files replaced when creating this file via merge or compaction (like Go
+    /// TSDB's `BlockMetaCompaction.Parents`). Empty for freshly written files.
+    pub parents: Vec<String>,
 }
 
 impl FileMeta {
@@ -136,6 +139,7 @@ mod tests {
             schema_version: crate::SCHEMA_VERSION.to_owned(),
             layout: crate::LAYOUT_CHUNK_HOT_VARIANT_V1.to_owned(),
             hot_labels: vec!["namespace".to_owned(), "pod".to_owned()],
+            parents: Vec::new(),
         };
 
         assert!(meta.overlaps_time(500, 1000));

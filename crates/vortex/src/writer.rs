@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
 use prometheus_schema::{
-    FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS, META_LAYOUT, META_SCHEMA_VERSION,
-    PromBatch, SCHEMA_VERSION, validate_schema,
+    FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_FILE_META, META_HOT_LABELS, META_LAYOUT,
+    META_SCHEMA_VERSION, PromBatch, SCHEMA_VERSION, validate_schema,
 };
 use vortex::array::ArrayRef as VxArrayRef;
 use vortex::arrow::ArrowSessionExt;
@@ -31,6 +31,7 @@ use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::file::{VortexWriteOptions, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::session::VortexSession;
 
+use crate::meta::{encode_file_meta, file_meta_from_batch};
 use crate::{
     CompressionPreset, Error, Result, open_vortex_buffer, read_all_batches,
     validate_matching_schema,
@@ -40,10 +41,13 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn build_write_options(
     session: &VortexSession,
+    batch: &RecordBatch,
     schema: &Schema,
+    meta: &FileMeta,
     preset: CompressionPreset,
 ) -> Result<VortexWriteOptions> {
     let hot_labels = validate_schema(schema)?;
+    let file_meta_bytes = encode_file_meta(meta, batch, schema, &hot_labels)?;
 
     let mut opts = session.write_options();
     if preset == CompressionPreset::Compact {
@@ -55,8 +59,8 @@ fn build_write_options(
         opts = opts.with_strategy(strat);
     }
 
-    // Persist schema metadata in the Vortex footer so readers can validate layout and hot-label
-    // shredding order even before scanning data blocks (and on 0-row files).
+    // Persist schema metadata and FileMeta in the Vortex footer so readers can inspect bounds,
+    // metric names, parents, and layout without scanning data blocks (including on 0-row files).
     let schema_version = schema
         .metadata()
         .get(META_SCHEMA_VERSION)
@@ -78,16 +82,17 @@ fn build_write_options(
         .with_metadata_segment(
             META_HOT_LABELS,
             ByteBuffer::copy_from(hot_labels_csv.as_bytes()),
-        ))
+        )
+        .with_metadata_segment(META_FILE_META, file_meta_bytes))
 }
 
-/// Encodes a validated `chunk_hot_variant_v1` [`RecordBatch`] into `.vortex` bytes.
-pub async fn write_batch_bytes(
+async fn write_batch_bytes_with_meta(
     session: &VortexSession,
     batch: &RecordBatch,
+    meta: &FileMeta,
     preset: CompressionPreset,
 ) -> Result<ByteBuffer> {
-    let opts = build_write_options(session, batch.schema().as_ref(), preset)?;
+    let opts = build_write_options(session, batch, batch.schema().as_ref(), meta, preset)?;
     let arr: VxArrayRef = session
         .arrow()
         .from_arrow_record_batch(batch.clone(), batch.schema().as_ref())?;
@@ -97,13 +102,25 @@ pub async fn write_batch_bytes(
     Ok(buf.freeze())
 }
 
-/// Encodes a [`PromBatch`] into `.vortex` bytes and populates [`FileMeta::size_bytes`].
+/// Encodes a validated `chunk_hot_variant_v1` [`RecordBatch`] into `.vortex` bytes, deriving and
+/// storing [`FileMeta`] in the file footer.
+pub async fn write_batch_bytes(
+    session: &VortexSession,
+    batch: &RecordBatch,
+    preset: CompressionPreset,
+) -> Result<ByteBuffer> {
+    let meta = file_meta_from_batch(batch)?;
+    write_batch_bytes_with_meta(session, batch, &meta, preset).await
+}
+
+/// Encodes a [`PromBatch`] into `.vortex` bytes, storing its [`FileMeta`] in the file footer and
+/// returning the finalized [`FileMeta`] with `size_bytes` populated.
 pub async fn write_vortex_bytes(
     session: &VortexSession,
     built: &PromBatch,
     preset: CompressionPreset,
 ) -> Result<(ByteBuffer, FileMeta)> {
-    let bytes = write_batch_bytes(session, &built.batch, preset).await?;
+    let bytes = write_batch_bytes_with_meta(session, &built.batch, &built.meta, preset).await?;
     let mut meta = built.meta.clone();
     meta.size_bytes = bytes.len() as u64;
     Ok((bytes, meta))
@@ -154,7 +171,13 @@ pub async fn write_vortex_file(
         .into());
     }
 
-    let opts = build_write_options(session, built.batch.schema().as_ref(), preset)?;
+    let opts = build_write_options(
+        session,
+        &built.batch,
+        built.batch.schema().as_ref(),
+        &built.meta,
+        preset,
+    )?;
     let arr: VxArrayRef = session
         .arrow()
         .from_arrow_record_batch(built.batch.clone(), built.batch.schema().as_ref())?;

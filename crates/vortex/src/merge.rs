@@ -770,7 +770,8 @@ pub async fn merge_overlapping_buffers(
 }
 
 /// Reads and merges overlapping local `.vortex` files into an in-memory `.vortex` [`ByteBuffer`]
-/// and finalized [`FileMeta`] (suitable for uploading directly to object storage).
+/// and finalized [`FileMeta`] (suitable for uploading directly to object storage), recording the
+/// direct input file names ([`Path::file_name`]) in [`FileMeta::parents`].
 ///
 /// Later files in `inputs` win when two files contain the same
 /// `(__name__, [hot_labels], series_id, timestamp_ms)`. Schema, sort-order, residual-label
@@ -796,7 +797,8 @@ pub async fn merge_overlapping_files_to_bytes<P: AsRef<Path>>(
 }
 
 /// Reads and merges overlapping local `.vortex` files and atomically writes the merged output to
-/// `output_path`, returning the finalized [`FileMeta`] with `size_bytes` populated.
+/// `output_path`, returning the finalized [`FileMeta`] with `size_bytes` and `parents` (the direct
+/// input file names from [`Path::file_name`]) populated and written into the output file footer.
 ///
 /// Later files in `inputs` win when two files contain the same
 /// `(__name__, [hot_labels], series_id, timestamp_ms)`. Schema, sort-order, residual-label
@@ -837,12 +839,16 @@ async fn load_and_merge_files<P: AsRef<Path>>(
     validate_max_samples(max_samples_per_chunk)?;
     validate_schema(schema)?;
     validate_merge_schema_fields(schema)?;
+    let parents: Vec<String> = inputs
+        .iter()
+        .map(|p| parent_name_from_path(p.as_ref()))
+        .collect::<Result<_>>()?;
     let schema_ref = Arc::new(schema.clone());
 
     let mut all_batches = Vec::with_capacity(inputs.len());
     let mut input_ids = Vec::with_capacity(inputs.len());
     for (input_idx, path) in inputs.iter().enumerate() {
-        let file = open_vortex_file(session, path).await?;
+        let file = open_vortex_file(session, path.as_ref()).await?;
         let batches = read_all_batches(&file, schema).await?;
         if batches.is_empty() {
             all_batches.push(RecordBatch::new_empty(Arc::clone(&schema_ref)));
@@ -854,12 +860,30 @@ async fn load_and_merge_files<P: AsRef<Path>>(
         }
     }
 
-    merge_batches_with_groups(
+    let mut built = merge_batches_with_groups(
         &all_batches,
         "file",
         Some(&input_ids),
         max_samples_per_chunk,
-    )
+    )?;
+    built.meta.parents = parents;
+    Ok(built)
+}
+
+fn parent_name_from_path(path: &Path) -> Result<String> {
+    let name = path.file_name().ok_or_else(|| {
+        Error::InvalidMerge(format!(
+            "input path `{}` must include a file name",
+            path.display()
+        ))
+    })?;
+    let name = name.to_str().ok_or_else(|| {
+        Error::InvalidMerge(format!(
+            "input file name `{}` is not valid UTF-8",
+            path.display()
+        ))
+    })?;
+    Ok(name.to_owned())
 }
 
 fn validate_max_samples(max_samples_per_chunk: Option<usize>) -> Result<()> {
@@ -1008,5 +1032,6 @@ fn build_file_meta(
         schema_version,
         layout,
         hot_labels: hot_labels.to_vec(),
+        parents: Vec::new(),
     }
 }

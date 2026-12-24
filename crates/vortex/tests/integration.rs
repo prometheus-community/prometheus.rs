@@ -31,7 +31,8 @@ use prometheus_schema::{
 };
 use prometheus_vortex::{
     ByteBuffer, CompressionPreset, Error, VortexFile, default_session, merge_disjoint,
-    open_vortex_buffer, open_vortex_file, read_all_batches, write_batch_bytes, write_vortex_bytes,
+    open_vortex_buffer, open_vortex_file, read_all_batches, read_file_meta,
+    read_file_meta_from_buffer, read_file_meta_from_path, write_batch_bytes, write_vortex_bytes,
     write_vortex_file,
 };
 
@@ -890,4 +891,319 @@ async fn merge_disjoint_edge_cases_and_schema_mismatches() {
     .await
     .unwrap_err();
     assert!(matches!(err, Error::Schema(_)));
+}
+
+#[tokio::test]
+async fn file_meta_footer_round_trip_write_merge_and_zero_row() {
+    let session = default_session();
+    let dir = TempTestDir::new();
+
+    for preset in [CompressionPreset::Compact, CompressionPreset::Default] {
+        // 1. Non-empty PromBatch with caller-supplied `parents`, written to bytes and disk.
+        let mut b = ChunkBatchBuilder::new(SchemaConfig::default());
+        b.push_series(
+            "http_requests_total",
+            [("job", "api"), ("instance", "a:8080"), ("code", "200")],
+            [Sample::new(10_000, 1.0), Sample::new(20_000, 2.0)],
+        )
+        .unwrap();
+        b.push_series(
+            "up",
+            [("job", "worker"), ("instance", "b:8080")],
+            [Sample::new(15_000, 1.0)],
+        )
+        .unwrap();
+        let mut built = b.finish().unwrap();
+        built.meta.parents = vec!["01J00000000000000000000001.vortex".to_owned()];
+
+        let (bytes, written_meta) = write_vortex_bytes(&session, &built, preset).await.unwrap();
+        assert_eq!(written_meta.size_bytes, bytes.len() as u64);
+        assert_eq!(
+            read_file_meta_from_buffer(&session, bytes.clone()).unwrap(),
+            written_meta
+        );
+        let opened_buf = open_vortex_buffer(&session, bytes.clone()).unwrap();
+        assert_eq!(
+            read_file_meta(&opened_buf, bytes.len() as u64).unwrap(),
+            written_meta
+        );
+
+        let path = dir.child(&format!("non_empty_{}.vortex", preset.as_str()));
+        let file_meta = write_vortex_file(&session, &path, &built, preset)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_file_meta_from_path(&session, &path).await.unwrap(),
+            file_meta
+        );
+        let opened_file = open_vortex_file(&session, &path).await.unwrap();
+        assert_eq!(
+            read_file_meta(&opened_file, file_meta.size_bytes).unwrap(),
+            file_meta
+        );
+
+        // 2. `write_batch_bytes` derives and stores `FileMeta` matching `PromBatch.meta`.
+        let raw_bytes = write_batch_bytes(&session, &built.batch, preset)
+            .await
+            .unwrap();
+        let raw_meta = read_file_meta_from_buffer(&session, raw_bytes.clone()).unwrap();
+        let mut expected_raw = built.meta.clone();
+        expected_raw.size_bytes = raw_bytes.len() as u64;
+        expected_raw.parents.clear();
+        assert_eq!(raw_meta, expected_raw);
+
+        // 3. `merge_disjoint` stores combined `FileMeta` in the merged footer.
+        let mut b2 = ChunkBatchBuilder::new(SchemaConfig::default());
+        b2.push_series("z_metric", [("job", "zeta")], [Sample::new(30_000, 3.0)])
+            .unwrap();
+        let built2 = b2.finish().unwrap();
+        let (bytes2, _) = write_vortex_bytes(&session, &built2, preset).await.unwrap();
+        let (disjoint_bytes, disjoint_rows) = merge_disjoint(
+            &session,
+            &[
+                (bytes.clone(), built.batch.schema()),
+                (bytes2, built2.batch.schema()),
+            ],
+            preset,
+        )
+        .await
+        .unwrap();
+        assert_eq!(disjoint_rows, 3);
+        let disjoint_meta = read_file_meta_from_buffer(&session, disjoint_bytes.clone()).unwrap();
+        assert_eq!(disjoint_meta.row_count, 3);
+        assert_eq!(disjoint_meta.sample_count, 4);
+        assert_eq!(disjoint_meta.min_ts, 10_000);
+        assert_eq!(disjoint_meta.max_ts, 30_000);
+        assert_eq!(disjoint_meta.size_bytes, disjoint_bytes.len() as u64);
+        assert_eq!(
+            disjoint_meta.metric_names,
+            vec!["http_requests_total", "up", "z_metric"]
+        );
+        assert_eq!(disjoint_meta.hot_label_bounds["job"].min, "api");
+        assert_eq!(disjoint_meta.hot_label_bounds["job"].max, "zeta");
+        assert!(disjoint_meta.parents.is_empty());
+
+        // 4. 0-row files with default hot_labels and empty hot_labels round-trip cleanly.
+        for (tag, cfg) in [
+            ("default_hot", SchemaConfig::default()),
+            (
+                "empty_hot",
+                SchemaConfig::new(Vec::<String>::new()).unwrap(),
+            ),
+        ] {
+            let empty = ChunkBatchBuilder::new(cfg).finish().unwrap();
+            let (empty_buf, empty_buf_meta) =
+                write_vortex_bytes(&session, &empty, preset).await.unwrap();
+            assert_eq!(
+                read_file_meta_from_buffer(&session, empty_buf).unwrap(),
+                empty_buf_meta
+            );
+
+            let empty_path = dir.child(&format!("empty_{tag}_{}.vortex", preset.as_str()));
+            let empty_file_meta = write_vortex_file(&session, &empty_path, &empty, preset)
+                .await
+                .unwrap();
+            let got = read_file_meta_from_path(&session, &empty_path)
+                .await
+                .unwrap();
+            assert_eq!(got, empty_file_meta);
+            assert_eq!(got.row_count, 0);
+            assert_eq!(got.sample_count, 0);
+            assert_eq!(got.min_ts, 0);
+            assert_eq!(got.max_ts, 0);
+            assert!(got.metric_names.is_empty());
+            assert!(got.hot_label_bounds.is_empty());
+            assert!(got.size_bytes > 0);
+        }
+    }
+
+    // Error paths: missing file and corrupt buffer return `Error::Vortex`.
+    assert!(matches!(
+        read_file_meta_from_path(&session, dir.child("does_not_exist.vortex")).await,
+        Err(Error::Vortex(_))
+    ));
+    assert!(matches!(
+        read_file_meta_from_buffer(&session, ByteBuffer::copy_from(b"not a vortex file")),
+        Err(Error::Vortex(_))
+    ));
+}
+
+#[tokio::test]
+async fn read_file_meta_reads_only_footer_without_scanning_data() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    use vortex::array::buffer::BufferHandle;
+    use vortex::buffer::Alignment;
+    use vortex::error::VortexResult;
+    use vortex::file::OpenOptionsSessionExt;
+    use vortex::io::VortexReadAt;
+
+    type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+    struct RecordingReadAt {
+        data: ByteBuffer,
+        reads: Arc<Mutex<Vec<(u64, usize)>>>,
+    }
+
+    impl VortexReadAt for RecordingReadAt {
+        fn concurrency(&self) -> usize {
+            1
+        }
+
+        fn size(&self) -> BoxFut<VortexResult<u64>> {
+            let len = self.data.len() as u64;
+            Box::pin(async move { Ok(len) })
+        }
+
+        fn read_at(
+            &self,
+            offset: u64,
+            length: usize,
+            alignment: Alignment,
+        ) -> BoxFut<VortexResult<BufferHandle>> {
+            self.reads.lock().unwrap().push((offset, length));
+            let start = usize::try_from(offset).expect("offset fits in usize");
+            let slice = self.data.slice(start..start + length);
+            let aligned = if slice.is_aligned(alignment) {
+                slice
+            } else {
+                ByteBuffer::copy_from_aligned(slice.as_slice(), alignment)
+            };
+            Box::pin(async move { Ok(BufferHandle::new_host(aligned)) })
+        }
+    }
+
+    let session = default_session();
+    let dir = TempTestDir::new();
+
+    // Build a multi-hundred-KiB `.vortex` file whose data segments far exceed Vortex's 64 KiB
+    // initial footer tail read.
+    let mut b = ChunkBatchBuilder::new(SchemaConfig::default());
+    for s in 0..64u64 {
+        let instance = format!("node-{s:03}:9100");
+        let samples: Vec<Sample> = (0..1_024i64)
+            .map(|i| {
+                // High-entropy values defeat trivial constant/RLE compression so data blocks are large.
+                let ts = 1_700_000_000_000 + i * 15_000;
+                let bits = (s.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    & 0x000F_FFFF_FFFF_FFFF;
+                Sample::new(ts, f64::from_bits(0x3FF0_0000_0000_0000 | bits))
+            })
+            .collect();
+        b.push_series(
+            "node_entropy_metric",
+            [("job", "node"), ("instance", instance.as_str())],
+            samples,
+        )
+        .unwrap();
+    }
+    let mut built = b.finish().unwrap();
+    built.meta.parents = vec!["parent_0.vortex".to_owned(), "parent_1.vortex".to_owned()];
+
+    let path = dir.child("large.vortex");
+    let written_meta = write_vortex_file(&session, &path, &built, CompressionPreset::Compact)
+        .await
+        .unwrap();
+    let raw = std::fs::read(&path).unwrap();
+    let file_size = raw.len() as u64;
+    assert!(
+        file_size > 256 * 1024,
+        "test file should be >256 KiB to exceed initial tail read, got {file_size} bytes"
+    );
+
+    // 1. Spy on exact byte ranges read when opening with `include_metadata()` + `read_file_meta`.
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let spy = Arc::new(RecordingReadAt {
+        data: ByteBuffer::copy_from(raw.as_slice()),
+        reads: Arc::clone(&reads),
+    });
+    let file = session
+        .open_options()
+        .include_metadata()
+        .with_file_size(file_size)
+        .open(spy)
+        .await
+        .unwrap();
+    let reads_after_open = reads.lock().unwrap().len();
+    let decoded_meta = read_file_meta(&file, file_size).unwrap();
+    assert_eq!(decoded_meta, written_meta);
+
+    let meta_reads = reads.lock().unwrap().clone();
+    assert_eq!(
+        meta_reads.len(),
+        reads_after_open,
+        "read_file_meta must not issue any extra I/O after footer open"
+    );
+    assert!(!meta_reads.is_empty());
+    let total_meta_bytes: u64 = meta_reads.iter().map(|&(_, len)| len as u64).sum();
+    let min_meta_offset = meta_reads.iter().map(|&(off, _)| off).min().unwrap();
+    assert!(
+        total_meta_bytes <= 64 * 1024,
+        "footer read fetched {total_meta_bytes} bytes out of {file_size}"
+    );
+    assert!(
+        min_meta_offset > file_size / 2,
+        "footer read touched early data offset {min_meta_offset} (file_size={file_size})"
+    );
+
+    // Prove the spy observes data reads once we actually scan batches.
+    let batches = read_all_batches(&file, built.batch.schema().as_ref())
+        .await
+        .unwrap();
+    assert!(!batches.is_empty());
+    let all_reads = reads.lock().unwrap().clone();
+    assert!(all_reads.len() > meta_reads.len());
+    let min_scan_offset = all_reads.iter().map(|&(off, _)| off).min().unwrap();
+    assert!(
+        min_scan_offset < min_meta_offset,
+        "expected data scan to read earlier offsets than footer ({min_scan_offset} vs {min_meta_offset})"
+    );
+
+    // 2. End-to-end proof via `read_file_meta_from_path`: corrupting the leading data bytes on
+    //    disk still allows `read_file_meta_from_path` to succeed, while `read_all_batches` fails.
+    let corrupt_path = dir.child("corrupt_data_good_footer.vortex");
+    let mut mutated = raw;
+    let corrupt_end = usize::try_from(min_meta_offset).unwrap();
+    mutated[..corrupt_end].fill(0xFF);
+    std::fs::write(&corrupt_path, &mutated).unwrap();
+
+    let from_corrupt = read_file_meta_from_path(&session, &corrupt_path)
+        .await
+        .unwrap();
+    assert_eq!(from_corrupt, written_meta);
+
+    let corrupt_file = open_vortex_file(&session, &corrupt_path).await.unwrap();
+    assert!(
+        read_all_batches(&corrupt_file, built.batch.schema().as_ref())
+            .await
+            .is_err(),
+        "scanning corrupted data blocks must fail"
+    );
+
+    // 3. Large `prom.file_meta` (>64 KiB JSON) still loads cleanly via `read_file_meta_from_path`.
+    let mut wide = ChunkBatchBuilder::new(SchemaConfig::new(["job"]).unwrap());
+    for i in 0..2_500usize {
+        let name = format!("very_long_prometheus_metric_name_for_footer_test_{i:04}");
+        wide.push_series(&name, [("job", "wide")], [Sample::new(1_000, i as f64)])
+            .unwrap();
+    }
+    let wide_built = wide.finish().unwrap();
+    let wide_path = dir.child("large_meta.vortex");
+    let wide_meta = write_vortex_file(
+        &session,
+        &wide_path,
+        &wide_built,
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_file_meta_from_path(&session, &wide_path)
+            .await
+            .unwrap(),
+        wide_meta
+    );
 }

@@ -307,6 +307,7 @@ pub(crate) fn file_meta(
         schema_version: SCHEMA_VERSION.to_owned(),
         layout: LAYOUT_CHUNK_HOT_VARIANT_V1.to_owned(),
         hot_labels: hot_labels.to_vec(),
+        parents: Vec::new(),
     }
 }
 

@@ -45,6 +45,8 @@ pub const META_LAYOUT: &str = "prom.layout";
 pub const LAYOUT_CHUNK_HOT_VARIANT_V1: &str = "chunk_hot_variant_v1";
 /// Arrow schema metadata key recording the comma-separated hot label names in sort-key order.
 pub const META_HOT_LABELS: &str = "prom.hot_labels";
+/// Vortex footer metadata segment key storing JSON-encoded [`crate::FileMeta`].
+pub const META_FILE_META: &str = "prom.file_meta";
 
 /// Canonical Arrow extension type name metadata key.
 pub const ARROW_EXT_NAME_KEY: &str = "ARROW:extension:name";
