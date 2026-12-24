@@ -22,13 +22,14 @@ use common::{Series, TempDir, rw2_body};
 use prometheus_ingest::RW2_CONTENT_TYPE;
 use prometheus_ingester::{Error, Ingester, IngesterConfig, run_ingester_cut};
 use prometheus_storage::{Limits, TenantLimits};
-use prometheus_vortex::TEMP_FILE_PREFIX;
 
 const UP: &[(&str, &str)] = &[("__name__", "up"), ("job", "api")];
 /// Samples per memory segment of a `MemTable`, and per table in [`one_segment_tables`].
 const SEGMENT: usize = 1024;
 /// The name of the first part a fresh data directory gets.
 const FIRST_PART: &str = "00000000000000000000.vortex";
+/// The name of the part after it.
+const SECOND_PART: &str = "00000000000000000001.vortex";
 
 fn try_push(ingester: &Ingester, from_ts: i64, count: usize) -> prometheus_ingester::Result<u64> {
     let samples: Vec<_> = (0..count as i64).map(|i| (from_ts + i, 1.0)).collect();
@@ -72,27 +73,42 @@ async fn run_for(duration: Duration) {
     }
 }
 
-/// Lets the loop run until the write of the first part of `team-a` has failed: its sequence
-/// number is taken, and the temporary file the write left is gone. Then lets the loop see the
-/// failure, which takes no I/O.
-async fn wait_for_failed_first_part(dir: &TempDir) {
-    let tenant_dir = dir.path().join("parts/team-a");
-    let failed = || {
-        dir.path().join("next_seq").exists()
-            && std::fs::read_dir(&tenant_dir).unwrap().all(|entry| {
-                let name = entry.unwrap().file_name();
-                !name.to_string_lossy().starts_with(TEMP_FILE_PREFIX)
-            })
-    };
+/// Waits until the loop's cut has failed to write the first part of `team-a`, see
+/// [`block_first_part`], and then lets the loop see the failure, which takes no I/O.
+///
+/// The sequence number on disk is taken before the part is written, so it shows that the cut has
+/// started but not that it is done, and there is no temporary file yet either. So wait for the cut:
+/// [`Ingester::flush_sealed`] waits for the tenant's running cut and then retries its table,
+/// which fails as well because the second part is blocked too.
+async fn wait_for_failed_first_part(dir: &TempDir, ingester: &Arc<Ingester>) {
+    let second_part = dir.path().join("parts/team-a").join(SECOND_PART);
+    std::fs::create_dir_all(&second_part).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !failed() {
+    while !dir.path().join("next_seq").exists() {
         assert!(
             std::time::Instant::now() < deadline,
-            "the write never failed"
+            "the write never started"
         );
         tokio::task::yield_now().await;
         std::thread::sleep(Duration::from_millis(1));
     }
+    // Keep this task busy instead of awaiting the retry, which would let the paused clock jump to
+    // the next tick.
+    let retry = tokio::spawn({
+        let ingester = Arc::clone(ingester);
+        async move { ingester.flush_sealed().await }
+    });
+    while !retry.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retry never finished"
+        );
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let retry = retry.await.unwrap();
+    assert!(retry.is_err(), "{retry:?}");
+    std::fs::remove_dir(&second_part).unwrap();
     run_for(Duration::from_millis(100)).await;
 }
 
@@ -210,7 +226,7 @@ async fn a_failed_cut_stops_early_flushes_until_the_next_tick() {
 
     // A full table asks for an early flush, which fails.
     try_push(&ingester, 0, SEGMENT).unwrap();
-    wait_for_failed_first_part(&dir).await;
+    wait_for_failed_first_part(&dir, &ingester).await;
     assert!(ingester.list_parts().unwrap().is_empty());
     // Another one would succeed, but is not tried before the next tick, so that a broken disk is
     // not retried on every write.
