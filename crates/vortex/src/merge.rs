@@ -16,7 +16,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -705,8 +705,140 @@ fn merge_batches_with_groups(
     Ok(PromBatch { batch, meta })
 }
 
-/// Merges overlapping `.vortex` buffers into one canonically sorted `.vortex` buffer and
-/// finalized [`FileMeta`] (with `size_bytes` populated).
+/// One in-memory `.vortex` buffer input to a merge, paired with its stable file identifier
+/// recorded in [`FileMeta::parents`].
+#[derive(Debug, Clone)]
+pub struct BufferInput {
+    /// Stable identifier of the input file (for example its filename, ULID, or object key).
+    pub id: String,
+    /// Raw `.vortex` bytes of the input file.
+    pub bytes: ByteBuffer,
+    /// Expected Arrow schema of the input file.
+    pub schema: SchemaRef,
+}
+
+impl BufferInput {
+    /// Creates a named `.vortex` buffer input for a merge.
+    pub fn new(id: impl Into<String>, bytes: ByteBuffer, schema: SchemaRef) -> Self {
+        Self {
+            id: id.into(),
+            bytes,
+            schema,
+        }
+    }
+}
+
+/// One local `.vortex` file input to a merge, paired with its stable file identifier recorded in
+/// [`FileMeta::parents`].
+///
+/// Pass [`FileInput`] when input files live in different directories or share a basename; plain
+/// [`Path`] / [`PathBuf`] values can also be passed directly when their UTF-8 basenames uniquely
+/// identify the inputs.
+#[derive(Debug, Clone)]
+pub struct FileInput {
+    /// Stable identifier of the input file recorded in [`FileMeta::parents`].
+    pub id: String,
+    /// Local filesystem path to the `.vortex` file.
+    pub path: PathBuf,
+}
+
+impl FileInput {
+    /// Creates a named local `.vortex` file input for a merge.
+    pub fn new(id: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            id: id.into(),
+            path: path.into(),
+        }
+    }
+}
+
+/// Input accepted by [`merge_overlapping_files`] and [`merge_overlapping_files_to_bytes`].
+///
+/// Implemented for [`FileInput`] (explicit caller-chosen parent ID) and for path types
+/// ([`PathBuf`], `&PathBuf`, `&Path`), which default the parent ID to the UTF-8
+/// [`Path::file_name`].
+pub trait MergeFileInput {
+    /// Local filesystem path of the input `.vortex` file.
+    fn path(&self) -> &Path;
+    /// Parent identifier to record in [`FileMeta::parents`].
+    fn parent_id(&self) -> Result<String>;
+}
+
+impl MergeFileInput for FileInput {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn parent_id(&self) -> Result<String> {
+        Ok(self.id.clone())
+    }
+}
+
+impl MergeFileInput for &FileInput {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn parent_id(&self) -> Result<String> {
+        Ok(self.id.clone())
+    }
+}
+
+impl MergeFileInput for PathBuf {
+    fn path(&self) -> &Path {
+        self.as_path()
+    }
+
+    fn parent_id(&self) -> Result<String> {
+        parent_name_from_path(self.as_path())
+    }
+}
+
+impl MergeFileInput for &PathBuf {
+    fn path(&self) -> &Path {
+        self.as_path()
+    }
+
+    fn parent_id(&self) -> Result<String> {
+        parent_name_from_path(self.as_path())
+    }
+}
+
+impl MergeFileInput for &Path {
+    fn path(&self) -> &Path {
+        self
+    }
+
+    fn parent_id(&self) -> Result<String> {
+        parent_name_from_path(self)
+    }
+}
+
+/// Validates that all parent identifiers are non-empty and unique, returning them in input order.
+pub(crate) fn collect_unique_parent_ids<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<String>> {
+    let mut parents = Vec::new();
+    let mut seen = HashSet::new();
+    for id in ids {
+        if id.is_empty() {
+            return Err(Error::InvalidMerge(
+                "parent identifier must not be empty".to_owned(),
+            ));
+        }
+        if !seen.insert(id) {
+            return Err(Error::InvalidMerge(format!(
+                "duplicate parent identifier `{id}`; pass distinct input identifiers"
+            )));
+        }
+        parents.push(id.to_owned());
+    }
+    Ok(parents)
+}
+
+/// Merges overlapping named `.vortex` buffers into one canonically sorted `.vortex` buffer and
+/// finalized [`FileMeta`] (with `size_bytes` and `parents` populated and written into the output
+/// file footer).
 ///
 /// Later buffers in `buffers` win when two inputs contain the same
 /// `(__name__, [hot_labels], series_id, timestamp_ms)`. Schema, sort-order, residual-label
@@ -722,7 +854,7 @@ fn merge_batches_with_groups(
 /// should offload large merges to `tokio::task::spawn_blocking` or a dedicated CPU pool.
 pub async fn merge_overlapping_buffers(
     session: &VortexSession,
-    buffers: &[(ByteBuffer, SchemaRef)],
+    buffers: &[BufferInput],
     max_samples_per_chunk: Option<usize>,
     preset: CompressionPreset,
 ) -> Result<(ByteBuffer, FileMeta)> {
@@ -732,14 +864,15 @@ pub async fn merge_overlapping_buffers(
         ));
     }
     validate_max_samples(max_samples_per_chunk)?;
-    let target_schema = &buffers[0].1;
+    let parents = collect_unique_parent_ids(buffers.iter().map(|b| b.id.as_str()))?;
+    let target_schema = &buffers[0].schema;
     let target_hot = validate_schema(target_schema.as_ref())?;
     validate_merge_schema_fields(target_schema.as_ref())?;
-    for (idx, (_, schema)) in buffers.iter().enumerate().skip(1) {
+    for (idx, input) in buffers.iter().enumerate().skip(1) {
         validate_matching_schema(
             target_schema.as_ref(),
             &target_hot,
-            schema.as_ref(),
+            input.schema.as_ref(),
             "buffer",
             idx,
         )?;
@@ -747,11 +880,11 @@ pub async fn merge_overlapping_buffers(
 
     let mut all_batches = Vec::with_capacity(buffers.len());
     let mut input_ids = Vec::with_capacity(buffers.len());
-    for (input_idx, (bytes, schema)) in buffers.iter().enumerate() {
-        let file = open_vortex_buffer(session, bytes.clone())?;
-        let batches = read_all_batches(&file, schema.as_ref()).await?;
+    for (input_idx, input) in buffers.iter().enumerate() {
+        let file = open_vortex_buffer(session, input.bytes.clone())?;
+        let batches = read_all_batches(&file, input.schema.as_ref()).await?;
         if batches.is_empty() {
-            all_batches.push(RecordBatch::new_empty(Arc::clone(schema)));
+            all_batches.push(RecordBatch::new_empty(Arc::clone(&input.schema)));
             input_ids.push(input_idx);
         } else {
             let count = batches.len();
@@ -760,17 +893,23 @@ pub async fn merge_overlapping_buffers(
         }
     }
 
-    let built = merge_batches_with_groups(
+    let mut built = merge_batches_with_groups(
         &all_batches,
         "buffer",
         Some(&input_ids),
         max_samples_per_chunk,
     )?;
+    built.meta.parents = parents;
     write_vortex_bytes(session, &built, preset).await
 }
 
 /// Reads and merges overlapping local `.vortex` files into an in-memory `.vortex` [`ByteBuffer`]
-/// and finalized [`FileMeta`] (suitable for uploading directly to object storage).
+/// and finalized [`FileMeta`] (suitable for uploading directly to object storage), recording the
+/// direct input identifiers in [`FileMeta::parents`].
+///
+/// Pass plain path slices when UTF-8 basenames uniquely identify every input, or [`FileInput`]
+/// values when inputs live in different directories or share a basename. Duplicate parent
+/// identifiers are rejected with [`Error::InvalidMerge`].
 ///
 /// Later files in `inputs` win when two files contain the same
 /// `(__name__, [hot_labels], series_id, timestamp_ms)`. Schema, sort-order, residual-label
@@ -784,9 +923,9 @@ pub async fn merge_overlapping_buffers(
 /// Decoding Vortex chunks into Arrow and running [`merge_overlapping_batches`] execute
 /// synchronously on the calling async task. Callers on a latency-sensitive Tokio runtime should
 /// offload large merges to `tokio::task::spawn_blocking` or a dedicated CPU pool.
-pub async fn merge_overlapping_files_to_bytes<P: AsRef<Path>>(
+pub async fn merge_overlapping_files_to_bytes<I: MergeFileInput>(
     session: &VortexSession,
-    inputs: &[P],
+    inputs: &[I],
     schema: &Schema,
     max_samples_per_chunk: Option<usize>,
     preset: CompressionPreset,
@@ -796,7 +935,12 @@ pub async fn merge_overlapping_files_to_bytes<P: AsRef<Path>>(
 }
 
 /// Reads and merges overlapping local `.vortex` files and atomically writes the merged output to
-/// `output_path`, returning the finalized [`FileMeta`] with `size_bytes` populated.
+/// `output_path`, returning the finalized [`FileMeta`] with `size_bytes` and `parents` populated
+/// and written into the output file footer.
+///
+/// Pass plain path slices when UTF-8 basenames uniquely identify every input, or [`FileInput`]
+/// values when inputs live in different directories or share a basename. Duplicate parent
+/// identifiers are rejected with [`Error::InvalidMerge`].
 ///
 /// Later files in `inputs` win when two files contain the same
 /// `(__name__, [hot_labels], series_id, timestamp_ms)`. Schema, sort-order, residual-label
@@ -811,9 +955,9 @@ pub async fn merge_overlapping_files_to_bytes<P: AsRef<Path>>(
 /// Decoding Vortex chunks into Arrow and running [`merge_overlapping_batches`] execute
 /// synchronously on the calling async task. Callers on a latency-sensitive Tokio runtime should
 /// offload large merges to `tokio::task::spawn_blocking` or a dedicated CPU pool.
-pub async fn merge_overlapping_files<P: AsRef<Path>>(
+pub async fn merge_overlapping_files<I: MergeFileInput>(
     session: &VortexSession,
-    inputs: &[P],
+    inputs: &[I],
     schema: &Schema,
     output_path: impl AsRef<Path>,
     max_samples_per_chunk: Option<usize>,
@@ -823,9 +967,9 @@ pub async fn merge_overlapping_files<P: AsRef<Path>>(
     write_vortex_file(session, output_path, &built, preset).await
 }
 
-async fn load_and_merge_files<P: AsRef<Path>>(
+async fn load_and_merge_files<I: MergeFileInput>(
     session: &VortexSession,
-    inputs: &[P],
+    inputs: &[I],
     schema: &Schema,
     max_samples_per_chunk: Option<usize>,
 ) -> Result<PromBatch> {
@@ -837,12 +981,17 @@ async fn load_and_merge_files<P: AsRef<Path>>(
     validate_max_samples(max_samples_per_chunk)?;
     validate_schema(schema)?;
     validate_merge_schema_fields(schema)?;
+    let raw_parents: Vec<String> = inputs
+        .iter()
+        .map(MergeFileInput::parent_id)
+        .collect::<Result<_>>()?;
+    let parents = collect_unique_parent_ids(raw_parents.iter().map(String::as_str))?;
     let schema_ref = Arc::new(schema.clone());
 
     let mut all_batches = Vec::with_capacity(inputs.len());
     let mut input_ids = Vec::with_capacity(inputs.len());
-    for (input_idx, path) in inputs.iter().enumerate() {
-        let file = open_vortex_file(session, path).await?;
+    for (input_idx, input) in inputs.iter().enumerate() {
+        let file = open_vortex_file(session, input.path()).await?;
         let batches = read_all_batches(&file, schema).await?;
         if batches.is_empty() {
             all_batches.push(RecordBatch::new_empty(Arc::clone(&schema_ref)));
@@ -854,12 +1003,30 @@ async fn load_and_merge_files<P: AsRef<Path>>(
         }
     }
 
-    merge_batches_with_groups(
+    let mut built = merge_batches_with_groups(
         &all_batches,
         "file",
         Some(&input_ids),
         max_samples_per_chunk,
-    )
+    )?;
+    built.meta.parents = parents;
+    Ok(built)
+}
+
+fn parent_name_from_path(path: &Path) -> Result<String> {
+    let name = path.file_name().ok_or_else(|| {
+        Error::InvalidMerge(format!(
+            "input path `{}` must include a file name",
+            path.display()
+        ))
+    })?;
+    let name = name.to_str().ok_or_else(|| {
+        Error::InvalidMerge(format!(
+            "input file name `{}` is not valid UTF-8",
+            path.display()
+        ))
+    })?;
+    Ok(name.to_owned())
 }
 
 fn validate_max_samples(max_samples_per_chunk: Option<usize>) -> Result<()> {
@@ -1008,5 +1175,6 @@ fn build_file_meta(
         schema_version,
         layout,
         hot_labels: hot_labels.to_vec(),
+        parents: Vec::new(),
     }
 }

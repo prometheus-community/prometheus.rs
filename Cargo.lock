@@ -3225,6 +3225,8 @@ dependencies = [
  "parquet-variant",
  "parquet-variant-compute",
  "prometheus-schema",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "vortex",

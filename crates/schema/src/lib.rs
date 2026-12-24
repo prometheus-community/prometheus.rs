@@ -34,10 +34,10 @@ pub use config::{DEFAULT_HOT_LABELS, SchemaConfig};
 pub use meta::{ColumnBounds, FileMeta};
 pub use schema::{
     ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, COL_HISTOGRAM, COL_LABELS, COL_MAX_TS, COL_MIN_TS,
-    COL_NAME, COL_SAMPLES, COL_SERIES_ID, LAYOUT_CHUNK_HOT_VARIANT_V1, META_HOT_LABELS,
-    META_LAYOUT, META_SCHEMA_VERSION, PARQUET_VARIANT_EXT_NAME, SCHEMA_VERSION, histogram_field,
-    hot_variant_schema, sample_struct_fields, samples_list_field, timestamp_ms_type,
-    validate_schema,
+    COL_NAME, COL_SAMPLES, COL_SERIES_ID, LAYOUT_CHUNK_HOT_VARIANT_V1, META_FILE_META,
+    META_HOT_LABELS, META_LAYOUT, META_SCHEMA_VERSION, PARQUET_VARIANT_EXT_NAME, SCHEMA_VERSION,
+    histogram_field, hot_variant_schema, sample_struct_fields, samples_list_field,
+    timestamp_ms_type, validate_schema,
 };
 pub use series_id::compute_series_id;
 pub use stale::{STALE_NAN, STALE_NAN_BITS, is_stale_nan};

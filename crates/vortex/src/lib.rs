@@ -18,14 +18,18 @@
 //! encodings.
 
 mod merge;
+mod meta;
 mod reader;
 mod writer;
 
 pub use merge::{
-    merge_overlapping_batches, merge_overlapping_buffers, merge_overlapping_files,
-    merge_overlapping_files_to_bytes,
+    BufferInput, FileInput, MergeFileInput, merge_overlapping_batches, merge_overlapping_buffers,
+    merge_overlapping_files, merge_overlapping_files_to_bytes,
 };
-pub use reader::{open_vortex_buffer, open_vortex_file, read_all_batches};
+pub use reader::{
+    open_vortex_buffer, open_vortex_file, read_all_batches, read_file_meta,
+    read_file_meta_from_buffer, read_file_meta_from_path,
+};
 pub use vortex::buffer::ByteBuffer;
 pub use vortex::error::VortexError;
 pub use vortex::file::VortexFile;
