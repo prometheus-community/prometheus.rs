@@ -482,10 +482,13 @@ fn otap_summaries_match_go_fixture_across_encodings() {
         let (out, stats) = norm.normalize(&otap).unwrap();
         assert_eq!(stats.skipped_summaries, 0);
         assert_eq!(stats.written_samples, expected.len() as u64);
-        assert_eq!(stats.series, expected.len() as u64);
 
         let (mut actual, distinct_ids) = extract_rows(&out);
-        assert_eq!(distinct_ids.len(), expected.len());
+        // Consecutive timestamps for `http_request_duration_seconds` coalesce into 1 row per series
+        // (47 distinct series across 50 samples).
+        assert_eq!(out.batch.num_rows(), distinct_ids.len());
+        assert_eq!(stats.series, distinct_ids.len() as u64);
+        assert!(distinct_ids.len() < expected.len());
         actual.sort();
         assert_eq!(actual, expected);
     }
@@ -520,7 +523,8 @@ fn otap_summaries_flight_ipc_roundtrip_matches_go_fixture() {
     assert_eq!(stats.written_samples, expected.len() as u64);
 
     let (mut actual, distinct_ids) = extract_rows(&out);
-    assert_eq!(distinct_ids.len(), expected.len());
+    assert_eq!(out.batch.num_rows(), distinct_ids.len());
+    assert_eq!(stats.series, distinct_ids.len() as u64);
     actual.sort();
     assert_eq!(actual, expected);
 }

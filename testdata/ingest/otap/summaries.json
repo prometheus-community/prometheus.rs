@@ -65,6 +65,21 @@
               "value_bits": 4586213658934980379
             }
           ]
+        },
+        {
+          "timestamp_ns": 1700000020000000000,
+          "count": 150,
+          "sum_bits": 4618779187840496435,
+          "flags": 0,
+          "attrs": {
+            "route": "/health"
+          },
+          "quantiles": [
+            {
+              "quantile_bits": 4602678819172646912,
+              "value_bits": 4588087156379966505
+            }
+          ]
         }
       ]
     },
@@ -123,6 +138,37 @@
             {
               "quantile_bits": 9223372036854775808,
               "value_bits": 0
+            },
+            {
+              "quantile_bits": 4602678887892123648,
+              "value_bits": 4592590756007337001
+            },
+            {
+              "quantile_bits": 13826050924746899456,
+              "value_bits": 4593311331947716280
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "scope_clear_summary",
+      "scope_name": "svc",
+      "data_points": [
+        {
+          "timestamp_ns": 1700000012000000000,
+          "count": 2,
+          "sum_bits": 4609434218613702656,
+          "flags": 0,
+          "attrs": {
+            "otel_scope_schema_url": "dp_schema",
+            "otel_scope_version": "dp_override",
+            "route": "/health"
+          },
+          "quantiles": [
+            {
+              "quantile_bits": 4602678819172646912,
+              "value_bits": 4604930618986332160
             }
           ]
         }
@@ -333,6 +379,49 @@
       }
     },
     {
+      "name": "http_request_duration_seconds_sum",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 4618779187840496435,
+      "stale_nan": false,
+      "labels": {
+        "job": "gateway",
+        "otel_scope_name": "my.scope",
+        "otel_scope_schema_url": "https://opentelemetry.io/schemas/1.26.0",
+        "otel_scope_team": "core",
+        "otel_scope_version": "1.2.3",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "http_request_duration_seconds_count",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 4639481672377565184,
+      "stale_nan": false,
+      "labels": {
+        "job": "gateway",
+        "otel_scope_name": "my.scope",
+        "otel_scope_schema_url": "https://opentelemetry.io/schemas/1.26.0",
+        "otel_scope_team": "core",
+        "otel_scope_version": "1.2.3",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "http_request_duration_seconds",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 4588087156379966505,
+      "stale_nan": false,
+      "labels": {
+        "job": "gateway",
+        "otel_scope_name": "my.scope",
+        "otel_scope_schema_url": "https://opentelemetry.io/schemas/1.26.0",
+        "otel_scope_team": "core",
+        "otel_scope_version": "1.2.3",
+        "quantile": "0.5",
+        "route": "/health"
+      }
+    },
+    {
       "name": "query.latency.seconds_sum",
       "timestamp_ms": 1700000010000,
       "value_bits": 4638387860618067575,
@@ -462,6 +551,59 @@
         "engine": "promql",
         "job": "querier",
         "quantile": "-0"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4592590756007337001,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "0.5000076293945312"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4593311331947716280,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "-0.5000076293945312"
+      }
+    },
+    {
+      "name": "scope_clear_summary_sum",
+      "timestamp_ms": 1700000012000,
+      "value_bits": 4609434218613702656,
+      "stale_nan": false,
+      "labels": {
+        "otel_scope_name": "svc",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "scope_clear_summary_count",
+      "timestamp_ms": 1700000012000,
+      "value_bits": 4611686018427387904,
+      "stale_nan": false,
+      "labels": {
+        "otel_scope_name": "svc",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "scope_clear_summary",
+      "timestamp_ms": 1700000012000,
+      "value_bits": 4604930618986332160,
+      "stale_nan": false,
+      "labels": {
+        "otel_scope_name": "svc",
+        "quantile": "0.5",
+        "route": "/health"
       }
     },
     {
