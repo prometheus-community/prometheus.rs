@@ -28,6 +28,7 @@ use std::fmt::Write as _;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Float64Type, Int32Type, Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type,
+    UInt64Type,
 };
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray, Float64Array,
@@ -182,9 +183,9 @@ pub struct OtapMetricBatch {
     pub histogram_data_points: Option<RecordBatch>,
     /// Exponential histogram data points (counted as skipped histograms in float-only MVP).
     pub exp_histogram_data_points: Option<RecordBatch>,
-    /// Summary data points (counted as skipped summaries in float-only MVP).
+    /// Summary data points (`ArrowPayloadType::SummaryDataPoints = 12`).
     pub summary_data_points: Option<RecordBatch>,
-    /// Summary data-point attributes (ignored in float-only MVP).
+    /// Summary data-point attributes (`ArrowPayloadType::SummaryDpAttrs = 16`).
     pub summary_dp_attrs: Option<RecordBatch>,
     /// Explicit-bucket histogram data-point attributes (ignored in float-only MVP).
     pub histogram_dp_attrs: Option<RecordBatch>,
@@ -1426,6 +1427,21 @@ impl<'a> TimestampReader<'a> {
     }
 }
 
+/// Formats an `f64` quantile label value matching Go `strconv.FormatFloat(q, 'f', -1, 64)` as used
+/// by Prometheus `storage/remote/otlptranslator/prometheusremotewrite/helper.go`
+/// (`addSummaryDataPoints`).
+fn write_go_quantile_f64(out: &mut String, q: f64) {
+    if q.is_nan() {
+        out.push_str("NaN");
+    } else if q.is_infinite() {
+        out.push_str(if q.is_sign_positive() { "+Inf" } else { "-Inf" });
+    } else {
+        // Rust `Display` for finite `f64` emits the shortest non-exponential decimal form with
+        // round-to-even ties (including `"-0"` for `-0.0`), matching Go's `'f', -1, 64`.
+        let _ = write!(out, "{q}");
+    }
+}
+
 /// Formats an `f64` matching Go OpenTelemetry `pcommon.Value.AsString` (ES6-style cutoffs below
 /// `1e-6` and at/above `1e21`, `+` on positive exponents, unpadded single-digit negative
 /// exponents, and `NaN` / `Infinity` / `-Infinity`).
@@ -2361,11 +2377,198 @@ impl<'a> DpAttrLookup<'a> {
     }
 }
 
+struct DpLabelContext<'a, 'b> {
+    config: &'b OtapConfig,
+    promoted_resources: &'a HashMap<u32, PromotedResource<'a>>,
+    scope_attrs: &'a ScopeAttrIndex<'a>,
+    dp_attr_lookup: &'b DpAttrLookup<'a>,
+    dp_attr_index: &'b [u64],
+    has_replica_labels: bool,
+    use_dict_replica_flags: bool,
+    dp_key_replica_flags: &'b [bool],
+}
+
+impl<'a> DpLabelContext<'a, '_> {
+    /// Merges resource, data-point, derived `job`/`instance`, and `otel_scope_*` labels in Go
+    /// Prometheus precedence order, then sorts and deduplicates `out_labels` in place.
+    fn resolve_base_labels(
+        &self,
+        metric: MetricEntry<'a>,
+        attr_slice: AttrSlice,
+        fmt_buf: &mut String,
+        out_labels: &mut Vec<(&'a str, LabelVal<'a>)>,
+    ) {
+        fmt_buf.clear();
+        out_labels.clear();
+        let mut is_sorted_unique = true;
+        let mut prev_key: Option<&str> = None;
+
+        #[inline]
+        fn push_label<'b>(
+            labels: &mut Vec<(&'b str, LabelVal<'b>)>,
+            prev_key: &mut Option<&'b str>,
+            is_sorted_unique: &mut bool,
+            k: &'b str,
+            v: LabelVal<'b>,
+        ) {
+            if k == COL_NAME {
+                return;
+            }
+            if let Some(prev) = *prev_key
+                && k <= prev
+            {
+                *is_sorted_unique = false;
+            }
+            *prev_key = Some(k);
+            labels.push((k, v));
+        }
+
+        // Merge labels in ascending precedence matching Go Prometheus
+        // `storage/remote/otlptranslator/prometheusremotewrite/helper.go`:
+        // 1. promoted resource attributes (lowest; overridden by data-point attributes),
+        // 2. data-point attributes,
+        // 3. derived `job`/`instance` from `service.*` (overwrite),
+        // 4. `otel_scope_*` metadata and attributes (highest; overwrite).
+        let res_entry = metric
+            .resource_id
+            .and_then(|res_id| self.promoted_resources.get(&res_id));
+        if let Some(res) = res_entry {
+            for (k, v) in &res.promoted {
+                push_label(
+                    out_labels,
+                    &mut prev_key,
+                    &mut is_sorted_unique,
+                    k,
+                    LabelVal::Borrowed(v.as_ref()),
+                );
+            }
+        }
+        if let Some(table) = self.dp_attr_lookup.table() {
+            let attr_len = attr_slice.len();
+            for offset in 0..attr_len {
+                let attr_row = attr_slice.attr_row(offset, self.dp_attr_index);
+                if self.has_replica_labels {
+                    let is_replica = if self.use_dict_replica_flags {
+                        table
+                            .key
+                            .dict_flag(attr_row, self.dp_key_replica_flags)
+                            .unwrap_or(false)
+                    } else {
+                        table
+                            .key
+                            .get(attr_row)
+                            .is_some_and(|k| self.config.ingest.is_replica_label(k))
+                    };
+                    if is_replica {
+                        continue;
+                    }
+                }
+                if let Some((k, v)) = table.read_label(attr_row, fmt_buf) {
+                    push_label(out_labels, &mut prev_key, &mut is_sorted_unique, k, v);
+                }
+            }
+        }
+        if let Some(res) = res_entry {
+            if let Some(job) = res.job.as_deref() {
+                push_label(
+                    out_labels,
+                    &mut prev_key,
+                    &mut is_sorted_unique,
+                    "job",
+                    LabelVal::Borrowed(job),
+                );
+            }
+            if let Some(inst) = res.instance.as_deref() {
+                push_label(
+                    out_labels,
+                    &mut prev_key,
+                    &mut is_sorted_unique,
+                    "instance",
+                    LabelVal::Borrowed(inst),
+                );
+            }
+        }
+        if self.config.promote_scope_metadata {
+            let sc_attrs = metric
+                .scope_id
+                .and_then(|sc_id| self.scope_attrs.get(&sc_id))
+                .map(Vec::as_slice);
+            let has_scope_attrs = sc_attrs.is_some_and(|a| !a.is_empty());
+            // Match Go `setScopeContext`: emit `otel_scope_*` metadata when scope.name is set
+            // (or when explicit `ScopeAttrs` were attached in minimal OTAP tables).
+            if metric.scope_name.is_some() || has_scope_attrs {
+                if let Some(attrs) = sc_attrs {
+                    for (k, v) in attrs {
+                        push_label(
+                            out_labels,
+                            &mut prev_key,
+                            &mut is_sorted_unique,
+                            k.as_str(),
+                            LabelVal::Borrowed(v.as_ref()),
+                        );
+                    }
+                }
+                if let Some(name) = metric.scope_name
+                    && !self.config.ingest.is_replica_label("otel_scope_name")
+                {
+                    push_label(
+                        out_labels,
+                        &mut prev_key,
+                        &mut is_sorted_unique,
+                        "otel_scope_name",
+                        LabelVal::Borrowed(name),
+                    );
+                }
+                if let Some(ver) = metric.scope_version
+                    && !self.config.ingest.is_replica_label("otel_scope_version")
+                {
+                    push_label(
+                        out_labels,
+                        &mut prev_key,
+                        &mut is_sorted_unique,
+                        "otel_scope_version",
+                        LabelVal::Borrowed(ver),
+                    );
+                }
+                if let Some(url) = metric.scope_schema_url
+                    && !self.config.ingest.is_replica_label("otel_scope_schema_url")
+                {
+                    push_label(
+                        out_labels,
+                        &mut prev_key,
+                        &mut is_sorted_unique,
+                        "otel_scope_schema_url",
+                        LabelVal::Borrowed(url),
+                    );
+                }
+            }
+        }
+
+        // Only sort and deduplicate in-place when labels were not already strictly sorted.
+        // Stable sort preserves ascending precedence (later entries overwrite earlier ones).
+        if !is_sorted_unique {
+            out_labels.sort_by(|a, b| a.0.cmp(b.0));
+            let mut write = 0usize;
+            for read in 0..out_labels.len() {
+                let item = out_labels[read];
+                if write > 0 && out_labels[write - 1].0 == item.0 {
+                    out_labels[write - 1] = item;
+                } else {
+                    out_labels[write] = item;
+                    write += 1;
+                }
+            }
+            out_labels.truncate(write);
+        }
+    }
+}
+
 /// Reusable OTAP-to-Arrow normalizer.
 ///
-/// Joins `UnivariateMetrics`, `NumberDataPoints`, `NumberDpAttrs`, `ResourceAttrs`, and
-/// `ScopeAttrs` directly into canonical `chunk_hot_variant_v1` [`PromBatch`] Arrow batches
-/// without protobuf decoding, recycling bounded internal scratch buffers across calls.
+/// Joins `UnivariateMetrics`, `NumberDataPoints`, `NumberDpAttrs`, `SummaryDataPoints`,
+/// `SummaryDpAttrs`, `ResourceAttrs`, and `ScopeAttrs` directly into canonical
+/// `chunk_hot_variant_v1` [`PromBatch`] Arrow batches without protobuf decoding, recycling bounded
+/// internal scratch buffers across calls.
 pub struct OtapNormalizer {
     config: OtapConfig,
     /// Reusable packed `(parent_id << 32) | attr_row_idx` scratch for out-of-order / quasi-delta
@@ -2461,10 +2664,6 @@ impl OtapNormalizer {
                 .exp_histogram_data_points
                 .as_ref()
                 .map_or(0, |b| b.num_rows() as u64);
-        let skipped_summaries = otap
-            .summary_data_points
-            .as_ref()
-            .map_or(0, |b| b.num_rows() as u64);
         let skipped_exemplars = otap
             .number_dp_exemplars
             .as_ref()
@@ -2479,7 +2678,6 @@ impl OtapNormalizer {
                 .map_or(0, |b| b.num_rows() as u64);
 
         let empty_result = |skipped_histograms: u64,
-                            skipped_summaries: u64,
                             skipped_exemplars: u64,
                             cfg: &IngestConfig|
          -> Result<(PromBatch, IngestStats), IngestError> {
@@ -2488,7 +2686,6 @@ impl OtapNormalizer {
                 built,
                 IngestStats {
                     skipped_histograms,
-                    skipped_summaries,
                     skipped_exemplars,
                     ..IngestStats::default()
                 },
@@ -2499,37 +2696,31 @@ impl OtapNormalizer {
             .number_data_points
             .as_ref()
             .filter(|b| b.num_rows() > 0);
+        let summary_batch = otap
+            .summary_data_points
+            .as_ref()
+            .filter(|b| b.num_rows() > 0);
         let metrics_batch = otap
             .univariate_metrics
             .as_ref()
             .filter(|b| b.num_rows() > 0);
 
         let Some(metrics_batch) = metrics_batch else {
-            if dp_batch.is_some() || skipped_histograms > 0 || skipped_summaries > 0 {
+            if dp_batch.is_some() || summary_batch.is_some() || skipped_histograms > 0 {
                 return Err(IngestError::InvalidRequest(
                     "data points present without UnivariateMetrics".to_owned(),
                 ));
             }
-            return empty_result(
-                skipped_histograms,
-                skipped_summaries,
-                skipped_exemplars,
-                &self.config.ingest,
-            );
+            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
         };
 
-        // 1. Always validate and index UnivariateMetrics by `id`, including on histogram/summary-only
+        // 1. Always validate and index UnivariateMetrics by `id`, including on histogram-only
         //    batches (matching Rw2Decoder validation of histogram-only series).
         let metrics_by_id = MetricTable::from_batch(metrics_batch)?;
 
-        let Some(dp_batch) = dp_batch else {
-            return empty_result(
-                skipped_histograms,
-                skipped_summaries,
-                skipped_exemplars,
-                &self.config.ingest,
-            );
-        };
+        if dp_batch.is_none() && summary_batch.is_none() {
+            return empty_result(skipped_histograms, skipped_exemplars, &self.config.ingest);
+        }
 
         // 2. Index small metadata attribute tables (`ResourceAttrs` and `ScopeAttrs`).
         let promoted_resources = match otap.resource_attrs.as_ref() {
@@ -2551,7 +2742,69 @@ impl OtapNormalizer {
             HashMap::new()
         };
 
-        // 3. Prepare zero-allocation column readers over NumberDataPoints and NumberDpAttrs.
+        let mut builder = ChunkBatchBuilder::new(self.config.ingest.schema().clone());
+        let mut stats = IngestStats {
+            skipped_histograms,
+            skipped_exemplars,
+            ..IngestStats::default()
+        };
+        let mut total_samples = 0usize;
+        let mut total_labels = 0usize;
+        let mut expanded_label_bytes = 0usize;
+
+        // 3. Normalize `NumberDataPoints` (if present).
+        if let Some(dp_batch) = dp_batch {
+            self.normalize_number_data_points(
+                dp_batch,
+                otap.number_dp_attrs.as_ref(),
+                &metrics_by_id,
+                &promoted_resources,
+                &scope_attrs,
+                &mut builder,
+                &mut stats,
+                &mut total_samples,
+                &mut total_labels,
+                &mut expanded_label_bytes,
+            )?;
+        }
+
+        // 4. Normalize `SummaryDataPoints` (if present) into `_sum`, `_count`, and `quantile` series.
+        if let Some(summary_batch) = summary_batch {
+            self.normalize_summary_data_points(
+                summary_batch,
+                otap.summary_dp_attrs.as_ref(),
+                &metrics_by_id,
+                &promoted_resources,
+                &scope_attrs,
+                &mut builder,
+                &mut stats,
+                &mut total_samples,
+                &mut total_labels,
+                &mut expanded_label_bytes,
+            )?;
+        }
+
+        let built = builder.finish()?;
+        // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
+        // identical timestamps within a coalesced series run (matching Rw2Decoder).
+        stats.written_samples = built.meta.sample_count;
+        Ok((built, stats))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn normalize_number_data_points<'a>(
+        &mut self,
+        dp_batch: &'a RecordBatch,
+        dp_attrs_batch: Option<&'a RecordBatch>,
+        metrics_by_id: &MetricTable<'a>,
+        promoted_resources: &'a HashMap<u32, PromotedResource<'a>>,
+        scope_attrs: &'a ScopeAttrIndex<'a>,
+        builder: &mut ChunkBatchBuilder,
+        stats: &mut IngestStats,
+        total_samples: &mut usize,
+        total_labels: &mut usize,
+        expanded_label_bytes: &mut usize,
+    ) -> Result<(), IngestError> {
         let dp_schema = dp_batch.schema_ref();
         let (dp_pid_idx, dp_pid_field) =
             dp_schema.column_with_name("parent_id").ok_or_else(|| {
@@ -2564,12 +2817,7 @@ impl OtapNormalizer {
             .column_with_name("id")
             .map(|(i, f)| IdReader::try_new(f, dp_batch.column(i)))
             .transpose()?;
-        if dp_ids.is_none()
-            && otap
-                .number_dp_attrs
-                .as_ref()
-                .is_some_and(|b| b.num_rows() > 0)
-        {
+        if dp_ids.is_none() && dp_attrs_batch.is_some_and(|b| b.num_rows() > 0) {
             return Err(IngestError::InvalidRequest(
                 "NumberDpAttrs present but NumberDataPoints is missing `id` column".to_owned(),
             ));
@@ -2579,7 +2827,7 @@ impl OtapNormalizer {
             .as_ref()
             .is_some_and(IdReader::is_strictly_increasing_no_nulls);
         let mut dp_attr_lookup = DpAttrLookup::try_new(
-            otap.number_dp_attrs.as_ref(),
+            dp_attrs_batch,
             dp_ids_strictly_increasing,
             &mut self.dp_attr_index,
             &mut self.dp_attr_sort_scratch,
@@ -2641,26 +2889,19 @@ impl OtapNormalizer {
             })
             .transpose()?;
 
-        // 4. Stream data points into `ChunkBatchBuilder`, coalescing consecutive data points that
-        //    belong to the same `(metric_id, raw_dp_attrs)` series run into a single chunk push.
-        let mut builder = ChunkBatchBuilder::new(self.config.ingest.schema().clone());
-        let mut stats = IngestStats {
-            skipped_histograms,
-            skipped_summaries,
-            skipped_exemplars,
-            ..IngestStats::default()
-        };
-
+        // Stream data points into `ChunkBatchBuilder`, coalescing consecutive data points that
+        // belong to the same `(metric_id, raw_dp_attrs)` series run into a single chunk push.
         let mut pending_metric_id: Option<u32> = None;
         let mut pending_metric_name: &str = "";
         let mut pending_attr_slice = AttrSlice::Empty;
-        let mut pending_labels: Vec<(&str, LabelVal<'_>)> = Vec::with_capacity(16);
+        let mut pending_labels: Vec<(&'a str, LabelVal<'a>)> = Vec::with_capacity(16);
         let mut pending_label_bytes = 0usize;
         self.pending_samples.clear();
         self.fmt_buf.clear();
 
         let num_dp_rows = dp_batch.num_rows();
-        if num_dp_rows > self.config.max_samples_per_batch {
+        *total_samples = total_samples.saturating_add(num_dp_rows);
+        if *total_samples > self.config.max_samples_per_batch {
             return Err(IngestError::PayloadTooLarge {
                 limit: self.config.max_samples_per_batch,
             });
@@ -2676,8 +2917,6 @@ impl OtapNormalizer {
             };
         let chunk_cap = self.config.ingest.schema().max_samples_per_chunk();
         let max_expanded_label_bytes = self.config.max_expanded_label_bytes;
-        let mut expanded_label_bytes = 0usize;
-        let mut total_labels = 0usize;
 
         let flush_series = |builder: &mut ChunkBatchBuilder,
                             stats: &mut IngestStats,
@@ -2771,9 +3010,9 @@ impl OtapNormalizer {
             // Flush previous series run before starting a new one.
             if pending_metric_id.is_some() {
                 flush_series(
-                    &mut builder,
-                    &mut stats,
-                    &mut expanded_label_bytes,
+                    builder,
+                    stats,
+                    expanded_label_bytes,
                     pending_metric_name,
                     &pending_labels,
                     pending_label_bytes,
@@ -2789,182 +3028,30 @@ impl OtapNormalizer {
                     .expect("active pending_metric_id already resolved"),
             };
 
-            self.fmt_buf.clear();
-            pending_labels.clear();
-            let mut is_sorted_unique = true;
-            let mut prev_key: Option<&str> = None;
-
-            #[inline]
-            fn push_label<'b>(
-                labels: &mut Vec<(&'b str, LabelVal<'b>)>,
-                prev_key: &mut Option<&'b str>,
-                is_sorted_unique: &mut bool,
-                k: &'b str,
-                v: LabelVal<'b>,
-            ) {
-                if k == COL_NAME {
-                    return;
-                }
-                if let Some(prev) = *prev_key
-                    && k <= prev
-                {
-                    *is_sorted_unique = false;
-                }
-                *prev_key = Some(k);
-                labels.push((k, v));
-            }
-
-            // Merge labels in ascending precedence matching Go Prometheus
-            // `storage/remote/otlptranslator/prometheusremotewrite/helper.go`:
-            // 1. promoted resource attributes (lowest; overridden by data-point attributes),
-            // 2. data-point attributes,
-            // 3. derived `job`/`instance` from `service.*` (overwrite),
-            // 4. `otel_scope_*` metadata and attributes (highest; overwrite).
-            let res_entry = metric
-                .resource_id
-                .and_then(|res_id| promoted_resources.get(&res_id));
-            if let Some(res) = res_entry {
-                for (k, v) in &res.promoted {
-                    push_label(
-                        &mut pending_labels,
-                        &mut prev_key,
-                        &mut is_sorted_unique,
-                        k,
-                        LabelVal::Borrowed(v.as_ref()),
-                    );
-                }
-            }
-            if let Some(table) = dp_attr_lookup.table() {
-                let attr_len = attr_slice.len();
-                for offset in 0..attr_len {
-                    let attr_row = attr_slice.attr_row(offset, &self.dp_attr_index);
-                    if has_replica_labels {
-                        let is_replica = if use_dict_replica_flags {
-                            table
-                                .key
-                                .dict_flag(attr_row, &self.dp_key_replica_flags)
-                                .unwrap_or(false)
-                        } else {
-                            table
-                                .key
-                                .get(attr_row)
-                                .is_some_and(|k| self.config.ingest.is_replica_label(k))
-                        };
-                        if is_replica {
-                            continue;
-                        }
-                    }
-                    if let Some((k, v)) = table.read_label(attr_row, &mut self.fmt_buf) {
-                        push_label(
-                            &mut pending_labels,
-                            &mut prev_key,
-                            &mut is_sorted_unique,
-                            k,
-                            v,
-                        );
-                    }
-                }
-            }
-            if let Some(res) = res_entry {
-                if let Some(job) = res.job.as_deref() {
-                    push_label(
-                        &mut pending_labels,
-                        &mut prev_key,
-                        &mut is_sorted_unique,
-                        "job",
-                        LabelVal::Borrowed(job),
-                    );
-                }
-                if let Some(inst) = res.instance.as_deref() {
-                    push_label(
-                        &mut pending_labels,
-                        &mut prev_key,
-                        &mut is_sorted_unique,
-                        "instance",
-                        LabelVal::Borrowed(inst),
-                    );
-                }
-            }
-            if self.config.promote_scope_metadata {
-                let sc_attrs = metric
-                    .scope_id
-                    .and_then(|sc_id| scope_attrs.get(&sc_id))
-                    .map(Vec::as_slice);
-                let has_scope_attrs = sc_attrs.is_some_and(|a| !a.is_empty());
-                // Match Go `setScopeContext`: emit `otel_scope_*` metadata when scope.name is set
-                // (or when explicit `ScopeAttrs` were attached in minimal OTAP tables).
-                if metric.scope_name.is_some() || has_scope_attrs {
-                    if let Some(attrs) = sc_attrs {
-                        for (k, v) in attrs {
-                            push_label(
-                                &mut pending_labels,
-                                &mut prev_key,
-                                &mut is_sorted_unique,
-                                k.as_str(),
-                                LabelVal::Borrowed(v.as_ref()),
-                            );
-                        }
-                    }
-                    if let Some(name) = metric.scope_name
-                        && !self.config.ingest.is_replica_label("otel_scope_name")
-                    {
-                        push_label(
-                            &mut pending_labels,
-                            &mut prev_key,
-                            &mut is_sorted_unique,
-                            "otel_scope_name",
-                            LabelVal::Borrowed(name),
-                        );
-                    }
-                    if let Some(ver) = metric.scope_version
-                        && !self.config.ingest.is_replica_label("otel_scope_version")
-                    {
-                        push_label(
-                            &mut pending_labels,
-                            &mut prev_key,
-                            &mut is_sorted_unique,
-                            "otel_scope_version",
-                            LabelVal::Borrowed(ver),
-                        );
-                    }
-                    if let Some(url) = metric.scope_schema_url
-                        && !self.config.ingest.is_replica_label("otel_scope_schema_url")
-                    {
-                        push_label(
-                            &mut pending_labels,
-                            &mut prev_key,
-                            &mut is_sorted_unique,
-                            "otel_scope_schema_url",
-                            LabelVal::Borrowed(url),
-                        );
-                    }
-                }
-            }
-
-            // Only sort and deduplicate in-place when labels were not already strictly sorted.
-            // Stable sort preserves resource -> scope -> data-point override precedence.
-            if !is_sorted_unique {
-                pending_labels.sort_by(|a, b| a.0.cmp(b.0));
-                let mut write = 0usize;
-                for read in 0..pending_labels.len() {
-                    let item = pending_labels[read];
-                    if write > 0 && pending_labels[write - 1].0 == item.0 {
-                        pending_labels[write - 1] = item;
-                    } else {
-                        pending_labels[write] = item;
-                        write += 1;
-                    }
-                }
-                pending_labels.truncate(write);
-            }
+            let label_ctx = DpLabelContext {
+                config: &self.config,
+                promoted_resources,
+                scope_attrs,
+                dp_attr_lookup: &dp_attr_lookup,
+                dp_attr_index: &self.dp_attr_index,
+                has_replica_labels,
+                use_dict_replica_flags,
+                dp_key_replica_flags: &self.dp_key_replica_flags,
+            };
+            label_ctx.resolve_base_labels(
+                metric,
+                attr_slice,
+                &mut self.fmt_buf,
+                &mut pending_labels,
+            );
 
             if pending_labels.len() > self.config.max_labels_per_series {
                 return Err(IngestError::PayloadTooLarge {
                     limit: self.config.max_labels_per_series,
                 });
             }
-            total_labels = total_labels.saturating_add(pending_labels.len());
-            if total_labels > self.config.max_total_labels_per_batch {
+            *total_labels = total_labels.saturating_add(pending_labels.len());
+            if *total_labels > self.config.max_total_labels_per_batch {
                 return Err(IngestError::PayloadTooLarge {
                     limit: self.config.max_total_labels_per_batch,
                 });
@@ -2991,9 +3078,9 @@ impl OtapNormalizer {
         // Flush final series run.
         if pending_metric_id.is_some() {
             flush_series(
-                &mut builder,
-                &mut stats,
-                &mut expanded_label_bytes,
+                builder,
+                stats,
+                expanded_label_bytes,
                 pending_metric_name,
                 &pending_labels,
                 pending_label_bytes,
@@ -3001,12 +3088,417 @@ impl OtapNormalizer {
                 &mut self.pending_samples,
             )?;
         }
+        Ok(())
+    }
 
-        let built = builder.finish()?;
-        // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
-        // identical timestamps within a coalesced series run (matching Rw2Decoder).
-        stats.written_samples = built.meta.sample_count;
-        Ok((built, stats))
+    /// Converts OTAP `SummaryDataPoints` (and optional `SummaryDpAttrs`) into Prometheus
+    /// `<name>_sum`, `<name>_count`, and `<name>{quantile="..."}` series matching Go
+    /// `storage/remote/otlptranslator/prometheusremotewrite/helper.go` (`addSummaryDataPoints`).
+    #[allow(clippy::too_many_arguments)]
+    fn normalize_summary_data_points<'a>(
+        &mut self,
+        summary_batch: &'a RecordBatch,
+        summary_attrs_batch: Option<&'a RecordBatch>,
+        metrics_by_id: &MetricTable<'a>,
+        promoted_resources: &'a HashMap<u32, PromotedResource<'a>>,
+        scope_attrs: &'a ScopeAttrIndex<'a>,
+        builder: &mut ChunkBatchBuilder,
+        stats: &mut IngestStats,
+        total_samples: &mut usize,
+        total_labels: &mut usize,
+        expanded_label_bytes: &mut usize,
+    ) -> Result<(), IngestError> {
+        let s_schema = summary_batch.schema_ref();
+        let (s_pid_idx, s_pid_field) = s_schema.column_with_name("parent_id").ok_or_else(|| {
+            IngestError::InvalidRequest(
+                "SummaryDataPoints missing required `parent_id` column".to_owned(),
+            )
+        })?;
+        let mut s_parent_ids = IdReader::try_new(s_pid_field, summary_batch.column(s_pid_idx))?;
+        let mut s_ids = s_schema
+            .column_with_name("id")
+            .map(|(i, f)| IdReader::try_new(f, summary_batch.column(i)))
+            .transpose()?;
+        if s_ids.is_none() && summary_attrs_batch.is_some_and(|b| b.num_rows() > 0) {
+            return Err(IngestError::InvalidRequest(
+                "SummaryDpAttrs present but SummaryDataPoints is missing `id` column".to_owned(),
+            ));
+        }
+
+        let s_ids_strictly_increasing = s_ids
+            .as_ref()
+            .is_some_and(IdReader::is_strictly_increasing_no_nulls);
+        let mut dp_attr_lookup = DpAttrLookup::try_new(
+            summary_attrs_batch,
+            s_ids_strictly_increasing,
+            &mut self.dp_attr_index,
+            &mut self.dp_attr_sort_scratch,
+            &mut self.dp_attr_counts,
+        )?;
+
+        let has_replica_labels = !self.config.ingest.replica_labels().is_empty();
+        let use_dict_replica_flags =
+            if has_replica_labels && let Some(table) = dp_attr_lookup.table() {
+                table
+                    .key
+                    .precompute_dict_flags(&mut self.dp_key_replica_flags, |k| {
+                        self.config.ingest.is_replica_label(k)
+                    })
+            } else {
+                self.dp_key_replica_flags.clear();
+                false
+            };
+
+        let timestamps = TimestampReader::try_new(summary_batch)?;
+        let count_col = s_schema
+            .column_with_name("count")
+            .map(|(i, _)| {
+                summary_batch
+                    .column(i)
+                    .as_primitive_opt::<UInt64Type>()
+                    .ok_or_else(|| {
+                        IngestError::InvalidRequest(
+                            "SummaryDataPoints `count` must be UInt64".to_owned(),
+                        )
+                    })
+            })
+            .transpose()?;
+        let sum_col = s_schema
+            .column_with_name("sum")
+            .map(|(i, _)| {
+                summary_batch
+                    .column(i)
+                    .as_primitive_opt::<Float64Type>()
+                    .ok_or_else(|| {
+                        IngestError::InvalidRequest(
+                            "SummaryDataPoints `sum` must be Float64".to_owned(),
+                        )
+                    })
+            })
+            .transpose()?;
+        let flags_col = s_schema
+            .column_with_name("flags")
+            .map(|(i, _)| {
+                summary_batch
+                    .column(i)
+                    .as_primitive_opt::<UInt32Type>()
+                    .ok_or_else(|| {
+                        IngestError::InvalidRequest(
+                            "SummaryDataPoints `flags` must be UInt32".to_owned(),
+                        )
+                    })
+            })
+            .transpose()?;
+        let quantile_col = s_schema
+            .column_with_name("quantile")
+            .map(|(i, _)| {
+                let list = summary_batch
+                    .column(i)
+                    .as_list_opt::<i32>()
+                    .ok_or_else(|| {
+                        IngestError::InvalidRequest(
+                            "SummaryDataPoints `quantile` must be List".to_owned(),
+                        )
+                    })?;
+                let struct_arr = list.values().as_struct_opt().ok_or_else(|| {
+                    IngestError::InvalidRequest(
+                        "SummaryDataPoints `quantile` list elements must be Struct".to_owned(),
+                    )
+                })?;
+                let q_col = struct_arr
+                    .column_by_name("quantile")
+                    .map(|c| {
+                        c.as_primitive_opt::<Float64Type>().ok_or_else(|| {
+                            IngestError::InvalidRequest(
+                                "SummaryDataPoints `quantile.quantile` must be Float64".to_owned(),
+                            )
+                        })
+                    })
+                    .transpose()?;
+                let v_col = struct_arr
+                    .column_by_name("value")
+                    .map(|c| {
+                        c.as_primitive_opt::<Float64Type>().ok_or_else(|| {
+                            IngestError::InvalidRequest(
+                                "SummaryDataPoints `quantile.value` must be Float64".to_owned(),
+                            )
+                        })
+                    })
+                    .transpose()?;
+                Ok::<_, IngestError>((list, struct_arr, q_col, v_col))
+            })
+            .transpose()?;
+
+        let num_rows = summary_batch.num_rows();
+        let mut seen_dp_ids: Option<HashSet<u32>> = if s_ids.is_some() && !s_ids_strictly_increasing
+        {
+            Some(HashSet::with_capacity(num_rows))
+        } else {
+            None
+        };
+
+        let max_expanded_label_bytes = self.config.max_expanded_label_bytes;
+        let strip_quantile = self.config.ingest.is_replica_label("quantile");
+        let mut base_labels: Vec<(&'a str, LabelVal<'a>)> = Vec::with_capacity(16);
+        let mut name_buf = String::new();
+        let mut quantile_buf = String::new();
+
+        for row in 0..num_rows {
+            let metric_id = s_parent_ids.next_required(row, "parent_id")?;
+            let dp_id = s_ids.as_mut().and_then(|r| r.next_optional(row));
+            if let Some(id) = dp_id
+                && let Some(seen) = seen_dp_ids.as_mut()
+                && !seen.insert(id)
+            {
+                return Err(IngestError::InvalidRequest(format!(
+                    "duplicate SummaryDataPoints id {id} at row {row}"
+                )));
+            }
+
+            let metric = metrics_by_id.get(metric_id).ok_or_else(|| {
+                IngestError::InvalidRequest(format!(
+                    "SummaryDataPoints row {row} references unknown metric parent_id {metric_id}"
+                ))
+            })?;
+
+            let attr_slice = match dp_id {
+                Some(id) => dp_attr_lookup.lookup(id, &self.dp_attr_index)?,
+                None => AttrSlice::Empty,
+            };
+
+            let (q_start, q_end) = match quantile_col {
+                Some((list, _, _, _)) if list.is_valid(row) => {
+                    let offsets = list.value_offsets();
+                    (offsets[row] as usize, offsets[row + 1] as usize)
+                }
+                _ => (0, 0),
+            };
+            let num_quantiles = q_end - q_start;
+
+            // Each summary data point emits `_sum`, `_count`, and one series per quantile.
+            *total_samples = total_samples
+                .saturating_add(2)
+                .saturating_add(num_quantiles);
+            if *total_samples > self.config.max_samples_per_batch {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: self.config.max_samples_per_batch,
+                });
+            }
+
+            let label_ctx = DpLabelContext {
+                config: &self.config,
+                promoted_resources,
+                scope_attrs,
+                dp_attr_lookup: &dp_attr_lookup,
+                dp_attr_index: &self.dp_attr_index,
+                has_replica_labels,
+                use_dict_replica_flags,
+                dp_key_replica_flags: &self.dp_key_replica_flags,
+            };
+            label_ctx.resolve_base_labels(metric, attr_slice, &mut self.fmt_buf, &mut base_labels);
+
+            if base_labels.len() > self.config.max_labels_per_series {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: self.config.max_labels_per_series,
+                });
+            }
+
+            let fmt_buf = self.fmt_buf.as_str();
+            let mut base_label_bytes = 0usize;
+            for (k, v) in &base_labels {
+                base_label_bytes = base_label_bytes
+                    .saturating_add(k.len())
+                    .saturating_add(v.as_str(fmt_buf).len());
+            }
+
+            let ts_ms = timestamps.get_ms(row);
+            let flags = flags_col
+                .filter(|c| c.is_valid(row))
+                .map_or(0, |c| c.value(row));
+            let no_recorded_value = (flags & DATA_POINT_FLAG_NO_RECORDED_VALUE) != 0;
+
+            let sum_val = if no_recorded_value {
+                STALE_NAN
+            } else {
+                sum_col
+                    .filter(|c| c.is_valid(row))
+                    .map_or(0.0, |c| c.value(row))
+            };
+            let count_val = if no_recorded_value {
+                STALE_NAN
+            } else {
+                count_col
+                    .filter(|c| c.is_valid(row))
+                    .map_or(0.0, |c| c.value(row) as f64)
+            };
+
+            // 1. Emit `<name>_sum`.
+            *total_labels = total_labels.saturating_add(base_labels.len());
+            if *total_labels > self.config.max_total_labels_per_batch {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: self.config.max_total_labels_per_batch,
+                });
+            }
+            name_buf.clear();
+            name_buf.push_str(metric.name);
+            name_buf.push_str("_sum");
+            *expanded_label_bytes = expanded_label_bytes
+                .saturating_add(name_buf.len())
+                .saturating_add(base_label_bytes);
+            if *expanded_label_bytes > max_expanded_label_bytes {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: max_expanded_label_bytes,
+                });
+            }
+            builder.push_series(
+                &name_buf,
+                base_labels.iter().map(|(k, v)| (*k, v.as_str(fmt_buf))),
+                [Sample::new(ts_ms, sum_val)],
+            )?;
+            stats.series += 1;
+
+            // 2. Emit `<name>_count`.
+            *total_labels = total_labels.saturating_add(base_labels.len());
+            if *total_labels > self.config.max_total_labels_per_batch {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: self.config.max_total_labels_per_batch,
+                });
+            }
+            name_buf.clear();
+            name_buf.push_str(metric.name);
+            name_buf.push_str("_count");
+            *expanded_label_bytes = expanded_label_bytes
+                .saturating_add(name_buf.len())
+                .saturating_add(base_label_bytes);
+            if *expanded_label_bytes > max_expanded_label_bytes {
+                return Err(IngestError::PayloadTooLarge {
+                    limit: max_expanded_label_bytes,
+                });
+            }
+            builder.push_series(
+                &name_buf,
+                base_labels.iter().map(|(k, v)| (*k, v.as_str(fmt_buf))),
+                [Sample::new(ts_ms, count_val)],
+            )?;
+            stats.series += 1;
+
+            // 3. Emit one `<name>{quantile="..."}` series per quantile entry.
+            if num_quantiles == 0 {
+                continue;
+            }
+            let Some((_, q_struct, q_quantile_col, q_value_col)) = quantile_col else {
+                unreachable!("num_quantiles > 0 implies quantile_col is Some");
+            };
+            let existing_quantile_pos = base_labels.binary_search_by_key(&"quantile", |(k, _)| *k);
+
+            for q_idx in q_start..q_end {
+                let (q, raw_val) = if q_struct.is_null(q_idx) {
+                    (0.0, 0.0)
+                } else {
+                    (
+                        q_quantile_col
+                            .filter(|c| c.is_valid(q_idx))
+                            .map_or(0.0, |c| c.value(q_idx)),
+                        q_value_col
+                            .filter(|c| c.is_valid(q_idx))
+                            .map_or(0.0, |c| c.value(q_idx)),
+                    )
+                };
+                let sample_val = if no_recorded_value {
+                    STALE_NAN
+                } else {
+                    raw_val
+                };
+
+                if strip_quantile {
+                    *total_labels = total_labels.saturating_add(base_labels.len());
+                    if *total_labels > self.config.max_total_labels_per_batch {
+                        return Err(IngestError::PayloadTooLarge {
+                            limit: self.config.max_total_labels_per_batch,
+                        });
+                    }
+                    *expanded_label_bytes = expanded_label_bytes
+                        .saturating_add(metric.name.len())
+                        .saturating_add(base_label_bytes);
+                    if *expanded_label_bytes > max_expanded_label_bytes {
+                        return Err(IngestError::PayloadTooLarge {
+                            limit: max_expanded_label_bytes,
+                        });
+                    }
+                    builder.push_series(
+                        metric.name,
+                        base_labels.iter().map(|(k, v)| (*k, v.as_str(fmt_buf))),
+                        [Sample::new(ts_ms, sample_val)],
+                    )?;
+                } else {
+                    quantile_buf.clear();
+                    write_go_quantile_f64(&mut quantile_buf, q);
+                    let q_str = quantile_buf.as_str();
+
+                    let (series_label_count, series_bytes, replace_idx, insert_idx) =
+                        match existing_quantile_pos {
+                            Ok(pos) => {
+                                let old_len = base_labels[pos].1.as_str(fmt_buf).len();
+                                let bytes = metric
+                                    .name
+                                    .len()
+                                    .saturating_add(base_label_bytes.saturating_sub(old_len))
+                                    .saturating_add(q_str.len());
+                                (base_labels.len(), bytes, Some(pos), pos)
+                            }
+                            Err(pos) => {
+                                let bytes = metric
+                                    .name
+                                    .len()
+                                    .saturating_add(base_label_bytes)
+                                    .saturating_add("quantile".len())
+                                    .saturating_add(q_str.len());
+                                (base_labels.len() + 1, bytes, None, pos)
+                            }
+                        };
+
+                    if series_label_count > self.config.max_labels_per_series {
+                        return Err(IngestError::PayloadTooLarge {
+                            limit: self.config.max_labels_per_series,
+                        });
+                    }
+                    *total_labels = total_labels.saturating_add(series_label_count);
+                    if *total_labels > self.config.max_total_labels_per_batch {
+                        return Err(IngestError::PayloadTooLarge {
+                            limit: self.config.max_total_labels_per_batch,
+                        });
+                    }
+                    *expanded_label_bytes = expanded_label_bytes.saturating_add(series_bytes);
+                    if *expanded_label_bytes > max_expanded_label_bytes {
+                        return Err(IngestError::PayloadTooLarge {
+                            limit: max_expanded_label_bytes,
+                        });
+                    }
+
+                    let before = base_labels[..insert_idx]
+                        .iter()
+                        .map(|(k, v)| (*k, v.as_str(fmt_buf)));
+                    let after_start = if replace_idx.is_some() {
+                        insert_idx + 1
+                    } else {
+                        insert_idx
+                    };
+                    let after = base_labels[after_start..]
+                        .iter()
+                        .map(|(k, v)| (*k, v.as_str(fmt_buf)));
+                    builder.push_series(
+                        metric.name,
+                        before
+                            .chain(std::iter::once(("quantile", q_str)))
+                            .chain(after),
+                        [Sample::new(ts_ms, sample_val)],
+                    )?;
+                }
+                stats.series += 1;
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -4435,7 +4927,7 @@ mod tests {
         assert_eq!(stats.skipped_summaries, 0);
         assert_eq!(out.batch.num_rows(), 3);
 
-        // Summary-only batch reports skipped_summaries instead of all-zero stats.
+        // Summary-only batch converts summaries into `_sum` and `_count` with `skipped_summaries == 0`.
         let summaries = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
                 Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
@@ -4450,9 +4942,9 @@ mod tests {
             )
             .with_table(OtapPayloadType::SummaryDataPoints, summaries);
         let (sum_out, sum_stats) = norm.normalize(&summary_only).unwrap();
-        assert_eq!(sum_out.batch.num_rows(), 0);
-        assert_eq!(sum_stats.written_samples, 0);
-        assert_eq!(sum_stats.skipped_summaries, 2);
+        assert_eq!(sum_out.batch.num_rows(), 4);
+        assert_eq!(sum_stats.written_samples, 4);
+        assert_eq!(sum_stats.skipped_summaries, 0);
 
         // Default config preserves `replica` labels, and `NO_RECORDED_VALUE` overrides `99.0`.
         let samples = out.batch.column(5).as_list::<i32>();
@@ -4821,5 +5313,444 @@ mod tests {
             assert_eq!(m.get("res_bin").map(String::as_str), Some("Zm9v"));
             assert!(!m.contains_key("empty_bin"));
         }
+    }
+
+    type QuantileEntry = Option<(Option<f64>, Option<f64>)>;
+
+    fn build_quantile_list(groups: &[Option<&[QuantileEntry]>]) -> arrow_array::ListArray {
+        use arrow_array::builder::{ArrayBuilder, Float64Builder, ListBuilder, StructBuilder};
+
+        let struct_fields = Fields::from(vec![
+            Field::new("quantile", DataType::Float64, true),
+            Field::new("value", DataType::Float64, true),
+        ]);
+        let struct_builder = StructBuilder::new(
+            struct_fields,
+            vec![
+                Box::new(Float64Builder::new()) as Box<dyn ArrayBuilder>,
+                Box::new(Float64Builder::new()) as Box<dyn ArrayBuilder>,
+            ],
+        );
+        let mut list_builder = ListBuilder::new(struct_builder);
+
+        for group in groups {
+            match group {
+                None => list_builder.append_null(),
+                Some(items) => {
+                    let sb = list_builder.values();
+                    for item in *items {
+                        match item {
+                            None => {
+                                sb.field_builder::<Float64Builder>(0).unwrap().append_null();
+                                sb.field_builder::<Float64Builder>(1).unwrap().append_null();
+                                sb.append_null();
+                            }
+                            Some((q, v)) => {
+                                sb.field_builder::<Float64Builder>(0)
+                                    .unwrap()
+                                    .append_option(*q);
+                                sb.field_builder::<Float64Builder>(1)
+                                    .unwrap()
+                                    .append_option(*v);
+                                sb.append(true);
+                            }
+                        }
+                    }
+                    list_builder.append(true);
+                }
+            }
+        }
+        list_builder.finish()
+    }
+
+    #[test]
+    fn converts_mixed_number_and_summary_batches_with_nulls_replicas_and_delta_ignored() {
+        use arrow_array::UInt64Array;
+
+        // Metric 0: cumulative counter (NumberDataPoints).
+        // Metric 1: summary with aggregation_temporality=DELTA (must NOT be skipped; summaries
+        // have no temporality in OTLP / Go Prometheus).
+        let res_fields = Fields::from(vec![
+            Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+        ]);
+        let res_struct = StructArray::new(
+            res_fields.clone(),
+            vec![Arc::new(UInt16Array::from(vec![0u16, 0])) as ArrayRef],
+            None,
+        );
+        let metrics = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("resource", DataType::Struct(res_fields), false),
+                Field::new("name", DataType::Utf8, false),
+                Field::new("aggregation_temporality", DataType::Int32, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16, 1])),
+                Arc::new(res_struct),
+                Arc::new(StringArray::from(vec!["requests_total", "latency_seconds"])),
+                Arc::new(Int32Array::from(vec![Some(2), Some(1)])),
+            ],
+        )
+        .unwrap();
+
+        let number_dp = simple_dp(&[0], &[0], &[1_000_000_000], &[7.0]);
+
+        // Row 0: null count, null sum, null quantile list entry -> 0.0 / 0.0, 0 quantiles.
+        // Row 1: valid count/sum, quantile list with null struct item and null quantile/value -> 0.0 defaults.
+        // Row 2: scrape.rs-style stale marker with null count/sum and NO_RECORDED_VALUE flag.
+        let q_list = build_quantile_list(&[
+            None,
+            Some(&[None, Some((Some(0.5), None)), Some((None, Some(1.5)))]),
+            Some(&[Some((Some(0.99), Some(9.0)))]),
+        ]);
+        let summary_dp = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new(
+                    "time_unix_nano",
+                    DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                    false,
+                ),
+                Field::new("count", DataType::UInt64, true),
+                Field::new("sum", DataType::Float64, true),
+                Field::new("quantile", q_list.data_type().clone(), true),
+                Field::new("flags", DataType::UInt32, false),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32, 1, 2])),
+                Arc::new(UInt16Array::from(vec![1u16, 1, 1])),
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![
+                        2_000_000_000i64,
+                        3_000_000_000,
+                        4_000_000_000,
+                    ])
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(UInt64Array::from(vec![None, Some(5u64), None])),
+                Arc::new(Float64Array::from(vec![None, Some(2.5), None])),
+                Arc::new(q_list),
+                Arc::new(UInt32Array::from(vec![
+                    0u32,
+                    0,
+                    DATA_POINT_FLAG_NO_RECORDED_VALUE,
+                ])),
+            ],
+        )
+        .unwrap();
+
+        // Dict-encoded SummaryDpAttrs with a stripped replica label.
+        let key_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![0u8, 1, 0, 1]),
+            Arc::new(StringArray::from(vec!["replica", "route"])),
+        )
+        .unwrap();
+        let summary_attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", key_dict.data_type().clone(), false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32, 0, 1, 2])),
+                Arc::new(key_dict),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR; 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("r1"),
+                    Some("/a"),
+                    Some("r2"),
+                    Some("/b"),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let ingest = IngestConfig::default()
+            .with_replica_labels(["replica"])
+            .unwrap();
+        let cfg = OtapConfig::default().with_ingest(ingest).unwrap();
+        let otap = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, metrics)
+            .with_table(OtapPayloadType::NumberDataPoints, number_dp)
+            .with_table(OtapPayloadType::SummaryDataPoints, summary_dp)
+            .with_table(OtapPayloadType::SummaryDpAttrs, summary_attrs);
+
+        let (out, stats) = OtapNormalizer::new(cfg).normalize(&otap).unwrap();
+        // 1 number sample + row0 (2) + row1 (2 + 3) + row2 (2 + 1) = 11 samples.
+        assert_eq!(stats.skipped_summaries, 0);
+        assert_eq!(stats.skipped_delta_samples, 0);
+        assert_eq!(stats.written_samples, 11);
+        assert_eq!(stats.series, 11);
+
+        let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
+        let names = out.batch.column(0).as_string_view();
+        let samples = out.batch.column(5).as_list::<i32>();
+        let inner = samples.values().as_struct();
+        let ts = inner.column(0).as_primitive::<TimestampMillisecondType>();
+        let vals = inner.column(1).as_primitive::<Float64Type>();
+        let offsets = samples.value_offsets();
+
+        let mut rows = Vec::new();
+        for (r, &offset) in offsets.iter().enumerate().take(out.batch.num_rows()) {
+            let lbls = decode_labels(&out.batch, &hot_labels, r);
+            assert!(!lbls.contains_key("replica"));
+            let idx = offset as usize;
+            rows.push((
+                names.value(r).to_owned(),
+                lbls,
+                ts.value(idx),
+                vals.value(idx),
+            ));
+        }
+
+        // Row 0 (ts=2000): null count/sum -> 0.0 / 0.0 with route=/a.
+        assert!(rows.iter().any(|(n, l, t, v)| n == "latency_seconds_sum"
+            && l.get("route").map(String::as_str) == Some("/a")
+            && *t == 2000
+            && *v == 0.0));
+        assert!(rows.iter().any(|(n, l, t, v)| n == "latency_seconds_count"
+            && l.get("route").map(String::as_str) == Some("/a")
+            && *t == 2000
+            && *v == 0.0));
+        // Row 1 (ts=3000): null struct item -> quantile="0", val=0.0; (0.5, null) -> val=0.0; (null, 1.5) -> quantile="0", val=1.5.
+        assert!(rows.iter().any(|(n, l, t, v)| n == "latency_seconds"
+            && l.get("quantile").map(String::as_str) == Some("0")
+            && *t == 3000
+            && *v == 0.0));
+        assert!(rows.iter().any(|(n, l, t, v)| n == "latency_seconds"
+            && l.get("quantile").map(String::as_str) == Some("0.5")
+            && *t == 3000
+            && *v == 0.0));
+        assert!(rows.iter().any(|(n, l, t, v)| n == "latency_seconds"
+            && l.get("quantile").map(String::as_str) == Some("0")
+            && *t == 3000
+            && *v == 1.5));
+        // Row 2 (ts=4000): NO_RECORDED_VALUE -> STALE_NAN on _sum, _count, and quantile="0.99".
+        for target_name in [
+            "latency_seconds_sum",
+            "latency_seconds_count",
+            "latency_seconds",
+        ] {
+            assert!(
+                rows.iter().any(|(n, l, t, v)| n == target_name
+                    && l.get("route").map(String::as_str) == Some("/b")
+                    && *t == 4000
+                    && is_stale_nan(*v)),
+                "expected stale sample for {target_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_summary_tables_and_enforces_summary_limits() {
+        use arrow_array::UInt64Array;
+
+        let metrics = simple_metrics(&["rpc_latency"]);
+        let mut norm = OtapNormalizer::default();
+
+        // 1. Missing parent_id column.
+        let no_pid = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "count",
+                DataType::UInt64,
+                false,
+            )])),
+            vec![Arc::new(UInt64Array::from(vec![1u64]))],
+        )
+        .unwrap();
+        let err = norm
+            .normalize(
+                &OtapMetricBatch::default()
+                    .with_table(OtapPayloadType::UnivariateMetrics, metrics.clone())
+                    .with_table(OtapPayloadType::SummaryDataPoints, no_pid),
+            )
+            .unwrap_err();
+        assert!(matches!(err, IngestError::InvalidRequest(_)));
+
+        // 2. Unknown parent_id.
+        let bad_pid = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+            ])),
+            vec![Arc::new(UInt16Array::from(vec![99u16]))],
+        )
+        .unwrap();
+        let err = norm
+            .normalize(
+                &OtapMetricBatch::default()
+                    .with_table(OtapPayloadType::UnivariateMetrics, metrics.clone())
+                    .with_table(OtapPayloadType::SummaryDataPoints, bad_pid),
+            )
+            .unwrap_err();
+        assert!(matches!(err, IngestError::InvalidRequest(_)));
+
+        // 3. SummaryDpAttrs present without SummaryDataPoints.id.
+        let no_id = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+            ])),
+            vec![Arc::new(UInt16Array::from(vec![0u16]))],
+        )
+        .unwrap();
+        let attrs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(StringArray::from(vec!["k"])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR])),
+                Arc::new(StringArray::from(vec![Some("v")])),
+            ],
+        )
+        .unwrap();
+        let err = norm
+            .normalize(
+                &OtapMetricBatch::default()
+                    .with_table(OtapPayloadType::UnivariateMetrics, metrics.clone())
+                    .with_table(OtapPayloadType::SummaryDataPoints, no_id)
+                    .with_table(OtapPayloadType::SummaryDpAttrs, attrs.clone()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, IngestError::InvalidRequest(_)));
+
+        // 4. Duplicate SummaryDataPoints.id.
+        let dup_id = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![5u32, 5])),
+                Arc::new(UInt16Array::from(vec![0u16, 0])),
+            ],
+        )
+        .unwrap();
+        let err = norm
+            .normalize(
+                &OtapMetricBatch::default()
+                    .with_table(OtapPayloadType::UnivariateMetrics, metrics.clone())
+                    .with_table(OtapPayloadType::SummaryDataPoints, dup_id),
+            )
+            .unwrap_err();
+        assert!(matches!(err, IngestError::InvalidRequest(_)));
+
+        // 5. Wrong column types (`count`, `sum`, `flags`, `quantile`).
+        let bad_count = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("count", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(Int64Array::from(vec![1i64])),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            norm.normalize(
+                &OtapMetricBatch::default()
+                    .with_table(OtapPayloadType::UnivariateMetrics, metrics.clone())
+                    .with_table(OtapPayloadType::SummaryDataPoints, bad_count),
+            ),
+            Err(IngestError::InvalidRequest(_))
+        ));
+
+        let bad_quantile = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("quantile", DataType::Float64, false),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(Float64Array::from(vec![0.5])),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            norm.normalize(
+                &OtapMetricBatch::default()
+                    .with_table(OtapPayloadType::UnivariateMetrics, metrics.clone())
+                    .with_table(OtapPayloadType::SummaryDataPoints, bad_quantile),
+            ),
+            Err(IngestError::InvalidRequest(_))
+        ));
+
+        // 6. `max_samples_per_batch` bounds quantile fan-out (`2 + 3 = 5` samples > limit 4).
+        let q_list = build_quantile_list(&[Some(&[
+            Some((Some(0.5), Some(1.0))),
+            Some((Some(0.9), Some(2.0))),
+            Some((Some(0.99), Some(3.0))),
+        ])]);
+        let fanout_dp = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("quantile", q_list.data_type().clone(), false),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(q_list),
+            ],
+        )
+        .unwrap();
+        let fanout_batch = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, metrics.clone())
+            .with_table(OtapPayloadType::SummaryDataPoints, fanout_dp)
+            .with_table(OtapPayloadType::SummaryDpAttrs, attrs);
+        let limited_samples = OtapConfig::default().with_max_samples_per_batch(4).unwrap();
+        assert!(matches!(
+            OtapNormalizer::new(limited_samples).normalize(&fanout_batch),
+            Err(IngestError::PayloadTooLarge { limit: 4 })
+        ));
+
+        // 7. `max_labels_per_series = 1`: base has 1 label (`k=v`), adding `quantile` hits 2 > 1.
+        let limited_labels = OtapConfig::default().with_max_labels_per_series(1).unwrap();
+        assert!(matches!(
+            OtapNormalizer::new(limited_labels).normalize(&fanout_batch),
+            Err(IngestError::PayloadTooLarge { limit: 1 })
+        ));
+
+        // 8. `max_labels_per_series = 1` succeeds when `quantile` overwrites an existing `quantile` attr.
+        let q_attr = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("key", DataType::Utf8, false),
+                Field::new("type", DataType::UInt8, false),
+                Field::new("str", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(StringArray::from(vec!["quantile"])),
+                Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR])),
+                Arc::new(StringArray::from(vec![Some("old")])),
+            ],
+        )
+        .unwrap();
+        let overwrite_batch = fanout_batch
+            .clone()
+            .with_table(OtapPayloadType::SummaryDpAttrs, q_attr);
+        let limited_labels_ok = OtapConfig::default().with_max_labels_per_series(1).unwrap();
+        let (_, stats) = OtapNormalizer::new(limited_labels_ok)
+            .normalize(&overwrite_batch)
+            .unwrap();
+        assert_eq!(stats.written_samples, 5);
+        assert_eq!(stats.skipped_summaries, 0);
+
+        // 9. `max_expanded_label_bytes` enforced across summary series.
+        let limited_bytes = OtapConfig::default()
+            .with_max_expanded_label_bytes(20)
+            .unwrap();
+        assert!(matches!(
+            OtapNormalizer::new(limited_bytes).normalize(&fanout_batch),
+            Err(IngestError::PayloadTooLarge { limit: 20 })
+        ));
     }
 }

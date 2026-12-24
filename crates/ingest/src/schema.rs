@@ -107,7 +107,8 @@ pub struct IngestStats {
     pub series: u64,
     /// Number of native histogram samples skipped (MVP decodes float64 samples).
     pub skipped_histograms: u64,
-    /// Number of summary data points skipped (MVP decodes float64 samples).
+    /// Number of summary data points skipped (`0` for valid OTAP input, which converts summaries
+    /// to quantile, `_sum`, and `_count` series).
     pub skipped_summaries: u64,
     /// Number of exemplars skipped (MVP decodes float64 samples).
     pub skipped_exemplars: u64,
