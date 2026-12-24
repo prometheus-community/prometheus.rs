@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::Schema;
 use prometheus_schema::{
     FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_FILE_META, META_HOT_LABELS, META_LAYOUT,
     META_SCHEMA_VERSION, PromBatch, SCHEMA_VERSION, validate_schema,
@@ -31,7 +31,8 @@ use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::file::{VortexWriteOptions, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::session::VortexSession;
 
-use crate::meta::{encode_file_meta, file_meta_from_batch};
+use crate::merge::{BufferInput, collect_unique_parent_ids};
+use crate::meta::{encode_file_meta, encode_validated_file_meta, file_meta_from_batch};
 use crate::{
     CompressionPreset, Error, Result, open_vortex_buffer, read_all_batches,
     validate_matching_schema,
@@ -41,13 +42,11 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn build_write_options(
     session: &VortexSession,
-    batch: &RecordBatch,
     schema: &Schema,
-    meta: &FileMeta,
+    file_meta_bytes: ByteBuffer,
     preset: CompressionPreset,
 ) -> Result<VortexWriteOptions> {
     let hot_labels = validate_schema(schema)?;
-    let file_meta_bytes = encode_file_meta(meta, batch, schema, &hot_labels)?;
 
     let mut opts = session.write_options();
     if preset == CompressionPreset::Compact {
@@ -86,13 +85,13 @@ fn build_write_options(
         .with_metadata_segment(META_FILE_META, file_meta_bytes))
 }
 
-async fn write_batch_bytes_with_meta(
+async fn write_batch_bytes_with_encoded_meta(
     session: &VortexSession,
     batch: &RecordBatch,
-    meta: &FileMeta,
+    file_meta_bytes: ByteBuffer,
     preset: CompressionPreset,
 ) -> Result<ByteBuffer> {
-    let opts = build_write_options(session, batch, batch.schema().as_ref(), meta, preset)?;
+    let opts = build_write_options(session, batch.schema().as_ref(), file_meta_bytes, preset)?;
     let arr: VxArrayRef = session
         .arrow()
         .from_arrow_record_batch(batch.clone(), batch.schema().as_ref())?;
@@ -110,17 +109,20 @@ pub async fn write_batch_bytes(
     preset: CompressionPreset,
 ) -> Result<ByteBuffer> {
     let meta = file_meta_from_batch(batch)?;
-    write_batch_bytes_with_meta(session, batch, &meta, preset).await
+    let file_meta_bytes = encode_validated_file_meta(&meta)?;
+    write_batch_bytes_with_encoded_meta(session, batch, file_meta_bytes, preset).await
 }
 
-/// Encodes a [`PromBatch`] into `.vortex` bytes, storing its [`FileMeta`] in the file footer and
-/// returning the finalized [`FileMeta`] with `size_bytes` populated.
+/// Encodes a [`PromBatch`] into `.vortex` bytes, validating and storing its [`FileMeta`] in the
+/// file footer and returning the finalized [`FileMeta`] with `size_bytes` populated.
 pub async fn write_vortex_bytes(
     session: &VortexSession,
     built: &PromBatch,
     preset: CompressionPreset,
 ) -> Result<(ByteBuffer, FileMeta)> {
-    let bytes = write_batch_bytes_with_meta(session, &built.batch, &built.meta, preset).await?;
+    let file_meta_bytes = encode_file_meta(&built.meta, &built.batch)?;
+    let bytes =
+        write_batch_bytes_with_encoded_meta(session, &built.batch, file_meta_bytes, preset).await?;
     let mut meta = built.meta.clone();
     meta.size_bytes = bytes.len() as u64;
     Ok((bytes, meta))
@@ -171,11 +173,11 @@ pub async fn write_vortex_file(
         .into());
     }
 
+    let file_meta_bytes = encode_file_meta(&built.meta, &built.batch)?;
     let opts = build_write_options(
         session,
-        &built.batch,
         built.batch.schema().as_ref(),
-        &built.meta,
+        file_meta_bytes,
         preset,
     )?;
     let arr: VxArrayRef = session
@@ -247,8 +249,9 @@ async fn create_temp_sibling(path: &Path) -> std::io::Result<(std::fs::File, Tem
     .map_err(std::io::Error::other)?
 }
 
-/// Concatenates multiple `.vortex` buffers sharing the exact same fixed `hot_variant` Arrow schema
-/// into one combined `.vortex` buffer without schema unification or Variant re-shredding.
+/// Concatenates multiple named `.vortex` buffers sharing the exact same fixed `hot_variant` Arrow
+/// schema into one combined `.vortex` buffer without schema unification or Variant re-shredding,
+/// recording each shard's [`BufferInput::id`] in [`FileMeta::parents`].
 ///
 /// This function does not sort-merge or deduplicate rows; callers must pass `shards` in
 /// non-overlapping canonical sort-key order `(__name__ ASC, [hot_labels ASC], series_id ASC,
@@ -256,7 +259,7 @@ async fn create_temp_sibling(path: &Path) -> std::io::Result<(std::fs::File, Tem
 /// bytes and the total number of merged chunk rows.
 pub async fn merge_disjoint(
     session: &VortexSession,
-    shards: &[(ByteBuffer, SchemaRef)],
+    shards: &[BufferInput],
     preset: CompressionPreset,
 ) -> Result<(ByteBuffer, usize)> {
     if shards.is_empty() {
@@ -265,27 +268,32 @@ pub async fn merge_disjoint(
         ));
     }
 
-    let target_schema = &shards[0].1;
+    let parents = collect_unique_parent_ids(shards.iter().map(|s| s.id.as_str()))?;
+    let target_schema = &shards[0].schema;
     let target_hot = validate_schema(target_schema.as_ref())?;
 
     let mut all_batches = Vec::with_capacity(shards.len());
-    for (idx, (bytes, schema)) in shards.iter().enumerate() {
+    for (idx, shard) in shards.iter().enumerate() {
         if idx > 0 {
             validate_matching_schema(
                 target_schema.as_ref(),
                 &target_hot,
-                schema.as_ref(),
+                shard.schema.as_ref(),
                 "shard",
                 idx,
             )?;
         }
-        let file = open_vortex_buffer(session, bytes.clone())?;
-        all_batches.extend(read_all_batches(&file, schema).await?);
+        let file = open_vortex_buffer(session, shard.bytes.clone())?;
+        all_batches.extend(read_all_batches(&file, shard.schema.as_ref()).await?);
     }
 
     let merged = arrow_select::concat::concat_batches(target_schema, &all_batches)?;
     let num_rows = merged.num_rows();
-    let out = write_batch_bytes(session, &merged, preset).await?;
+    let mut meta = file_meta_from_batch(&merged)?;
+    meta.parents = parents;
+    let file_meta_bytes = encode_validated_file_meta(&meta)?;
+    let out =
+        write_batch_bytes_with_encoded_meta(session, &merged, file_meta_bytes, preset).await?;
     Ok((out, num_rows))
 }
 

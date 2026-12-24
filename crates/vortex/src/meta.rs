@@ -16,9 +16,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::TimestampMillisecondType;
+use arrow_array::types::{Float64Type, TimestampMillisecondType};
 use arrow_array::{Array, RecordBatch};
-use arrow_schema::Schema;
 use prometheus_schema::{
     COL_LABELS, COL_MAX_TS, COL_MIN_TS, COL_NAME, COL_SAMPLES, ColumnBounds, Error as SchemaError,
     FileMeta, LAYOUT_CHUNK_HOT_VARIANT_V1, META_FILE_META, META_HOT_LABELS, META_LAYOUT,
@@ -32,6 +31,11 @@ use crate::Result;
 
 /// Version of the JSON payload stored in the [`META_FILE_META`] Vortex footer segment.
 pub(crate) const FILE_META_FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, Deserialize)]
+struct FooterFileMetaVersion {
+    version: u32,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,11 +90,18 @@ pub(crate) fn validate_file_meta_invariants(meta: &FileMeta) -> Result<()> {
         }
     }
 
+    let mut seen_parents = HashSet::with_capacity(meta.parents.len());
     for parent in &meta.parents {
         if parent.is_empty() {
             return Err(SchemaError::InvalidSchema(
                 "FileMeta `parents` entries must not be empty".to_owned(),
             )
+            .into());
+        }
+        if !seen_parents.insert(parent.as_str()) {
+            return Err(SchemaError::InvalidSchema(format!(
+                "FileMeta `parents` contains duplicate entry `{parent}`"
+            ))
             .into());
         }
     }
@@ -164,81 +175,20 @@ pub(crate) fn validate_file_meta_invariants(meta: &FileMeta) -> Result<()> {
     Ok(())
 }
 
-/// Validates `meta` against `batch` and `schema`, then encodes it as a JSON footer segment
-/// (omitting `size_bytes`, which is derived from file size when reading).
-pub(crate) fn encode_file_meta(
-    meta: &FileMeta,
-    batch: &RecordBatch,
-    schema: &Schema,
-    hot_labels: &[String],
-) -> Result<ByteBuffer> {
+/// Validates `meta` against every batch-derived field of `batch` (including `min_ts`, `max_ts`,
+/// `row_count`, `sample_count`, `metric_names`, `hot_label_bounds`, `schema_version`, `layout`,
+/// and `hot_labels`), then encodes it as a JSON footer segment omitting `size_bytes`.
+pub(crate) fn encode_file_meta(meta: &FileMeta, batch: &RecordBatch) -> Result<ByteBuffer> {
     validate_file_meta_invariants(meta)?;
+    let derived = file_meta_from_batch(batch)?;
+    check_matches_derived(meta, &derived)?;
+    encode_validated_file_meta(meta)
+}
 
-    let actual_rows = batch.num_rows() as u64;
-    if meta.row_count != actual_rows {
-        return Err(SchemaError::InvalidData(format!(
-            "FileMeta `row_count` ({}) does not match batch row count ({actual_rows})",
-            meta.row_count
-        ))
-        .into());
-    }
-
-    let samples = batch
-        .column_by_name(COL_SAMPLES)
-        .ok_or_else(|| SchemaError::InvalidSchema(format!("missing `{COL_SAMPLES}` column")))?
-        .as_list_opt::<i32>()
-        .ok_or_else(|| {
-            SchemaError::InvalidSchema(format!("`{COL_SAMPLES}` must be a List<i32>"))
-        })?;
-    let offsets = samples.value_offsets();
-    let actual_samples = if batch.num_rows() == 0 {
-        0u64
-    } else {
-        u64::try_from(offsets[batch.num_rows()] - offsets[0]).map_err(|_| {
-            SchemaError::InvalidData(format!("negative `{COL_SAMPLES}` list offset span"))
-        })?
-    };
-    if meta.sample_count != actual_samples {
-        return Err(SchemaError::InvalidData(format!(
-            "FileMeta `sample_count` ({}) does not match batch sample count ({actual_samples})",
-            meta.sample_count
-        ))
-        .into());
-    }
-
-    let expected_version = schema
-        .metadata()
-        .get(META_SCHEMA_VERSION)
-        .map(String::as_str)
-        .unwrap_or(SCHEMA_VERSION);
-    if meta.schema_version != expected_version {
-        return Err(SchemaError::InvalidSchema(format!(
-            "FileMeta `schema_version` (`{}`) does not match schema (`{expected_version}`)",
-            meta.schema_version
-        ))
-        .into());
-    }
-
-    let expected_layout = schema
-        .metadata()
-        .get(META_LAYOUT)
-        .map(String::as_str)
-        .unwrap_or(LAYOUT_CHUNK_HOT_VARIANT_V1);
-    if meta.layout != expected_layout {
-        return Err(SchemaError::InvalidSchema(format!(
-            "FileMeta `layout` (`{}`) does not match schema (`{expected_layout}`)",
-            meta.layout
-        ))
-        .into());
-    }
-
-    if meta.hot_labels != hot_labels {
-        return Err(SchemaError::InvalidSchema(format!(
-            "FileMeta `hot_labels` ({:?}) does not match schema ({hot_labels:?})",
-            meta.hot_labels
-        ))
-        .into());
-    }
+/// Validates structural invariants of `meta` (already freshly derived from a batch) and encodes it
+/// as a JSON footer segment omitting `size_bytes`.
+pub(crate) fn encode_validated_file_meta(meta: &FileMeta) -> Result<ByteBuffer> {
+    validate_file_meta_invariants(meta)?;
 
     let dto = FooterFileMeta {
         version: FILE_META_FORMAT_VERSION,
@@ -272,6 +222,64 @@ pub(crate) fn encode_file_meta(
     Ok(ByteBuffer::copy_from(json))
 }
 
+fn check_matches_derived(meta: &FileMeta, derived: &FileMeta) -> Result<()> {
+    if meta.row_count != derived.row_count {
+        return Err(SchemaError::InvalidData(format!(
+            "FileMeta `row_count` ({}) does not match batch row count ({})",
+            meta.row_count, derived.row_count
+        ))
+        .into());
+    }
+    if meta.sample_count != derived.sample_count {
+        return Err(SchemaError::InvalidData(format!(
+            "FileMeta `sample_count` ({}) does not match batch sample count ({})",
+            meta.sample_count, derived.sample_count
+        ))
+        .into());
+    }
+    if meta.min_ts != derived.min_ts || meta.max_ts != derived.max_ts {
+        return Err(SchemaError::InvalidData(format!(
+            "FileMeta time range [{}, {}] does not match batch time range [{}, {}]",
+            meta.min_ts, meta.max_ts, derived.min_ts, derived.max_ts
+        ))
+        .into());
+    }
+    if meta.metric_names != derived.metric_names {
+        return Err(SchemaError::InvalidData(
+            "FileMeta `metric_names` does not match batch".to_owned(),
+        )
+        .into());
+    }
+    if meta.hot_label_bounds != derived.hot_label_bounds {
+        return Err(SchemaError::InvalidData(
+            "FileMeta `hot_label_bounds` does not match batch".to_owned(),
+        )
+        .into());
+    }
+    if meta.schema_version != derived.schema_version {
+        return Err(SchemaError::InvalidSchema(format!(
+            "FileMeta `schema_version` (`{}`) does not match schema (`{}`)",
+            meta.schema_version, derived.schema_version
+        ))
+        .into());
+    }
+    if meta.layout != derived.layout {
+        return Err(SchemaError::InvalidSchema(format!(
+            "FileMeta `layout` (`{}`) does not match schema (`{}`)",
+            meta.layout, derived.layout
+        ))
+        .into());
+    }
+    if meta.hot_labels != derived.hot_labels {
+        return Err(SchemaError::InvalidSchema(format!(
+            "FileMeta `hot_labels` ({:?}) does not match schema ({:?})",
+            meta.hot_labels, derived.hot_labels
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Decodes and validates [`FileMeta`] from the [`META_FILE_META`] footer segment of `file` without
 /// scanning data blocks, setting `size_bytes` from the caller-provided file length.
 pub(crate) fn decode_file_meta(file: &VortexFile, size_bytes: u64) -> Result<FileMeta> {
@@ -281,17 +289,22 @@ pub(crate) fn decode_file_meta(file: &VortexFile, size_bytes: u64) -> Result<Fil
         ))
     })?;
 
-    let dto: FooterFileMeta = serde_json::from_slice(raw.as_slice()).map_err(|err| {
+    // Check format version before strict `deny_unknown_fields` deserialization so future format
+    // versions report a clear unsupported-version error even if they add or remove fields.
+    let header: FooterFileMetaVersion = serde_json::from_slice(raw.as_slice()).map_err(|err| {
         SchemaError::InvalidSchema(format!("invalid `{META_FILE_META}` footer metadata: {err}"))
     })?;
-
-    if dto.version != FILE_META_FORMAT_VERSION {
+    if header.version != FILE_META_FORMAT_VERSION {
         return Err(SchemaError::InvalidSchema(format!(
             "unsupported `{META_FILE_META}` format version {}, expected {FILE_META_FORMAT_VERSION}",
-            dto.version
+            header.version
         ))
         .into());
     }
+
+    let dto: FooterFileMeta = serde_json::from_slice(raw.as_slice()).map_err(|err| {
+        SchemaError::InvalidSchema(format!("invalid `{META_FILE_META}` footer metadata: {err}"))
+    })?;
 
     if dto.row_count != file.row_count() {
         return Err(SchemaError::InvalidSchema(format!(
@@ -419,14 +432,42 @@ pub(crate) fn file_meta_from_batch(batch: &RecordBatch) -> Result<FileMeta> {
         )
         .into());
     }
+    let sample_struct = samples
+        .values()
+        .as_struct_opt()
+        .ok_or_else(|| SchemaError::InvalidSchema("`samples.item` must be Struct".to_owned()))?;
+    let sample_ts = sample_struct
+        .column_by_name("timestamp")
+        .ok_or_else(|| SchemaError::InvalidSchema("`samples.item` missing `timestamp`".to_owned()))?
+        .as_primitive_opt::<TimestampMillisecondType>()
+        .ok_or_else(|| {
+            SchemaError::InvalidSchema("`samples.item.timestamp` must be Timestamp(ms)".to_owned())
+        })?;
+    let sample_vals = sample_struct
+        .column_by_name("value")
+        .ok_or_else(|| SchemaError::InvalidSchema("`samples.item` missing `value`".to_owned()))?
+        .as_primitive_opt::<Float64Type>()
+        .ok_or_else(|| {
+            SchemaError::InvalidSchema("`samples.item.value` must be Float64".to_owned())
+        })?;
+    if sample_struct.null_count() > 0 || sample_ts.null_count() > 0 || sample_vals.null_count() > 0
+    {
+        return Err(SchemaError::InvalidData(
+            "batch contains null sample structs or fields".to_owned(),
+        )
+        .into());
+    }
     let offsets = samples.value_offsets();
+    let sample_ts_values = sample_ts.values().as_ref();
 
     let mut file_min_ts = i64::MAX;
     let mut file_max_ts = i64::MIN;
     let mut metric_names: Vec<&str> = Vec::new();
     let mut names_sorted = true;
     for r in 0..rows {
-        if offsets[r + 1] <= offsets[r] {
+        let start = offsets[r];
+        let end = offsets[r + 1];
+        if start < 0 || end <= start {
             return Err(SchemaError::InvalidData(format!(
                 "batch row {r} has empty `samples` list"
             ))
@@ -437,6 +478,14 @@ pub(crate) fn file_meta_from_batch(batch: &RecordBatch) -> Result<FileMeta> {
         if rmin > rmax {
             return Err(SchemaError::InvalidData(format!(
                 "batch row {r} has min_ts ({rmin}) > max_ts ({rmax})"
+            ))
+            .into());
+        }
+        let first_ts = sample_ts_values[start as usize];
+        let last_ts = sample_ts_values[(end - 1) as usize];
+        if rmin != first_ts || rmax != last_ts {
+            return Err(SchemaError::InvalidData(format!(
+                "batch row {r} min_ts/max_ts [{rmin}, {rmax}] does not match sample endpoints [{first_ts}, {last_ts}]"
             ))
             .into());
         }
@@ -476,50 +525,77 @@ pub(crate) fn file_meta_from_batch(batch: &RecordBatch) -> Result<FileMeta> {
             ))
             .into());
         }
-        if let Some(typed_col) = labels_struct.column_by_name("typed_value") {
-            let typed_struct = typed_col.as_struct_opt().ok_or_else(|| {
+        let typed_struct = labels_struct
+            .column_by_name("typed_value")
+            .ok_or_else(|| {
+                SchemaError::InvalidSchema(
+                    "`labels` missing shredded `typed_value` struct".to_owned(),
+                )
+            })?
+            .as_struct_opt()
+            .ok_or_else(|| {
                 SchemaError::InvalidSchema("`labels.typed_value` must be Struct".to_owned())
             })?;
-            for label in &hot_labels {
-                let hot_struct = typed_struct
-                    .column_by_name(label)
-                    .ok_or_else(|| {
-                        SchemaError::InvalidSchema(format!(
-                            "`labels.typed_value` missing hot label `{label}`"
-                        ))
-                    })?
-                    .as_struct_opt()
-                    .ok_or_else(|| {
-                        SchemaError::InvalidSchema(format!("hot label `{label}` must be Struct"))
-                    })?;
-                let sv = hot_struct
-                    .column_by_name("typed_value")
-                    .ok_or_else(|| {
-                        SchemaError::InvalidSchema(format!(
-                            "hot label `{label}` missing `typed_value`"
-                        ))
-                    })?
-                    .as_string_view_opt()
-                    .ok_or_else(|| {
-                        SchemaError::InvalidSchema(format!(
-                            "hot label `{label}` `typed_value` must be Utf8View"
-                        ))
-                    })?;
-                let mut bounds: Option<ColumnBounds> = None;
-                for r in 0..rows {
-                    if !typed_struct.is_null(r) && !hot_struct.is_null(r) && !sv.is_null(r) {
-                        let v = sv.value(r);
-                        if !v.is_empty() {
-                            match &mut bounds {
-                                Some(b) => b.observe(v),
-                                None => bounds = Some(ColumnBounds::single(v)),
-                            }
+        // Fail closed on null `typed_value`, null hot-label structs, or binary fallback values
+        // (matching `BatchView::try_new` in `merge.rs`) so pruning bounds never drop unshredded
+        // hot-label values.
+        if typed_struct.null_count() > 0 {
+            return Err(SchemaError::InvalidData(
+                "`labels.typed_value` contains null rows".to_owned(),
+            )
+            .into());
+        }
+        for label in &hot_labels {
+            let hot_struct = typed_struct
+                .column_by_name(label)
+                .ok_or_else(|| {
+                    SchemaError::InvalidSchema(format!(
+                        "`labels.typed_value` missing hot label `{label}`"
+                    ))
+                })?
+                .as_struct_opt()
+                .ok_or_else(|| {
+                    SchemaError::InvalidSchema(format!("hot label `{label}` must be Struct"))
+                })?;
+            if hot_struct.null_count() > 0 {
+                return Err(SchemaError::InvalidData(format!(
+                    "hot label `{label}` struct contains null rows"
+                ))
+                .into());
+            }
+            if let Some(fallback) = hot_struct.column_by_name("value")
+                && fallback.null_count() != fallback.len()
+            {
+                return Err(SchemaError::InvalidData(format!(
+                    "hot label `{label}` has non-null binary fallback value"
+                ))
+                .into());
+            }
+            let sv = hot_struct
+                .column_by_name("typed_value")
+                .ok_or_else(|| {
+                    SchemaError::InvalidSchema(format!("hot label `{label}` missing `typed_value`"))
+                })?
+                .as_string_view_opt()
+                .ok_or_else(|| {
+                    SchemaError::InvalidSchema(format!(
+                        "hot label `{label}` `typed_value` must be Utf8View"
+                    ))
+                })?;
+            let mut bounds: Option<ColumnBounds> = None;
+            for r in 0..rows {
+                if !sv.is_null(r) {
+                    let v = sv.value(r);
+                    if !v.is_empty() {
+                        match &mut bounds {
+                            Some(b) => b.observe(v),
+                            None => bounds = Some(ColumnBounds::single(v)),
                         }
                     }
                 }
-                if let Some(b) = bounds {
-                    hot_label_bounds.insert(label.clone(), b);
-                }
+            }
+            if let Some(b) = bounds {
+                hot_label_bounds.insert(label.clone(), b);
             }
         }
     }
@@ -584,19 +660,31 @@ mod tests {
     #[test]
     fn encode_rejects_inconsistent_or_invalid_file_meta() {
         let built = sample_built();
-        let schema = built.batch.schema();
-        let hot = vec!["cluster".to_owned(), "job".to_owned()];
 
         // Baseline valid metadata encodes cleanly.
-        encode_file_meta(&built.meta, &built.batch, schema.as_ref(), &hot).unwrap();
+        encode_file_meta(&built.meta, &built.batch).unwrap();
 
         type Mutate = fn(&mut FileMeta);
-        let cases: [(&str, Mutate); 12] = [
+        let cases: [(&str, Mutate); 17] = [
             ("row_count mismatch", |m| {
                 m.row_count = 2;
                 m.sample_count = 2;
             }),
             ("sample_count mismatch", |m| m.sample_count = 3),
+            ("stale min_ts/max_ts", |m| {
+                m.min_ts = 5;
+                m.max_ts = 6;
+            }),
+            ("stale metric_names", |m| {
+                m.metric_names = vec!["other".to_owned()];
+            }),
+            ("stale empty hot_label_bounds", |m| {
+                m.hot_label_bounds.clear();
+            }),
+            ("stale wrong hot_label_bounds", |m| {
+                m.hot_label_bounds
+                    .insert("job".to_owned(), ColumnBounds::single("worker"));
+            }),
             ("schema_version mismatch", |m| {
                 m.schema_version = "2".to_owned();
             }),
@@ -606,6 +694,9 @@ mod tests {
             }),
             ("empty parent entry", |m| {
                 m.parents = vec!["a.vortex".to_owned(), String::new()];
+            }),
+            ("duplicate parent entry", |m| {
+                m.parents = vec!["a.vortex".to_owned(), "a.vortex".to_owned()];
             }),
             ("min_ts > max_ts", |m| m.min_ts = m.max_ts + 1),
             ("unsorted metric_names", |m| {
@@ -635,7 +726,7 @@ mod tests {
         for (label, mutate) in cases {
             let mut bad = built.meta.clone();
             mutate(&mut bad);
-            let err = encode_file_meta(&bad, &built.batch, schema.as_ref(), &hot)
+            let err = encode_file_meta(&bad, &built.batch)
                 .expect_err(&format!("expected error for case: {label}"));
             assert!(
                 matches!(err, Error::Schema(_)),
@@ -644,16 +735,146 @@ mod tests {
         }
     }
 
+    #[test]
+    fn file_meta_from_batch_rejects_unshredded_fallback_and_null_hot_structs() {
+        use std::sync::Arc;
+
+        use arrow_array::{ArrayRef, BinaryViewArray, StringViewArray, StructArray};
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::DataType;
+
+        let built = sample_built();
+        let schema = built.batch.schema();
+        let labels_idx = schema.index_of(COL_LABELS).unwrap();
+        let labels = built.batch.column(labels_idx).as_struct();
+        let DataType::Struct(label_fields) = schema.field(labels_idx).data_type() else {
+            panic!("labels must be Struct");
+        };
+        let typed_idx = label_fields.find("typed_value").unwrap().0;
+        let typed = labels.column(typed_idx).as_struct();
+        let DataType::Struct(typed_fields) = label_fields[typed_idx].data_type() else {
+            panic!("typed_value must be Struct");
+        };
+        let job_idx = typed_fields.find("job").unwrap().0;
+        let job = typed.column(job_idx).as_struct();
+        let DataType::Struct(job_fields) = typed_fields[job_idx].data_type() else {
+            panic!("job must be Struct");
+        };
+
+        let rebuild_with_typed = |new_typed: ArrayRef| {
+            let mut label_cols: Vec<ArrayRef> = labels.columns().to_vec();
+            label_cols[typed_idx] = new_typed;
+            let new_labels = StructArray::try_new(label_fields.clone(), label_cols, None).unwrap();
+            let mut cols: Vec<ArrayRef> = built.batch.columns().to_vec();
+            cols[labels_idx] = Arc::new(new_labels);
+            RecordBatch::try_new(Arc::clone(&schema), cols).unwrap()
+        };
+
+        // 1. Non-null binary Variant fallback `job.value` with null `job.typed_value`.
+        let mut job_cols: Vec<ArrayRef> = job.columns().to_vec();
+        let val_idx = job_fields.find("value").unwrap().0;
+        let tv_idx = job_fields.find("typed_value").unwrap().0;
+        job_cols[val_idx] = Arc::new(BinaryViewArray::from(vec![Some(b"api".as_slice())]));
+        job_cols[tv_idx] = Arc::new(StringViewArray::from(vec![None::<&str>]));
+        let mut typed_cols: Vec<ArrayRef> = typed.columns().to_vec();
+        typed_cols[job_idx] =
+            Arc::new(StructArray::try_new(job_fields.clone(), job_cols, None).unwrap());
+        let fallback_batch = rebuild_with_typed(Arc::new(
+            StructArray::try_new(typed_fields.clone(), typed_cols, None).unwrap(),
+        ));
+        let err = file_meta_from_batch(&fallback_batch).unwrap_err();
+        assert!(
+            matches!(err, Error::Schema(SchemaError::InvalidData(ref m)) if m.contains("fallback")),
+            "expected fallback error, got {err:?}"
+        );
+
+        // 2. Null `labels.typed_value` row.
+        let null_typed = StructArray::try_new(
+            typed_fields.clone(),
+            typed.columns().to_vec(),
+            Some(NullBuffer::new_null(1)),
+        )
+        .unwrap();
+        let null_typed_batch = rebuild_with_typed(Arc::new(null_typed));
+        let err = file_meta_from_batch(&null_typed_batch).unwrap_err();
+        assert!(
+            matches!(err, Error::Schema(SchemaError::InvalidData(ref m)) if m.contains("typed_value")),
+            "expected null typed_value error, got {err:?}"
+        );
+
+        // 3. Null per-hot-label struct row (schema marks `job` nullable so Arrow allows it).
+        let nullable_typed_fields: arrow_schema::Fields = typed_fields
+            .iter()
+            .map(|f| {
+                if f.name() == "job" {
+                    Arc::new(f.as_ref().clone().with_nullable(true))
+                } else {
+                    Arc::clone(f)
+                }
+            })
+            .collect();
+        let mut typed_cols2: Vec<ArrayRef> = typed.columns().to_vec();
+        typed_cols2[job_idx] = Arc::new(
+            StructArray::try_new(
+                job_fields.clone(),
+                job.columns().to_vec(),
+                Some(NullBuffer::new_null(1)),
+            )
+            .unwrap(),
+        );
+        let null_job_typed =
+            StructArray::try_new(nullable_typed_fields.clone(), typed_cols2, None).unwrap();
+        let nullable_label_fields: arrow_schema::Fields = label_fields
+            .iter()
+            .map(|f| {
+                if f.name() == "typed_value" {
+                    Arc::new(
+                        f.as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(nullable_typed_fields.clone())),
+                    )
+                } else {
+                    Arc::clone(f)
+                }
+            })
+            .collect();
+        let mut label_cols2: Vec<ArrayRef> = labels.columns().to_vec();
+        label_cols2[typed_idx] = Arc::new(null_job_typed);
+        let new_labels2 =
+            StructArray::try_new(nullable_label_fields.clone(), label_cols2, None).unwrap();
+        let nullable_schema_fields: arrow_schema::Fields = schema
+            .fields()
+            .iter()
+            .map(|f| {
+                if f.name() == COL_LABELS {
+                    Arc::new(
+                        f.as_ref()
+                            .clone()
+                            .with_data_type(DataType::Struct(nullable_label_fields.clone())),
+                    )
+                } else {
+                    Arc::clone(f)
+                }
+            })
+            .collect();
+        let nullable_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+            nullable_schema_fields,
+            schema.metadata().clone(),
+        ));
+        let mut cols2: Vec<ArrayRef> = built.batch.columns().to_vec();
+        cols2[labels_idx] = Arc::new(new_labels2);
+        let null_job_batch = RecordBatch::try_new(nullable_schema, cols2).unwrap();
+        let err = file_meta_from_batch(&null_job_batch).unwrap_err();
+        assert!(
+            matches!(err, Error::Schema(SchemaError::InvalidData(ref m)) if m.contains("null")),
+            "expected null hot struct error, got {err:?}"
+        );
+    }
+
     #[tokio::test]
     async fn decode_rejects_missing_corrupt_or_inconsistent_footer_metadata() {
         let built = sample_built();
-        let valid_json = encode_file_meta(
-            &built.meta,
-            &built.batch,
-            built.batch.schema().as_ref(),
-            &built.meta.hot_labels,
-        )
-        .unwrap();
+        let valid_json = encode_file_meta(&built.meta, &built.batch).unwrap();
         let valid_str = std::str::from_utf8(valid_json.as_slice()).unwrap();
 
         // 1. Missing prom.file_meta segment.
@@ -670,14 +891,15 @@ mod tests {
             Err(Error::Schema(_))
         ));
 
-        // 3. Unsupported format version.
-        let bad_ver = valid_str.replacen("\"version\":1", "\"version\":2", 1);
-        let file =
-            write_raw_with_segments(&built.batch, &[(META_FILE_META, bad_ver.as_bytes())]).await;
-        assert!(matches!(
-            decode_file_meta(&file, 100),
-            Err(Error::Schema(_))
-        ));
+        // 3. Unsupported format version (including a future payload with different fields)
+        //    must report unsupported version rather than unknown/missing field.
+        let future_v2 = br#"{"version":2,"future_field":true}"#;
+        let file = write_raw_with_segments(&built.batch, &[(META_FILE_META, future_v2)]).await;
+        let err = decode_file_meta(&file, 100).unwrap_err();
+        assert!(
+            matches!(err, Error::Schema(SchemaError::InvalidSchema(ref m)) if m.contains("unsupported") && m.contains("version 2")),
+            "expected unsupported format version 2 error, got {err:?}"
+        );
 
         // 4. Unknown field (`deny_unknown_fields`).
         let unknown = valid_str.replacen("\"version\":1", "\"version\":1,\"extra\":true", 1);
@@ -692,6 +914,20 @@ mod tests {
         let no_parents = valid_str.replacen(",\"parents\":[]", "", 1);
         let file =
             write_raw_with_segments(&built.batch, &[(META_FILE_META, no_parents.as_bytes())]).await;
+        assert!(matches!(
+            decode_file_meta(&file, 100),
+            Err(Error::Schema(_))
+        ));
+
+        // 5b. Duplicate `parents` entries rejected on decode.
+        let dup_parents = valid_str.replacen(
+            "\"parents\":[]",
+            "\"parents\":[\"a.vortex\",\"a.vortex\"]",
+            1,
+        );
+        let file =
+            write_raw_with_segments(&built.batch, &[(META_FILE_META, dup_parents.as_bytes())])
+                .await;
         assert!(matches!(
             decode_file_meta(&file, 100),
             Err(Error::Schema(_))
@@ -730,13 +966,7 @@ mod tests {
         let empty = ChunkBatchBuilder::new(SchemaConfig::default())
             .finish()
             .unwrap();
-        let empty_json = encode_file_meta(
-            &empty.meta,
-            &empty.batch,
-            empty.batch.schema().as_ref(),
-            &empty.meta.hot_labels,
-        )
-        .unwrap();
+        let empty_json = encode_file_meta(&empty.meta, &empty.batch).unwrap();
         let bad_empty = std::str::from_utf8(empty_json.as_slice())
             .unwrap()
             .replacen("\"min_ts\":0", "\"min_ts\":10", 1);

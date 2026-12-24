@@ -21,11 +21,10 @@
 use std::hint::black_box;
 
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
 use benchfmt::{CountingAlloc, Suite};
 use prometheus_schema::{ChunkBatchBuilder, STALE_NAN, Sample, SchemaConfig};
 use prometheus_vortex::{
-    ByteBuffer, CompressionPreset, default_session, merge_overlapping_batches,
+    BufferInput, CompressionPreset, default_session, merge_overlapping_batches,
     merge_overlapping_buffers, write_batch_bytes,
 };
 
@@ -197,15 +196,19 @@ fn encode_vortex_buffers(
     rt: &tokio::runtime::Runtime,
     batches: &[RecordBatch],
     preset: CompressionPreset,
-) -> Vec<(ByteBuffer, SchemaRef)> {
+) -> Vec<BufferInput> {
     let session = default_session();
     rt.block_on(async {
         let mut out = Vec::with_capacity(batches.len());
-        for batch in batches {
+        for (idx, batch) in batches.iter().enumerate() {
             let buf = write_batch_bytes(&session, batch, preset)
                 .await
                 .expect("encode vortex fixture");
-            out.push((buf, batch.schema()));
+            out.push(BufferInput::new(
+                format!("part_{idx}.vortex"),
+                buf,
+                batch.schema(),
+            ));
         }
         out
     })

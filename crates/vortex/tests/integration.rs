@@ -30,7 +30,7 @@ use prometheus_schema::{
     hot_variant_schema, is_stale_nan, validate_schema,
 };
 use prometheus_vortex::{
-    ByteBuffer, CompressionPreset, Error, VortexFile, default_session, merge_disjoint,
+    BufferInput, ByteBuffer, CompressionPreset, Error, VortexFile, default_session, merge_disjoint,
     open_vortex_buffer, open_vortex_file, read_all_batches, read_file_meta,
     read_file_meta_from_buffer, read_file_meta_from_path, write_batch_bytes, write_vortex_bytes,
     write_vortex_file,
@@ -409,8 +409,8 @@ async fn round_trip_local_file_and_disjoint_merge() {
     let (merged_bytes, merged_rows) = merge_disjoint(
         &session,
         &[
-            (bytes1.clone(), built1.batch.schema()),
-            (bytes2, built2.batch.schema()),
+            BufferInput::new("shard1.vortex", bytes1.clone(), built1.batch.schema()),
+            BufferInput::new("shard2.vortex", bytes2, built2.batch.schema()),
         ],
         CompressionPreset::Compact,
     )
@@ -454,8 +454,12 @@ async fn round_trip_local_file_and_disjoint_merge() {
     let err = merge_disjoint(
         &session,
         &[
-            (bytes1, built1.batch.schema()),
-            (bytes_mismatch, built_mismatch.batch.schema()),
+            BufferInput::new("shard1.vortex", bytes1, built1.batch.schema()),
+            BufferInput::new(
+                "mismatch.vortex",
+                bytes_mismatch,
+                built_mismatch.batch.schema(),
+            ),
         ],
         CompressionPreset::Compact,
     )
@@ -787,8 +791,8 @@ async fn merge_disjoint_edge_cases_and_schema_mismatches() {
     let (merged_empty, rows) = merge_disjoint(
         &session,
         &[
-            (empty_bytes1.clone(), empty1.batch.schema()),
-            (empty_bytes2, empty2.batch.schema()),
+            BufferInput::new("empty1.vortex", empty_bytes1.clone(), empty1.batch.schema()),
+            BufferInput::new("empty2.vortex", empty_bytes2, empty2.batch.schema()),
         ],
         CompressionPreset::Default,
     )
@@ -819,8 +823,12 @@ async fn merge_disjoint_edge_cases_and_schema_mismatches() {
     let (merged_mixed, rows) = merge_disjoint(
         &session,
         &[
-            (empty_bytes1, empty1.batch.schema()),
-            (multi_bytes.clone(), built_multi.batch.schema()),
+            BufferInput::new("empty1.vortex", empty_bytes1, empty1.batch.schema()),
+            BufferInput::new(
+                "multi.vortex",
+                multi_bytes.clone(),
+                built_multi.batch.schema(),
+            ),
         ],
         CompressionPreset::Default,
     )
@@ -832,6 +840,39 @@ async fn merge_disjoint_edge_cases_and_schema_mismatches() {
     assert_eq!(chunks.len(), 2);
     assert_eq!(chunks[0].name, "a_metric");
     assert_eq!(chunks[1].name, "b_metric");
+
+    // Empty and duplicate parent IDs are rejected before decoding.
+    let err = merge_disjoint(
+        &session,
+        &[BufferInput::new(
+            "",
+            multi_bytes.clone(),
+            built_multi.batch.schema(),
+        )],
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidMerge(ref msg) if msg.contains("empty")));
+    let err = merge_disjoint(
+        &session,
+        &[
+            BufferInput::new(
+                "dup.vortex",
+                multi_bytes.clone(),
+                built_multi.batch.schema(),
+            ),
+            BufferInput::new(
+                "dup.vortex",
+                multi_bytes.clone(),
+                built_multi.batch.schema(),
+            ),
+        ],
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidMerge(ref msg) if msg.contains("duplicate")));
 
     // Matching hot_labels but an extra extension column on shard 1 triggers a clear field mismatch.
     let mut ext_fields: Vec<Arc<Field>> = built_multi
@@ -849,8 +890,8 @@ async fn merge_disjoint_edge_cases_and_schema_mismatches() {
     let err = merge_disjoint(
         &session,
         &[
-            (multi_bytes.clone(), built_multi.batch.schema()),
-            (multi_bytes.clone(), ext_schema),
+            BufferInput::new("m0.vortex", multi_bytes.clone(), built_multi.batch.schema()),
+            BufferInput::new("m1.vortex", multi_bytes.clone(), ext_schema),
         ],
         CompressionPreset::Compact,
     )
@@ -868,8 +909,8 @@ async fn merge_disjoint_edge_cases_and_schema_mismatches() {
     let err = merge_disjoint(
         &session,
         &[
-            (multi_bytes.clone(), built_multi.batch.schema()),
-            (multi_bytes.clone(), diff_meta_schema),
+            BufferInput::new("m0.vortex", multi_bytes.clone(), built_multi.batch.schema()),
+            BufferInput::new("m1.vortex", multi_bytes.clone(), diff_meta_schema),
         ],
         CompressionPreset::Compact,
     )
@@ -885,7 +926,7 @@ async fn merge_disjoint_edge_cases_and_schema_mismatches() {
     )]));
     let err = merge_disjoint(
         &session,
-        &[(multi_bytes, bad_schema)],
+        &[BufferInput::new("m0.vortex", multi_bytes, bad_schema)],
         CompressionPreset::Compact,
     )
     .await
@@ -961,8 +1002,8 @@ async fn file_meta_footer_round_trip_write_merge_and_zero_row() {
         let (disjoint_bytes, disjoint_rows) = merge_disjoint(
             &session,
             &[
-                (bytes.clone(), built.batch.schema()),
-                (bytes2, built2.batch.schema()),
+                BufferInput::new("shard_a.vortex", bytes.clone(), built.batch.schema()),
+                BufferInput::new("shard_b.vortex", bytes2, built2.batch.schema()),
             ],
             preset,
         )
@@ -981,7 +1022,10 @@ async fn file_meta_footer_round_trip_write_merge_and_zero_row() {
         );
         assert_eq!(disjoint_meta.hot_label_bounds["job"].min, "api");
         assert_eq!(disjoint_meta.hot_label_bounds["job"].max, "zeta");
-        assert!(disjoint_meta.parents.is_empty());
+        assert_eq!(
+            disjoint_meta.parents,
+            vec!["shard_a.vortex", "shard_b.vortex"]
+        );
 
         // 4. 0-row files with default hot_labels and empty hot_labels round-trip cleanly.
         for (tag, cfg) in [

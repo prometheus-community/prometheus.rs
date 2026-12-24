@@ -23,8 +23,8 @@ mod reader;
 mod writer;
 
 pub use merge::{
-    merge_overlapping_batches, merge_overlapping_buffers, merge_overlapping_files,
-    merge_overlapping_files_to_bytes,
+    BufferInput, FileInput, MergeFileInput, merge_overlapping_batches, merge_overlapping_buffers,
+    merge_overlapping_files, merge_overlapping_files_to_bytes,
 };
 pub use reader::{
     open_vortex_buffer, open_vortex_file, read_all_batches, read_file_meta,

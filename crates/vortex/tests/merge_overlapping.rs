@@ -34,10 +34,11 @@ use prometheus_schema::{
     is_stale_nan, sample_struct_fields, validate_schema,
 };
 use prometheus_vortex::{
-    ByteBuffer, CompressionPreset, Error, default_session, merge_overlapping_batches,
-    merge_overlapping_buffers, merge_overlapping_files, merge_overlapping_files_to_bytes,
-    open_vortex_buffer, open_vortex_file, read_all_batches, read_file_meta,
-    read_file_meta_from_buffer, read_file_meta_from_path, write_vortex_bytes, write_vortex_file,
+    BufferInput, ByteBuffer, CompressionPreset, Error, FileInput, default_session,
+    merge_overlapping_batches, merge_overlapping_buffers, merge_overlapping_files,
+    merge_overlapping_files_to_bytes, open_vortex_buffer, open_vortex_file, read_all_batches,
+    read_file_meta, read_file_meta_from_buffer, read_file_meta_from_path, write_vortex_bytes,
+    write_vortex_file,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -459,12 +460,11 @@ async fn merge_overlapping_buffers_and_files_round_trip_both_presets() {
         let mut buffers = Vec::new();
         let mut file_paths = Vec::new();
         for (i, part) in parts.iter().enumerate() {
+            let name = format!("part_{}_{i}.vortex", preset.as_str());
             let (buf, _) = write_vortex_bytes(&session, part, preset).await.unwrap();
-            buffers.push((buf, part.batch.schema()));
+            buffers.push(BufferInput::new(name.clone(), buf, part.batch.schema()));
 
-            let path = dir
-                .path()
-                .join(format!("part_{}_{i}.vortex", preset.as_str()));
+            let path = dir.path().join(&name);
             write_vortex_file(&session, &path, part, preset)
                 .await
                 .unwrap();
@@ -492,20 +492,21 @@ async fn merge_overlapping_buffers_and_files_round_trip_both_presets() {
             ],
         );
 
+        let expected_parents: Vec<String> = (0..parts.len())
+            .map(|i| format!("part_{}_{i}.vortex", preset.as_str()))
+            .collect();
+
         let (merged_buf, buf_meta) = merge_overlapping_buffers(&session, &buffers, None, preset)
             .await
             .unwrap();
         let mut expected_buf_meta = expected.meta.clone();
         expected_buf_meta.size_bytes = merged_buf.len() as u64;
+        expected_buf_meta.parents = expected_parents.clone();
         assert_eq!(buf_meta, expected_buf_meta);
         assert_eq!(
             read_file_meta_from_buffer(&session, merged_buf.clone()).unwrap(),
             buf_meta
         );
-
-        let expected_parents: Vec<String> = (0..parts.len())
-            .map(|i| format!("part_{}_{i}.vortex", preset.as_str()))
-            .collect();
 
         let (bytes_from_files, bytes_meta) =
             merge_overlapping_files_to_bytes(&session, &file_paths, &schema, None, preset)
@@ -631,17 +632,48 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
         "at least one input file",
     );
 
-    // Pre-decode validation: `Some(0)` fails before opening corrupt buffers or missing files.
+    // Pre-decode validation: `Some(0)` and invalid parent IDs fail before opening buffers/files.
     let corrupt = ByteBuffer::copy_from(b"not a vortex file");
     assert_invalid_merge(
         merge_overlapping_buffers(
             &session,
-            &[(corrupt.clone(), Arc::clone(&schema_ref))],
+            &[BufferInput::new(
+                "corrupt.vortex",
+                corrupt.clone(),
+                Arc::clone(&schema_ref),
+            )],
             Some(0),
             CompressionPreset::Compact,
         )
         .await,
         "max_samples_per_chunk",
+    );
+    assert_invalid_merge(
+        merge_overlapping_buffers(
+            &session,
+            &[BufferInput::new(
+                "",
+                corrupt.clone(),
+                Arc::clone(&schema_ref),
+            )],
+            None,
+            CompressionPreset::Compact,
+        )
+        .await,
+        "must not be empty",
+    );
+    assert_invalid_merge(
+        merge_overlapping_buffers(
+            &session,
+            &[
+                BufferInput::new("dup.vortex", corrupt.clone(), Arc::clone(&schema_ref)),
+                BufferInput::new("dup.vortex", corrupt.clone(), Arc::clone(&schema_ref)),
+            ],
+            None,
+            CompressionPreset::Compact,
+        )
+        .await,
+        "duplicate parent identifier",
     );
     let missing_path = dir.path().join("missing.vortex");
     assert_invalid_merge(
@@ -662,8 +694,8 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
         merge_overlapping_buffers(
             &session,
             &[
-                (corrupt.clone(), Arc::clone(&schema_ref)),
-                (corrupt.clone(), other_schema),
+                BufferInput::new("b0.vortex", corrupt.clone(), Arc::clone(&schema_ref)),
+                BufferInput::new("b1.vortex", corrupt.clone(), other_schema),
             ],
             None,
             CompressionPreset::Compact,
@@ -682,7 +714,11 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     assert_invalid_merge(
         merge_overlapping_buffers(
             &session,
-            &[(corrupt.clone(), Arc::clone(&ext_schema))],
+            &[BufferInput::new(
+                "ext.vortex",
+                corrupt.clone(),
+                Arc::clone(&ext_schema),
+            )],
             None,
             CompressionPreset::Compact,
         )
@@ -717,7 +753,11 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     assert!(matches!(
         merge_overlapping_buffers(
             &session,
-            &[(corrupt, Arc::clone(&schema_ref))],
+            &[BufferInput::new(
+                "corrupt.vortex",
+                corrupt,
+                Arc::clone(&schema_ref)
+            )],
             None,
             CompressionPreset::Compact,
         )
@@ -741,10 +781,19 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     let (empty_buf, _) = write_vortex_bytes(&session, &empty_built, CompressionPreset::Compact)
         .await
         .unwrap();
-    let empty_file = dir.path().join("empty.vortex");
+    let empty_file_0 = dir.path().join("empty_0.vortex");
+    let empty_file_1 = dir.path().join("empty_1.vortex");
     write_vortex_file(
         &session,
-        &empty_file,
+        &empty_file_0,
+        &empty_built,
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap();
+    write_vortex_file(
+        &session,
+        &empty_file_1,
         &empty_built,
         CompressionPreset::Compact,
     )
@@ -754,8 +803,8 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     let (merged_empty_buf, merged_empty_meta) = merge_overlapping_buffers(
         &session,
         &[
-            (empty_buf.clone(), Arc::clone(&schema_ref)),
-            (empty_buf.clone(), Arc::clone(&schema_ref)),
+            BufferInput::new("empty_0.vortex", empty_buf.clone(), Arc::clone(&schema_ref)),
+            BufferInput::new("empty_1.vortex", empty_buf.clone(), Arc::clone(&schema_ref)),
         ],
         None,
         CompressionPreset::Compact,
@@ -764,6 +813,10 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     .unwrap();
     assert_eq!(merged_empty_meta.row_count, 0);
     assert_eq!(merged_empty_meta.size_bytes, merged_empty_buf.len() as u64);
+    assert_eq!(
+        merged_empty_meta.parents,
+        vec!["empty_0.vortex", "empty_1.vortex"]
+    );
 
     let non_empty = build_batch(
         &cfg,
@@ -789,9 +842,9 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     let (mixed_buf, mixed_meta) = merge_overlapping_buffers(
         &session,
         &[
-            (empty_buf.clone(), Arc::clone(&schema_ref)),
-            (non_empty_buf, Arc::clone(&schema_ref)),
-            (empty_buf, Arc::clone(&schema_ref)),
+            BufferInput::new("empty_0.vortex", empty_buf.clone(), Arc::clone(&schema_ref)),
+            BufferInput::new("non_empty.vortex", non_empty_buf, Arc::clone(&schema_ref)),
+            BufferInput::new("empty_1.vortex", empty_buf, Arc::clone(&schema_ref)),
         ],
         Some(2),
         CompressionPreset::Compact,
@@ -801,24 +854,21 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     assert_eq!(mixed_meta.row_count, 2);
     assert_eq!(mixed_meta.sample_count, 3);
     assert_eq!(mixed_meta.size_bytes, mixed_buf.len() as u64);
+    assert_eq!(
+        mixed_meta.parents,
+        vec!["empty_0.vortex", "non_empty.vortex", "empty_1.vortex"]
+    );
 
     let (mixed_file_buf, mixed_file_meta) = merge_overlapping_files_to_bytes(
         &session,
-        &[&empty_file, &non_empty_file, &empty_file],
+        &[&empty_file_0, &non_empty_file, &empty_file_1],
         &schema,
         Some(2),
         CompressionPreset::Compact,
     )
     .await
     .unwrap();
-    let mut expected_mixed_file_meta = mixed_meta;
-    expected_mixed_file_meta.size_bytes = mixed_file_buf.len() as u64;
-    expected_mixed_file_meta.parents = vec![
-        "empty.vortex".to_owned(),
-        "non_empty.vortex".to_owned(),
-        "empty.vortex".to_owned(),
-    ];
-    assert_eq!(mixed_file_meta, expected_mixed_file_meta);
+    assert_eq!(mixed_file_meta, mixed_meta);
     assert_eq!(
         read_file_meta_from_buffer(&session, mixed_file_buf).unwrap(),
         mixed_file_meta
@@ -828,7 +878,7 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     let empty_merged_path = dir.path().join("merged_empty.vortex");
     let empty_merged_meta = merge_overlapping_files(
         &session,
-        &[&empty_file, &empty_file],
+        &[&empty_file_0, &empty_file_1],
         &schema,
         &empty_merged_path,
         None,
@@ -839,7 +889,7 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     assert_eq!(empty_merged_meta.row_count, 0);
     assert_eq!(
         empty_merged_meta.parents,
-        vec!["empty.vortex".to_owned(), "empty.vortex".to_owned()]
+        vec!["empty_0.vortex".to_owned(), "empty_1.vortex".to_owned()]
     );
     assert_eq!(
         read_file_meta_from_path(&session, &empty_merged_path)
@@ -861,6 +911,53 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
         "must include a file name",
     );
 
+    // Distinct directories with identical basenames are rejected as plain paths, and succeed
+    // with explicit `FileInput` identifiers.
+    let sub_a = dir.path().join("a");
+    let sub_b = dir.path().join("b");
+    std::fs::create_dir_all(&sub_a).unwrap();
+    std::fs::create_dir_all(&sub_b).unwrap();
+    let part_a = sub_a.join("part.vortex");
+    let part_b = sub_b.join("part.vortex");
+    write_vortex_file(&session, &part_a, &empty_built, CompressionPreset::Compact)
+        .await
+        .unwrap();
+    write_vortex_file(&session, &part_b, &non_empty, CompressionPreset::Compact)
+        .await
+        .unwrap();
+    assert_invalid_merge(
+        merge_overlapping_files_to_bytes(
+            &session,
+            &[&part_a, &part_b],
+            &schema,
+            None,
+            CompressionPreset::Compact,
+        )
+        .await,
+        "duplicate parent identifier `part.vortex`",
+    );
+    let named_out = dir.path().join("named_parents.vortex");
+    let named_meta = merge_overlapping_files(
+        &session,
+        &[
+            FileInput::new("a/part.vortex", &part_a),
+            FileInput::new("b/part.vortex", &part_b),
+        ],
+        &schema,
+        &named_out,
+        None,
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap();
+    assert_eq!(named_meta.parents, vec!["a/part.vortex", "b/part.vortex"]);
+    assert_eq!(
+        read_file_meta_from_path(&session, &named_out)
+            .await
+            .unwrap(),
+        named_meta
+    );
+
     // Non-alphabetical `hot_labels` round-trip (exercises Vortex sorted typed_value export).
     let unsorted_hot_cfg = SchemaConfig::new(["pod", "job"]).unwrap();
     let u0 = build_batch(
@@ -880,7 +977,10 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     let u_schema = u0.batch.schema();
     let (u_merged, _) = merge_overlapping_buffers(
         &session,
-        &[(ub0, Arc::clone(&u_schema)), (ub1, Arc::clone(&u_schema))],
+        &[
+            BufferInput::new("u0.vortex", ub0, Arc::clone(&u_schema)),
+            BufferInput::new("u1.vortex", ub1, Arc::clone(&u_schema)),
+        ],
         None,
         CompressionPreset::Compact,
     )
@@ -955,7 +1055,11 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     let sorted_multi = write_multi(sorted_idx).await;
     let (sorted_out, sorted_meta) = merge_overlapping_buffers(
         &session,
-        &[(sorted_multi, Arc::clone(&schema_ref))],
+        &[BufferInput::new(
+            "sorted_multi.vortex",
+            sorted_multi,
+            Arc::clone(&schema_ref),
+        )],
         None,
         CompressionPreset::Default,
     )
@@ -972,7 +1076,11 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     assert_invalid_merge(
         merge_overlapping_buffers(
             &session,
-            &[(unsorted_multi.clone(), Arc::clone(&schema_ref))],
+            &[BufferInput::new(
+                "unsorted_multi.vortex",
+                unsorted_multi.clone(),
+                Arc::clone(&schema_ref),
+            )],
             None,
             CompressionPreset::Default,
         )
