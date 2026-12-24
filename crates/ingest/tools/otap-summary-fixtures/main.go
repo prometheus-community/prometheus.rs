@@ -161,7 +161,8 @@ func buildInputs() []summaryMetricInput {
 			ScopeAttrs:   map[string]string{"team": "core"},
 			DataPoints: []summaryPointInput{
 				{
-					// Single quantile with scope metadata promotion.
+					// Single quantile with scope metadata promotion and repeated attr pair (`route=/health`
+					// reused on second timestamp below so quasi-delta exercises real delta runs).
 					TimestampNs: 1_700_000_005_000_000_000,
 					Count:       100,
 					SumBits:     fbits(4.2),
@@ -169,6 +170,18 @@ func buildInputs() []summaryMetricInput {
 					Attrs:       map[string]string{"route": "/health"},
 					Quantiles: []quantileInput{
 						{QuantileBits: fbits(0.5), ValueBits: fbits(0.042)},
+					},
+				},
+				{
+					// Second timestamp for the same summary series (verifies multi-timestamp coalescing
+					// and quasi-delta repeated attribute runs).
+					TimestampNs: 1_700_000_020_000_000_000,
+					Count:       150,
+					SumBits:     fbits(6.3),
+					Flags:       0,
+					Attrs:       map[string]string{"route": "/health"},
+					Quantiles: []quantileInput{
+						{QuantileBits: fbits(0.5), ValueBits: fbits(0.055)},
 					},
 				},
 			},
@@ -201,6 +214,32 @@ func buildInputs() []summaryMetricInput {
 						{QuantileBits: fbits(1e-7), ValueBits: fbits(0.0001)},
 						{QuantileBits: fbits(1.0 / 3.0), ValueBits: fbits(0.03)},
 						{QuantileBits: fbits(negZero), ValueBits: fbits(0.0)},
+						// Exact shortest-decimal midpoints: Go strconv.FormatFloat breaks ties to even
+						// (`0.5000076293945312`, `-0.5000076293945312`), whereas Rust Display rounds up.
+						{QuantileBits: 0x3fe0001000000000, ValueBits: fbits(0.11)},
+						{QuantileBits: 0xbfe0001000000000, ValueBits: fbits(0.12)},
+					},
+				},
+			},
+		},
+		{
+			Name:      "scope_clear_summary",
+			ScopeName: "svc",
+			// ScopeVersion and ScopeSchema intentionally omitted: Go clears colliding
+			// `otel_scope_version` / `otel_scope_schema_url` dp attributes.
+			DataPoints: []summaryPointInput{
+				{
+					TimestampNs: 1_700_000_012_000_000_000,
+					Count:       2,
+					SumBits:     fbits(1.5),
+					Flags:       0,
+					Attrs: map[string]string{
+						"route":                 "/health",
+						"otel_scope_version":    "dp_override",
+						"otel_scope_schema_url": "dp_schema",
+					},
+					Quantiles: []quantileInput{
+						{QuantileBits: fbits(0.5), ValueBits: fbits(0.75)},
 					},
 				},
 			},
