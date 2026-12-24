@@ -282,14 +282,19 @@ async fn write(State(state): State<Arc<AppState>>, request: Request) -> Response
     }
 }
 
+/// Size of the pieces that a body without a length is read into, see [`read_body`].
+const BODY_CHUNK_BYTES: usize = 64 << 10;
+
 /// Reads `body` into one buffer of at most `limit` bytes, whose memory `reservation` holds.
 ///
 /// With a `content_length`, the buffer is reserved and allocated for it up front, and frames are
-/// copied into it as they arrive. Without one, as for chunked HTTP/1.1 or HTTP/2 bodies, the
-/// frames are kept as they arrive and the reservation grows by each one, so that a small body does
-/// not hold the whole limit. A body of one frame is returned as it is. One of several frames is
-/// copied into one buffer at the end, while the frames are still held, so that needs twice its
-/// size reserved for a moment: such a body over half of
+/// copied into it as they arrive. Without one, as for chunked HTTP/1.1 or HTTP/2 bodies, frames
+/// are copied into pieces of [`BODY_CHUNK_BYTES`] as they arrive and the reservation grows by one
+/// piece at a time, so that a small body does not hold the whole limit. Frames are not kept: each
+/// may hold on to the much larger read buffer it was cut from, and a body sent in tiny frames would
+/// otherwise cost a handle per byte. A body of one piece is returned as it is. One of several
+/// pieces is copied into one buffer at the end, while the pieces are still held, so that needs
+/// twice its size reserved for a moment: such a body over half of
 /// [`IngesterConfig::max_tenant_request_bytes`](crate::IngesterConfig::max_tenant_request_bytes)
 /// returns 413. Either way, the reservation is the body's size once this returns.
 async fn read_body(
@@ -300,7 +305,7 @@ async fn read_body(
 ) -> Result<Bytes, Error> {
     let limit = content_length.unwrap_or(limit);
     let mut buf = Vec::new();
-    let mut frames = Vec::new();
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
     let mut len = 0usize;
     if let Some(content_length) = content_length {
         reservation.resize(content_length).await?;
@@ -317,9 +322,24 @@ async fn read_body(
         len += data.len();
         if content_length.is_some() {
             buf.extend_from_slice(&data);
-        } else if !data.is_empty() {
-            reservation.resize(len).await?;
-            frames.push(data);
+            continue;
+        }
+        let mut data = &data[..];
+        while !data.is_empty() {
+            let full = chunks
+                .last()
+                .is_none_or(|chunk| chunk.len() == chunk.capacity());
+            if full {
+                let reserved = (chunks.len() + 1).saturating_mul(BODY_CHUNK_BYTES);
+                reservation.resize(reserved).await?;
+                chunks.push(Vec::with_capacity(BODY_CHUNK_BYTES));
+            }
+            let Some(chunk) = chunks.last_mut() else {
+                unreachable!("a piece was just added");
+            };
+            let n = data.len().min(chunk.capacity() - chunk.len());
+            chunk.extend_from_slice(&data[..n]);
+            data = &data[n..];
         }
     }
     if content_length.is_some() {
@@ -328,14 +348,18 @@ async fn read_body(
         reservation.resize(buf.len()).await?;
         return Ok(Bytes::from(buf));
     }
-    if frames.len() <= 1 {
-        return Ok(frames.pop().unwrap_or_default());
+    if chunks.len() <= 1 {
+        let mut chunk = chunks.pop().unwrap_or_default();
+        chunk.shrink_to_fit();
+        reservation.resize(chunk.len()).await?;
+        return Ok(Bytes::from(chunk));
     }
-    // The frames are held until they are copied over.
-    reservation.resize(len.saturating_mul(2)).await?;
+    // The pieces are held until they are copied over.
+    let held = chunks.len() * BODY_CHUNK_BYTES;
+    reservation.resize(held.saturating_add(len)).await?;
     let mut buf = Vec::with_capacity(len);
-    for frame in frames {
-        buf.extend_from_slice(&frame);
+    for chunk in chunks {
+        buf.extend_from_slice(&chunk);
     }
     reservation.resize(len).await?;
     Ok(Bytes::from(buf))

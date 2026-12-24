@@ -39,6 +39,11 @@ pub(crate) const DECODER_RETAINED_BYTES: usize = 4 << 20;
 /// themselves: samples staged by the decoder and the decoded batch, both 16 bytes per sample. A
 /// typical Remote Write 2.0 sample takes 15 to 20 bytes on the wire, so this leaves room for twice
 /// as many samples. Expanded labels are reserved separately.
+///
+/// What decoding uses follows the numbers of series and samples rather than their bytes: about
+/// 0.5 to 1.7 KiB per series and 37 to 53 bytes per sample while the batch is built. Ordinary
+/// requests fit, but a request of many tiny series or samples can use several times what it
+/// reserves, for example 789 MiB for 1.5 million series of one sample in 17 MiB decompressed.
 const BATCH_BYTES_PER_DECODED_BYTE: usize = 4;
 
 /// Expanded label bytes reserved per decompressed byte. A request that expands to more is decoded

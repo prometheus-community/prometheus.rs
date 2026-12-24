@@ -864,6 +864,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use prometheus_ingest::RW2_CONTENT_TYPE;
     use prometheus_schema::Sample;
     use prometheus_storage::{Limits, TenantLimits};
     use tower::ServiceExt;
@@ -1272,6 +1273,33 @@ mod tests {
             );
         }
         assert!(!flush_was_requested(&ingester).await, "woken by series");
+    }
+
+    #[tokio::test]
+    async fn a_push_still_decoding_when_closed_is_not_committed() {
+        let dir = TempDir::new("close-while-decoding");
+        let ingester = Ingester::open(IngesterConfig::new(&dir.0)).unwrap();
+        // Encoded by Go Prometheus `writev2`, see crates/ingest/tools/rw2-fixtures.
+        let body = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/ingest/rw2/basic.snappy.bin"
+        ));
+
+        let pushed = std::thread::scope(|scope| {
+            // The push gets past the check for room, then waits for a decoder.
+            let decoders = ingester.decoders.lock().unwrap();
+            let push =
+                scope.spawn(|| ingester.push_rw2("team-a", RW2_CONTENT_TYPE, ["snappy"], body));
+            std::thread::sleep(Duration::from_millis(100));
+            ingester.close();
+            drop(decoders);
+            push.join().unwrap()
+        });
+        assert!(matches!(pushed, Err(Error::Closed)), "{pushed:?}");
+        // Rejected after decoding, not before by the check for room.
+        assert_eq!(ingester.decoders.lock().unwrap().len(), 1);
+        // The last cut after closing would not write it.
+        assert_eq!(ingester.cut_parts().await.unwrap().samples, 0);
     }
 
     #[tokio::test]

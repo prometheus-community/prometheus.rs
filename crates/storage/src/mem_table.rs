@@ -35,7 +35,12 @@ use crate::{Error, Result, SealedTable, Snapshot};
 static NEXT_TABLE_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Series slots that eviction scans while holding the registry lock, before it lets writers in.
+#[cfg(not(test))]
 const EVICT_SCAN_SLOTS: usize = 16 << 10;
+/// A few slots in tests, so that tables of a few dozen series take many scans, and concurrent
+/// evictions overlap often enough for the tests to catch them running at the same time.
+#[cfg(test)]
+const EVICT_SCAN_SLOTS: usize = 3;
 
 /// Most segments that a table can have, because a batch cannot hold more than `i32::MAX` samples.
 const MAX_TABLE_SEGMENTS: usize = i32::MAX as usize / SEGMENT_LEN;

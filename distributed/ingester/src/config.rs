@@ -124,10 +124,15 @@ const DEFAULT_TABLE_SAMPLES: usize = 4 << 20;
 /// Memory one pooled decoder keeps between requests, which
 /// [`IngesterConfig::max_request_bytes`] includes.
 pub const DECODER_RETAINED_BYTES: usize = crate::admission::DECODER_RETAINED_BYTES;
-/// Memory building one part is expected to use per sample of its table, for the built batch and
-/// for compressing it: 16 bytes of timestamp and value in the batch, and as much again for sorting
-/// and for vortex's compression buffers. Up to [`IngesterConfig::max_concurrent_cuts`] parts are
-/// written at a time.
+/// Memory kept for building one part per sample of its table: 16 bytes of timestamp and value in
+/// the built batch, and as much again for sorting and for vortex's compression buffers. Up to
+/// [`IngesterConfig::max_concurrent_cuts`] parts are written at a time.
+///
+/// This is an estimate, and it is low. Compressing can add up to about 49 more bytes per sample,
+/// the labels of the table's series are not counted, and the peak grows with
+/// [`IngesterConfig::cut_threads`]. Building a part of a full default table was measured at 129 to
+/// 289 MiB on top of the table, against the 128 MiB this keeps, which can take the whole ingester
+/// up to about 14% over its memory when nearly full tables are cut while many requests are read.
 pub const BUILD_BYTES_PER_SAMPLE: usize = 32;
 
 impl IngesterConfig {
