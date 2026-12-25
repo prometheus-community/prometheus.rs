@@ -1303,6 +1303,78 @@ async fn rejects_unknown_format_version_in_commits_and_checkpoints() {
 }
 
 #[tokio::test]
+async fn reports_corrupt_for_version_mismatches_and_sequence_overflow() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let reader = ObjectStoreCatalogReader::new(Arc::clone(&store), fast_config(10)).unwrap();
+
+    // Commit whose embedded `version` disagrees with its sequence filename returns `Corrupt`.
+    let bad_commit = "v1/catalog/commits/00000000000000000001.commit.json";
+    store
+        .put(
+            &ObjectPath::from(bad_commit),
+            PutPayload::from(br#"{"format_version":1,"version":99,"commit_id":"abc"}"#.to_vec()),
+        )
+        .await
+        .unwrap();
+    let err = reader.latest_version().await.unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::Corrupt { path, .. } if path == bad_commit),
+        "expected Corrupt for mismatched commit, got {err:?}"
+    );
+
+    // Checkpoint whose embedded `version` disagrees with `_last_checkpoint` returns `Corrupt`.
+    let bad_cp = "v1/catalog/checkpoints/00000000000000000002.checkpoint.json";
+    store
+        .put(
+            &ObjectPath::from(bad_cp),
+            PutPayload::from(
+                br#"{"format_version":1,"version":3,"active":{},"retired":{}}"#.to_vec(),
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            &ObjectPath::from("v1/catalog/_last_checkpoint"),
+            PutPayload::from(br#"{"version":2}"#.to_vec()),
+        )
+        .await
+        .unwrap();
+    let err = reader.latest_version().await.unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::Corrupt { path, .. } if path == bad_cp),
+        "expected Corrupt for mismatched checkpoint, got {err:?}"
+    );
+
+    // Sequence version at `u64::MAX` returns `Corrupt` instead of `InvalidInput`.
+    let max_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let max_commit = format!("v1/catalog/commits/{:020}.commit.json", u64::MAX);
+    max_store
+        .put(
+            &ObjectPath::from(max_commit.as_str()),
+            PutPayload::from(br#"{}"#.to_vec()),
+        )
+        .await
+        .unwrap();
+    let writer = ObjectStoreCatalogWriter::new(max_store, fast_config(10)).unwrap();
+    let err = writer
+        .commit(CommitRequest::RegisterL0(vec![descriptor(
+            "f1",
+            "t1",
+            0,
+            100,
+            200,
+            &["up"],
+        )]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CatalogError::Corrupt { path, .. } if path == &max_commit),
+        "expected Corrupt for sequence overflow, got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn sync_stops_at_missing_commit_and_recovers() {
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();

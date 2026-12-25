@@ -329,6 +329,13 @@ impl CommitLog {
         num.parse::<u64>().ok()
     }
 
+    fn next_version(&self, current: u64) -> Result<u64> {
+        current.checked_add(1).ok_or_else(|| CatalogError::Corrupt {
+            path: self.commit_path(current).to_string(),
+            reason: "catalog sequence version overflowed u64".to_owned(),
+        })
+    }
+
     async fn read_last_checkpoint(&self) -> Result<Option<LastCheckpoint>> {
         match self.store.get(&self.last_checkpoint_path()).await {
             Ok(resp) => {
@@ -361,10 +368,13 @@ impl CommitLog {
                 let loaded =
                     decode_versioned(&bytes, |snap: &CatalogSnapshot| snap.format_version)?;
                 if loaded.version != last_cp.version {
-                    return Err(CatalogError::InvalidInput(format!(
-                        "checkpoint `{cp_path}` reports version {}, expected {}",
-                        loaded.version, last_cp.version
-                    )));
+                    return Err(CatalogError::Corrupt {
+                        path: cp_path.to_string(),
+                        reason: format!(
+                            "checkpoint reports version {}, expected {}",
+                            loaded.version, last_cp.version
+                        ),
+                    });
                 }
                 Ok(Some(loaded))
             }
@@ -420,19 +430,20 @@ impl CommitLog {
             let mut gap: Option<(u64, u64)> = None;
             for (version, path) in pending {
                 let current_version = working.as_ref().map_or(base.version, |s| s.version);
-                let expected = current_version.checked_add(1).ok_or_else(|| {
-                    CatalogError::InvalidInput("catalog sequence version overflowed u64".to_owned())
-                })?;
+                let expected = self.next_version(current_version)?;
                 if version != expected {
                     gap = Some((expected, version));
                     break;
                 }
                 let entry = self.read_commit(&path).await?;
                 if entry.version != expected {
-                    return Err(CatalogError::InvalidInput(format!(
-                        "commit `{path}` reports version {}, expected {expected}",
-                        entry.version
-                    )));
+                    return Err(CatalogError::Corrupt {
+                        path: path.to_string(),
+                        reason: format!(
+                            "commit reports version {}, expected {expected}",
+                            entry.version
+                        ),
+                    });
                 }
                 working.get_or_insert_with(|| base.clone()).apply(entry);
             }
@@ -748,9 +759,7 @@ impl ObjectStoreCatalogWriter {
         let mut last_err = String::new();
         for attempt in 0..self.config.max_commit_retries {
             let latest = self.discover_latest_version().await?;
-            let next_version = latest.checked_add(1).ok_or_else(|| {
-                CatalogError::InvalidInput("catalog sequence version overflowed u64".to_owned())
-            })?;
+            let next_version = self.log.next_version(latest)?;
             let entry = CommitLogEntry {
                 format_version: FORMAT_VERSION,
                 version: next_version,
@@ -887,9 +896,7 @@ impl ObjectStoreCatalogWriter {
                 return Err(CatalogError::InvalidInput(reason));
             }
 
-            let next_version = current_version.checked_add(1).ok_or_else(|| {
-                CatalogError::InvalidInput("catalog sequence version overflowed u64".to_owned())
-            })?;
+            let next_version = self.log.next_version(current_version)?;
             let entry = CommitLogEntry {
                 format_version: FORMAT_VERSION,
                 version: next_version,

@@ -92,6 +92,15 @@ pub enum CatalogError {
         supported: u32,
     },
 
+    /// Persisted catalog commit, checkpoint, or sequence state violated format invariants.
+    #[error("corrupt catalog object `{path}`: {reason}")]
+    Corrupt {
+        /// Object path (or commit path at the failing version) where corruption was detected.
+        path: String,
+        /// Description of the violated invariant.
+        reason: String,
+    },
+
     /// Underlying `object_store` I/O failure.
     #[error("object store error: {0}")]
     ObjectStore(#[from] object_store::Error),
