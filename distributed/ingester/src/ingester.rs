@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
+use arrow_array::RecordBatch;
 use prometheus_ingest::{DecodeLimits, Rw2Decoder, Rw2ResponseHeaders};
-use prometheus_storage::{MemTable, Tenants};
+use prometheus_storage::{MemTable, PartialAppend, Tenants};
 use prometheus_vortex::{CompressionPreset, VortexSession, default_session, write_vortex_file};
 use tokio::sync::{OwnedMutexGuard, RwLock, Semaphore};
 
@@ -281,49 +282,85 @@ impl Ingester {
         }
         let (batch, stats) = decoded?;
         let mut written = Rw2ResponseHeaders::from(stats);
-
-        if batch.batch.num_rows() > 0 {
-            // Until the commit, so that `close` waits for it.
-            let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
-            if !*open {
-                return Err(Error::Closed);
-            }
-            let table = self.table(tenant_id)?;
-            // Memory may have filled up while the request was decoded.
-            self.check_memory(tenant_id, Some(&table))?;
-            let mut appender = table.appender();
-            let staged = match appender.append_chunk_batch_partial(&batch.batch) {
-                Ok(staged) => staged,
-                Err(e) => {
-                    drop(appender);
-                    if matches!(
-                        e,
-                        prometheus_storage::Error::SamplesFull
-                            | prometheus_storage::Error::TotalFull
-                    ) {
-                        // The committed samples may be too few to be sealed early, if this request
-                        // alone needed much of the memory. Seal them, so that the next flush frees
-                        // their memory instead of finding nothing to write.
-                        table.seal();
-                        self.flush_needed.notify_one();
-                    }
-                    return Err(e.into());
-                }
-            };
-            appender.commit();
-            drop(open);
-            self.maybe_request_flush(tenant_id, &table);
-            if staged.rejected_series > 0 {
-                written.written_samples = staged.samples as u64;
-                return Err(Error::SeriesLimit {
-                    tenant_id: tenant_id.to_owned(),
-                    rejected_series: staged.rejected_series,
-                    rejected_samples: staged.rejected_samples,
-                    written,
-                });
-            }
+        let staged = self.commit_chunk_batch(tenant_id, &batch.batch)?;
+        if staged.rejected_series > 0 {
+            written.written_samples = staged.samples as u64;
+            return Err(Error::SeriesLimit {
+                tenant_id: tenant_id.to_owned(),
+                rejected_series: staged.rejected_series,
+                rejected_samples: staged.rejected_samples,
+                written,
+            });
         }
         Ok(written)
+    }
+
+    /// Commits the samples of a `chunk_hot_variant_v1` batch for `tenant_id`, such as one that
+    /// `prom-router` sent over Arrow Flight, and returns how many were written.
+    ///
+    /// The batch is written as it is: unlike [`push_rw2`](Self::push_rw2), no labels are dropped,
+    /// so HA replica labels must already be removed by whoever built it. Its rows are checked as
+    /// they are committed, and an invalid batch fails with a storage error that
+    /// [`Error::http_status_code`] maps to 400.
+    ///
+    /// It commits all samples or none with the same exception, fails in the same cases, and like
+    /// it takes no request memory and no decode slot. It copies the samples on the calling
+    /// thread, so async callers should run it with [`tokio::task::spawn_blocking`].
+    pub fn push_chunk_batch(&self, tenant_id: &str, batch: &RecordBatch) -> Result<u64> {
+        validate_tenant_id(tenant_id)?;
+        self.room(tenant_id, true)?;
+        let staged = self.commit_chunk_batch(tenant_id, batch)?;
+        let written = staged.samples as u64;
+        if staged.rejected_series > 0 {
+            return Err(Error::SeriesLimit {
+                tenant_id: tenant_id.to_owned(),
+                rejected_series: staged.rejected_series,
+                rejected_samples: staged.rejected_samples,
+                written: Rw2ResponseHeaders {
+                    written_samples: written,
+                    ..Rw2ResponseHeaders::default()
+                },
+            });
+        }
+        Ok(written)
+    }
+
+    /// Commits `batch` to the table of `tenant_id`, leaving out new series that do not fit in its
+    /// series memory.
+    fn commit_chunk_batch(&self, tenant_id: &str, batch: &RecordBatch) -> Result<PartialAppend> {
+        if batch.num_rows() == 0 {
+            return Ok(PartialAppend::default());
+        }
+        // Until the commit, so that `close` waits for it.
+        let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
+        if !*open {
+            return Err(Error::Closed);
+        }
+        let table = self.table(tenant_id)?;
+        // Memory may have filled up while the request was decoded.
+        self.check_memory(tenant_id, Some(&table))?;
+        let mut appender = table.appender();
+        let staged = match appender.append_chunk_batch_partial(batch) {
+            Ok(staged) => staged,
+            Err(e) => {
+                drop(appender);
+                if matches!(
+                    e,
+                    prometheus_storage::Error::SamplesFull | prometheus_storage::Error::TotalFull
+                ) {
+                    // The committed samples may be too few to be sealed early, if this request
+                    // alone needed much of the memory. Seal them, so that the next flush frees
+                    // their memory instead of finding nothing to write.
+                    table.seal();
+                    self.flush_needed.notify_one();
+                }
+                return Err(e.into());
+            }
+        };
+        appender.commit();
+        drop(open);
+        self.maybe_request_flush(tenant_id, &table);
+        Ok(staged)
     }
 
     /// Returns the table of `tenant_id`, creating it with the tenant's limits if necessary.

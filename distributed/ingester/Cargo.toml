@@ -15,18 +15,23 @@ name = "prom-ingester"
 path = "src/main.rs"
 
 [dependencies]
+arrow-array.workspace = true
+arrow-flight.workspace = true
 axum.workspace = true
 clap.workspace = true
-prometheus-ingest.workspace = true
+futures-util.workspace = true
+prometheus-ingest = { workspace = true, features = ["flight"] }
 prometheus-schema.workspace = true
 prometheus-storage.workspace = true
 prometheus-vortex.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "net", "rt-multi-thread", "sync", "time"] }
+tonic.workspace = true
 
 [dev-dependencies]
-arrow-array.workspace = true
 benchfmt.workspace = true
+# End-to-end tests of `prom-router` writing to the ingester over Arrow Flight.
+prometheus-router = { version = "0.1.0", path = "../router" }
 snap.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true

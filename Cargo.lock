@@ -3225,16 +3225,20 @@ name = "prometheus-ingester"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-flight",
  "axum",
  "benchfmt",
  "clap",
+ "futures-util",
  "prometheus-ingest",
+ "prometheus-router",
  "prometheus-schema",
  "prometheus-storage",
  "prometheus-vortex",
  "snap",
  "thiserror",
  "tokio",
+ "tonic",
  "tower",
 ]
 

@@ -11,7 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `prom-ingester`: accepts Remote Write 2.0 and cuts samples into local `.vortex` parts.
+//! `prom-ingester`: accepts Remote Write 2.0 and Arrow Flight `IngestAPI` batches and cuts their
+//! samples into local `.vortex` parts.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, ValueEnum};
+use prometheus_ingester::flight;
 use prometheus_ingester::http::{self, AppState};
 use prometheus_ingester::{Ingester, IngesterConfig, run_ingester_cut};
 use prometheus_vortex::CompressionPreset;
@@ -42,7 +44,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(serve(&flags.listen_address, flags.drain_timeout, config)) {
+    match runtime.block_on(serve(&flags, config)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -51,11 +53,8 @@ fn main() -> ExitCode {
     }
 }
 
-async fn serve(
-    listen_address: &str,
-    drain_timeout: Duration,
-    config: IngesterConfig,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(flags: &Flags, config: IngesterConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let drain_timeout = flags.drain_timeout;
     eprintln!(
         "memory: {} bytes for samples and series, {} for requests, {} for writing parts",
         config.limits.max_total_bytes,
@@ -73,11 +72,24 @@ async fn serve(
     }
 
     let state = Arc::new(AppState::new(Arc::clone(&ingester)));
-    let listener = tokio::net::TcpListener::bind(listen_address).await?;
+    // Bind both listeners before accepting writes, so that a taken port fails startup.
+    let listener = tokio::net::TcpListener::bind(&flags.listen_address).await?;
     eprintln!(
         "accepting Remote Write 2.0 on http://{}/api/v1/write",
         listener.local_addr()?
     );
+    let flight_listener = match flags.flight_address() {
+        Some(address) => {
+            let listener = tokio::net::TcpListener::bind(address).await?;
+            eprintln!(
+                "accepting Arrow Flight IngestAPI batches on http://{} ({} bytes per batch)",
+                listener.local_addr()?,
+                ingester.config().flight_batch_bytes()
+            );
+            Some(listener)
+        }
+        None => None,
+    };
 
     let (stop_cutting, cutting_stopped) = tokio::sync::oneshot::channel::<()>();
     let cutter = tokio::spawn(run_ingester_cut(Arc::clone(&ingester), async {
@@ -87,13 +99,47 @@ async fn serve(
     state.set_ready(true);
     let server_state = Arc::clone(&state);
     let (draining, drain_started) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(listener, http::router(state)).with_graceful_shutdown(async move {
+    let (stop_serving, serving_stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
         shutdown_signal().await;
         eprintln!("shutting down");
         // Reject new writes, then let in-flight ones finish before the last cut.
         server_state.set_ready(false);
         let _ = draining.send(());
+        let _ = stop_serving.send(true);
     });
+    let stopped = |mut stopped: tokio::sync::watch::Receiver<bool>| async move {
+        // An error means the sender is gone, which happens only after it sent.
+        let _ = stopped.wait_for(|stopped| *stopped).await;
+    };
+    let http_server = axum::serve(listener, http::router(Arc::clone(&state)))
+        .with_graceful_shutdown(stopped(serving_stopped.clone()));
+    let flight_server = async {
+        match flight_listener {
+            Some(listener) => flight::serve(
+                listener,
+                state,
+                flags.flight_max_concurrent_streams,
+                stopped(serving_stopped),
+            )
+            .await
+            .map_err(|e| std::io::Error::other(format!("Arrow Flight server: {e}"))),
+            None => Ok(()),
+        }
+    };
+    // Either server failing stops the other, so that the ingester never keeps running with only
+    // one of its write paths.
+    let server = async {
+        tokio::try_join!(
+            async {
+                http_server
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("HTTP server: {e}")))
+            },
+            flight_server,
+        )
+        .map(|_| ())
+    };
     // The last cut starts as soon as in-flight requests finish, which ends `server`. A client that
     // never finishes its request must not hold it off until the process is killed, which would
     // lose every sample committed since the previous cut. The cut loop closes the ingester before
@@ -106,7 +152,7 @@ async fn serve(
         }
     };
     let result = tokio::select! {
-        result = async { server.await } => result,
+        result = server => result,
         () = drain_deadline => {
             eprintln!(
                 "in-flight requests did not finish within {drain_timeout:?}, cutting without them"
@@ -153,8 +199,9 @@ async fn shutdown_signal() {
     }
 }
 
-/// Accepts Prometheus Remote Write 2.0 on POST /api/v1/write and cuts the samples into local
-/// .vortex parts under --storage.path.
+/// Accepts Prometheus Remote Write 2.0 on POST /api/v1/write, and chunk_hot_variant_v1 batches
+/// from prom-router over Arrow Flight do_put on --flight.listen-address, and cuts the samples into
+/// local .vortex parts under --storage.path. Both share the request memory.
 ///
 /// On SIGTERM it stops accepting writes, waits up to --web.drain-timeout for in-flight ones, and
 /// cuts all samples in memory into parts before it exits. Writes still in flight after that fail
@@ -170,13 +217,40 @@ async fn shutdown_signal() {
                   or GiB suffix."
 )]
 struct Flags {
-    /// Address to listen on.
+    /// Address to listen on for HTTP: Remote Write 2.0 and health checks.
     #[arg(
         long = "web.listen-address",
         value_name = "host:port",
         default_value = "0.0.0.0:9090"
     )]
     listen_address: String,
+    /// Address to listen on for Arrow Flight IngestAPI batches from prom-router, or "none" to
+    /// accept none.
+    #[arg(
+        long = "flight.listen-address",
+        value_name = "host:port",
+        default_value = "0.0.0.0:9095"
+    )]
+    flight_listen_address: String,
+    /// Most IPC payload bytes of one Arrow Flight batch. prom-router splits larger ones. Each
+    /// stream reserves this much request memory before it reads a frame, so a larger value lets
+    /// fewer streams read at once. Capped at half of one tenant's request memory.
+    #[arg(
+        long = "flight.max-batch-bytes",
+        value_name = "bytes",
+        default_value = "4MiB",
+        value_parser = parse_memory_bytes
+    )]
+    flight_max_batch_bytes: usize,
+    /// Most Arrow Flight streams open at once on one connection. Streams beyond what request
+    /// memory admits wait for it and fail with RESOURCE_EXHAUSTED after a second.
+    #[arg(
+        long = "flight.max-concurrent-streams",
+        value_name = "n",
+        default_value = "64",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    flight_max_concurrent_streams: u32,
     /// On shutdown, longest wait for in-flight writes before the last cut, which starts as soon as
     /// they finish. Keep the termination grace period longer than this plus the last cut.
     #[arg(
@@ -290,6 +364,12 @@ struct Flags {
 }
 
 impl Flags {
+    /// Returns the Arrow Flight listen address, or `None` if Flight is off.
+    fn flight_address(&self) -> Option<&str> {
+        let address = self.flight_listen_address.trim();
+        (!address.is_empty() && !address.eq_ignore_ascii_case("none")).then_some(address)
+    }
+
     fn config(&self) -> Result<IngesterConfig, String> {
         let mut config = IngesterConfig::new(&self.data_dir);
         let ingest = config
@@ -319,6 +399,7 @@ impl Flags {
         if let Some(threads) = self.cut_threads {
             config.cut_threads = threads;
         }
+        config.flight_max_batch_bytes = self.flight_max_batch_bytes;
         Ok(config)
     }
 }
@@ -399,6 +480,10 @@ mod tests {
         let want = IngesterConfig::new("data/");
         assert_eq!(flags.listen_address, "0.0.0.0:9090");
         assert_eq!(flags.drain_timeout, Duration::from_secs(10));
+        assert_eq!(flags.flight_address(), Some("0.0.0.0:9095"));
+        assert_eq!(flags.flight_max_concurrent_streams, 64);
+        assert_eq!(config.flight_max_batch_bytes, want.flight_max_batch_bytes);
+        assert_eq!(config.flight_batch_bytes(), want.flight_batch_bytes());
         assert_eq!(config.data_dir, want.data_dir);
         assert_eq!(config.part_interval, want.part_interval);
         assert_eq!(config.max_local_bytes, want.max_local_bytes);
@@ -432,6 +517,9 @@ mod tests {
         let flags = parse(&[
             "--web.listen-address=127.0.0.1:9095",
             "--web.drain-timeout=45s",
+            "--flight.listen-address=127.0.0.1:19095",
+            "--flight.max-batch-bytes=1MiB",
+            "--flight.max-concurrent-streams=8",
             "--storage.path",
             "/var/lib/ingester",
             "--ingester.part-interval=500ms",
@@ -456,6 +544,9 @@ mod tests {
             Flags {
                 listen_address: "127.0.0.1:9095".to_owned(),
                 drain_timeout: Duration::from_secs(45),
+                flight_listen_address: "127.0.0.1:19095".to_owned(),
+                flight_max_batch_bytes: 1 << 20,
+                flight_max_concurrent_streams: 8,
                 data_dir: PathBuf::from("/var/lib/ingester"),
                 part_interval: Duration::from_millis(500),
                 max_local_bytes: 2 << 30,
@@ -497,6 +588,10 @@ mod tests {
         );
         assert_eq!(config.default_tenant_id, "team-a");
         assert_eq!(config.cut_threads, 3);
+        assert_eq!(config.flight_batch_bytes(), 1 << 20);
+
+        let off = parse(&["--flight.listen-address=none"]).unwrap();
+        assert_eq!(off.flight_address(), None);
 
         // `job` is a hot label, so it cannot also be dropped.
         let job = parse(&["--ingester.replica-label=job"]).unwrap();
@@ -526,6 +621,14 @@ mod tests {
                 ErrorKind::ValueValidation,
             ),
             (&["--ingester.cut-threads=x"], ErrorKind::ValueValidation),
+            (
+                &["--flight.max-concurrent-streams=0"],
+                ErrorKind::ValueValidation,
+            ),
+            (
+                &["--flight.max-batch-bytes=1MB"],
+                ErrorKind::ValueValidation,
+            ),
             (&["data/"], ErrorKind::UnknownArgument),
             (
                 &["--storage.path=a", "--storage.path=b"],

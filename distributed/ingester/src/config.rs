@@ -94,6 +94,16 @@ pub struct IngesterConfig {
     /// slow part then does not hold up the others. Each writer needs
     /// [`build_bytes`](Self::build_bytes) of memory.
     pub max_concurrent_cuts: usize,
+    /// Most IPC payload bytes of one `chunk_hot_variant_v1` batch received over Arrow Flight,
+    /// see [`flight`](crate::flight). A larger batch is rejected with `RESOURCE_EXHAUSTED` that
+    /// names this limit, and `prom-router` splits it and sends it again.
+    ///
+    /// Before it reads each frame, a Flight stream reserves this much, plus
+    /// [`FLIGHT_FRAME_OVERHEAD`], from [`max_request_bytes`](Self::max_request_bytes), and once
+    /// the frame arrived it keeps only what the frame needs. A larger limit takes fewer round
+    /// trips but lets fewer streams read at once. It is capped by
+    /// [`flight_batch_bytes`](Self::flight_batch_bytes).
+    pub flight_max_batch_bytes: usize,
 }
 
 /// Default [`IngesterConfig::part_interval`].
@@ -115,6 +125,13 @@ pub const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(1);
 /// the batch limit means [`SealedTable::build`](prometheus_storage::SealedTable::build) cannot fail
 /// for it, and the ingester never has to drop a table's samples.
 pub const MAX_TENANT_SERIES_BYTES: usize = 1 << 30;
+/// Default [`IngesterConfig::flight_max_batch_bytes`], 4 MiB.
+///
+/// `prom-router` splits a write by ingester, so its batches are usually much smaller than this.
+pub const DEFAULT_FLIGHT_MAX_BATCH_BYTES: usize = 4 << 20;
+/// Bytes of an Arrow Flight frame on top of its IPC payload that the ingester accepts and
+/// reserves: the protobuf framing, the `FlightDescriptor`, and the IPC message header.
+pub const FLIGHT_FRAME_OVERHEAD: usize = 64 << 10;
 /// Default [`IngesterConfig::max_concurrent_cuts`].
 pub const DEFAULT_MAX_CONCURRENT_CUTS: usize = 2;
 /// Default [`TenantLimits::max_tenants`].
@@ -161,6 +178,7 @@ impl IngesterConfig {
             queue_timeout: DEFAULT_QUEUE_TIMEOUT,
             cut_threads: default_cut_threads(),
             max_concurrent_cuts: DEFAULT_MAX_CONCURRENT_CUTS,
+            flight_max_batch_bytes: DEFAULT_FLIGHT_MAX_BATCH_BYTES,
         };
         config.set_memory_bytes(DEFAULT_MEMORY_BYTES);
         config
@@ -246,6 +264,16 @@ impl IngesterConfig {
             .unwrap_or_else(|| self.part_interval.saturating_mul(3))
     }
 
+    /// Most IPC payload bytes of one batch received over Arrow Flight:
+    /// [`flight_max_batch_bytes`](Self::flight_max_batch_bytes), but no more than lets a stream
+    /// hold one frame and its decoded copy, twice [`FLIGHT_FRAME_OVERHEAD`] more, within
+    /// [`max_tenant_request_bytes`](Self::max_tenant_request_bytes).
+    #[must_use]
+    pub fn flight_batch_bytes(&self) -> usize {
+        self.flight_max_batch_bytes
+            .min((self.max_tenant_request_bytes / 2).saturating_sub(FLIGHT_FRAME_OVERHEAD))
+    }
+
     /// Memory of the decoders kept between requests, one per decode slot.
     pub(crate) fn pooled_decoder_bytes(&self) -> usize {
         self.max_concurrent_decodes
@@ -303,6 +331,13 @@ impl IngesterConfig {
                 "max_tenant_request_bytes must be greater than zero and at most max_request_bytes"
                     .to_owned(),
             ));
+        }
+        if self.flight_batch_bytes() == 0 {
+            return Err(Error::InvalidConfig(format!(
+                "flight_max_batch_bytes must be greater than zero, and max_tenant_request_bytes \
+                 more than {} bytes, twice the overhead of an Arrow Flight frame",
+                2 * FLIGHT_FRAME_OVERHEAD
+            )));
         }
         if self.body_timeout.is_zero() || self.queue_timeout.is_zero() {
             return Err(Error::InvalidConfig(

@@ -207,6 +207,27 @@ impl Error {
         }
     }
 
+    /// Maps the error to the gRPC status of an Arrow Flight write, see [`flight`](crate::flight).
+    ///
+    /// It follows [`http_status_code`](Self::http_status_code) the way `prom-router` maps gRPC
+    /// statuses back to HTTP: 429 becomes `RESOURCE_EXHAUSTED`, 503 `UNAVAILABLE`, other 4xx
+    /// `INVALID_ARGUMENT`, and 5xx `INTERNAL`. Only an [`IngestError::PayloadTooLarge`] carries
+    /// the limit that makes `prom-router` split its batches, so other 413s, such as one batch with
+    /// more samples than a table holds, become `INVALID_ARGUMENT` instead of a retry.
+    #[must_use]
+    pub fn grpc_status(&self) -> tonic::Status {
+        if let Self::Ingest(e) = self {
+            return e.grpc_status();
+        }
+        let message = self.to_string();
+        match self.http_status_code() {
+            429 => tonic::Status::resource_exhausted(message),
+            503 => tonic::Status::unavailable(message),
+            400..=499 => tonic::Status::invalid_argument(message),
+            _ => tonic::Status::internal(message),
+        }
+    }
+
     /// Returns what was written despite the error, for the Remote Write 2.0 response headers.
     #[must_use]
     pub fn written(&self) -> Option<Rw2ResponseHeaders> {
