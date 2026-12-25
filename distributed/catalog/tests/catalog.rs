@@ -36,7 +36,7 @@ use prometheus_catalog::{
     ObjectStoreCatalogWriter, PruneQuery, Resolution, run_catalog_refresh,
 };
 use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
-use tokio::sync::{Barrier, Notify, watch};
+use tokio::sync::{Barrier, Notify};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -2209,7 +2209,7 @@ async fn run_catalog_refresh_prewarms_added_tails_and_publishes() {
         .await
         .unwrap();
 
-    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let shutdown = Arc::new(Notify::new());
     let task = tokio::spawn(run_catalog_refresh(
         Arc::clone(&view),
         CatalogRefreshConfig {
@@ -2220,7 +2220,7 @@ async fn run_catalog_refresh_prewarms_added_tails_and_publishes() {
             max_prewarm_files: None,
             prewarm_timeout: Some(Duration::from_secs(2)),
         },
-        cancel_rx,
+        Arc::clone(&shutdown).notified_owned(),
     ));
 
     // While prewarming is in flight, `view` remains on version 1.
@@ -2239,7 +2239,7 @@ async fn run_catalog_refresh_prewarms_added_tails_and_publishes() {
     .await
     .expect("refresh loop should publish version 2 after prewarming");
 
-    cancel_tx.send(true).unwrap();
+    shutdown.notify_one();
     task.await.unwrap();
 
     // Only newly added `f2` (68..100) and `f3` (0..16, clamped) were fetched; `f1` was skipped.
@@ -2285,7 +2285,7 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
     let reader = ObjectStoreCatalogReader::new(Arc::clone(&inner), fast_config(10)).unwrap();
     let view = Arc::new(CatalogView::new(reader, Duration::from_secs(5)));
 
-    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let shutdown = Arc::new(Notify::new());
     let task = tokio::spawn(run_catalog_refresh(
         Arc::clone(&view),
         CatalogRefreshConfig {
@@ -2296,7 +2296,7 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
             max_prewarm_files: Some(2),
             prewarm_timeout: Some(Duration::from_millis(30)),
         },
-        cancel_rx,
+        Arc::clone(&shutdown).notified_owned(),
     ));
 
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -2310,7 +2310,7 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
     .await
     .expect("refresh loop must publish even when prewarming times out");
 
-    cancel_tx.send(true).unwrap();
+    shutdown.notify_one();
     task.await.unwrap();
     assert_eq!(prewarm_store.range_gets.lock().unwrap().len(), 0);
 
@@ -2319,7 +2319,7 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
         ObjectStoreCatalogReader::new(inner, fast_config(10)).unwrap(),
         Duration::from_secs(5),
     ));
-    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let shutdown = Arc::new(Notify::new());
     let task = tokio::spawn(run_catalog_refresh(
         Arc::clone(&capped_view),
         CatalogRefreshConfig {
@@ -2330,7 +2330,7 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
             max_prewarm_files: Some(2),
             prewarm_timeout: Some(Duration::from_secs(2)),
         },
-        cancel_rx,
+        Arc::clone(&shutdown).notified_owned(),
     ));
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
@@ -2342,7 +2342,7 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
     })
     .await
     .expect("capped refresh loop should publish version 1");
-    cancel_tx.send(true).unwrap();
+    shutdown.notify_one();
     task.await.unwrap();
     assert_eq!(prewarm_store.range_gets.lock().unwrap().len(), 2);
 }
@@ -2362,14 +2362,14 @@ async fn run_catalog_refresh_counts_failures_and_skips_zero_period() {
             .unwrap();
     let view = Arc::new(CatalogView::new(reader, Duration::from_secs(1)));
 
-    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let shutdown = Arc::new(Notify::new());
     let task = tokio::spawn(run_catalog_refresh(
         Arc::clone(&view),
         CatalogRefreshConfig {
             interval: Some(Duration::from_millis(10)),
             ..CatalogRefreshConfig::default()
         },
-        cancel_rx,
+        Arc::clone(&shutdown).notified_owned(),
     ));
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
@@ -2381,7 +2381,7 @@ async fn run_catalog_refresh_counts_failures_and_skips_zero_period() {
     })
     .await
     .expect("refresh loop should count failed observations");
-    cancel_tx.send(true).unwrap();
+    shutdown.notify_one();
     task.await.unwrap();
 
     // Zero effective period waits idly until cancellation without listing.
@@ -2392,14 +2392,14 @@ async fn run_catalog_refresh_counts_failures_and_skips_zero_period() {
     )
     .unwrap();
     let idle_view = Arc::new(CatalogView::new(idle_reader, Duration::ZERO));
-    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let shutdown = Arc::new(Notify::new());
     let idle_task = tokio::spawn(run_catalog_refresh(
         idle_view,
         CatalogRefreshConfig::default(),
-        cancel_rx,
+        Arc::clone(&shutdown).notified_owned(),
     ));
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(idle_store.list_calls.load(Ordering::SeqCst), 0);
-    cancel_tx.send(true).unwrap();
+    shutdown.notify_one();
     idle_task.await.unwrap();
 }

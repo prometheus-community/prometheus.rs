@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::Mutex;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::object_store_catalog::CatalogSnapshot;
@@ -284,20 +284,20 @@ impl Default for CatalogRefreshConfig {
 }
 
 /// Periodically refreshes `view` using two-phase [`CatalogView::observe`], optional bounded
-/// tail-byte prewarming, and forward-only [`CatalogView::publish`] until `cancel` reports `true`
-/// or its sender is dropped.
+/// tail-byte prewarming, and forward-only [`CatalogView::publish`] until `shutdown` resolves.
 ///
 /// If the effective refresh interval is zero (for example `config.interval` is `None` and
-/// `view.max_staleness() < 2ns`), this task waits for `cancel` without polling or pinning a
+/// `view.max_staleness() < 2ns`), this task waits for `shutdown` without polling or pinning a
 /// snapshot.
 pub async fn run_catalog_refresh(
     view: Arc<CatalogView>,
     config: CatalogRefreshConfig,
-    mut cancel: watch::Receiver<bool>,
+    shutdown: impl Future<Output = ()> + Send,
 ) {
+    tokio::pin!(shutdown);
     let period = config.interval.unwrap_or(view.max_staleness() / 2);
     if period.is_zero() {
-        let _ = cancel.wait_for(|stop| *stop).await;
+        shutdown.await;
         return;
     }
 
@@ -312,7 +312,7 @@ pub async fn run_catalog_refresh(
     loop {
         let next = tokio::select! {
             biased;
-            _ = cancel.wait_for(|stop| *stop) => return,
+            () = &mut shutdown => return,
             obs = refresh_once(view.as_ref(), &config, previous.as_ref(), &mut ticks) => obs,
         };
         if let Some(obs) = next {
