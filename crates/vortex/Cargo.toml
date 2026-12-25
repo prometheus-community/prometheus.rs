@@ -37,6 +37,7 @@ promql-parser = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt"] }
 vortex = { workspace = true }
+vortex-compressor = { workspace = true }
 
 [dev-dependencies]
 benchfmt = { workspace = true }

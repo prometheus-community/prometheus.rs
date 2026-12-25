@@ -55,6 +55,8 @@ tonic = { version = "0.14", default-features = false, features = ["transport", "
 # Temporary pin to merged https://github.com/vortex-data/vortex/pull/13606 until released on crates.io,
 # which gates `custom-labels` (libclang/bindgen), `smol`, `url`, and `moka` behind features.
 vortex = { git = "https://github.com/vortex-data/vortex", rev = "5d3c4e61deb4b7beac885ddeea8f9edbc9cb6cd9", default-features = false, features = ["files", "parquet-variant", "tokio", "zstd"] }
+# Temporary direct dependency for `SchemeExt::id` until https://github.com/vortex-data/vortex/pull/13635 lands.
+vortex-compressor = { git = "https://github.com/vortex-data/vortex", rev = "5d3c4e61deb4b7beac885ddeea8f9edbc9cb6cd9" }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [workspace.lints.rust]
