@@ -42,15 +42,21 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CatalogError {
-    /// Input descriptor, compaction request, or configuration violated catalog invariants.
+    /// Input descriptor, compaction request, or configuration violated catalog invariants; the
+    /// request was rejected without writing.
     #[error("invalid catalog input: {0}")]
     InvalidInput(String),
 
     /// Optimistic compare-and-swap failed because one or more expected active inputs were already
-    /// retired or missing and this compaction's outputs were not activated.
+    /// retired or missing and none of this compaction's outputs are active or retired in the
+    /// catalog.
     ///
     /// Callers may safely delete their unreferenced compaction output objects only on this error.
-    /// Any other error means the commit outcome is unknown and outputs must not be deleted.
+    /// [`Self::InvalidInput`] means the request was rejected without writing, though an output
+    /// `file_id` may already be active or retired in the catalog (for example on a mismatched
+    /// retry or after input tombstones were purged), so callers must still not delete outputs
+    /// automatically on `InvalidInput`. Any other error means the commit outcome is unknown and
+    /// outputs must not be deleted.
     #[error(
         "compaction conflict: expected active inputs missing or retired: {missing_or_retired:?}"
     )]
@@ -383,13 +389,17 @@ pub trait CatalogWriter: Send + Sync {
     ///
     /// For [`CommitRequest::Compact`]:
     /// - Returns [`CatalogError::Conflict`] only when one or more expected inputs were already
-    ///   retired or missing and this compaction's `new_outputs` were not activated; only then may
-    ///   the caller delete its unreferenced output objects.
+    ///   retired or missing and none of this compaction's `new_outputs` are active or retired in
+    ///   the catalog; only then may the caller delete its unreferenced output objects.
     /// - If a prior attempt already landed before a client timeout or transient I/O error, retrying
     ///   the same [`CompactionCommit`] (with non-empty `new_outputs`) succeeds idempotently once
     ///   all expected inputs are retired and all outputs are already active or retired.
-    /// - Any error other than [`CatalogError::Conflict`] or [`CatalogError::InvalidInput`] (or a
-    ///   caller-side timeout cancelling the future) means the commit outcome is unknown: the write
-    ///   may have persisted, so callers must not delete output objects and should retry instead.
+    /// - Returns [`CatalogError::InvalidInput`] when the request is rejected without writing (for
+    ///   example invalid descriptors, mixed tenant or resolution, or a mismatched retry where an
+    ///   output `file_id` is already active or retired). Do not retry unchanged, and do not delete
+    ///   output objects automatically because one of them may already belong to the catalog.
+    /// - Any other error (or a caller-side timeout cancelling the future) means the commit outcome
+    ///   is unknown: the write may have persisted, so callers must not delete output objects and
+    ///   should retry instead.
     async fn commit(&self, request: CommitRequest) -> Result<u64>;
 }
