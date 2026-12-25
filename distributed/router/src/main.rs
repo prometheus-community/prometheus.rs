@@ -397,6 +397,8 @@ async fn serve_servers(
     let http_state_for_serve = Arc::clone(&http_state);
     let mut http_rx = shutdown_rx.clone();
     let mut http_handle = Some(tokio::spawn(async move {
+        // TODO(bwplotka): #101 Add an HTTP/1 `header_read_timeout` via a `hyper-util` accept loop
+        // and expose CLI flags for HTTP header-read and body-read timeouts.
         axum::serve(http_listener, http_router(http_state_for_serve))
             .with_graceful_shutdown(async move { wait_shutdown(&mut http_rx).await })
             .await
@@ -405,6 +407,8 @@ async fn serve_servers(
     let mut flight_handle = flight.map(|(listener, svc)| {
         let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
+            // TODO(bwplotka): #97 Configure `max_concurrent_streams` and aligned HTTP and OTAP
+            // load-shedding CLI flags alongside the cross-connection `DoPutStream` permit.
             TonicServer::builder()
                 .add_service(svc)
                 .serve_with_incoming_shutdown(tcp_incoming(listener), async move {
@@ -432,6 +436,8 @@ async fn serve_servers(
         }
     }
 
+    // TODO(bwplotka): #100 Wait a configurable shutdown drain delay between marking `/-/ready`
+    // unhealthy and signaling `shutdown_tx` on a shutdown signal, skipping it on a server error.
     http_state.set_stopping();
     let _ = shutdown_tx.send(true);
     let deadline = tokio::time::Instant::now() + grace_period;

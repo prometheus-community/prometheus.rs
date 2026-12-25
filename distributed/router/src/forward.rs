@@ -229,6 +229,8 @@ impl FlightForwarder {
         }
     }
 
+    // TODO(bwplotka): #98 Replace or clear cached peer limits from `x-prometheus-max-batch-bytes`
+    // response metadata instead of only shrinking via `min`, once `prometheus-ingest` sends it.
     fn record_peer_limit(&self, endpoint: &str, new_limit: PeerBatchLimit) {
         let mut map = self
             .peer_limits
@@ -323,6 +325,8 @@ impl ShardForwarder for FlightForwarder {
             let mut total_written = 0u64;
 
             for attempt in 0..=MAX_LIMIT_ADAPT_RETRIES {
+                // TODO(bwplotka): #102 Offload compaction and Flight IPC encoding off Tokio worker
+                // threads once measured with `benchfmt`.
                 let remaining = if offset == 0 {
                     batch.clone()
                 } else {
@@ -592,6 +596,8 @@ async fn send_flight_frames(
     request.metadata_mut().insert(TENANT_HEADER, tenant_header);
     request.set_timeout(timeout);
 
+    // TODO(bwplotka): #98 Read `x-prometheus-max-batch-bytes` from the `do_put` response metadata
+    // so raised limits on static endpoints or reused IPs take effect without restarting.
     let response = client
         .do_put(request)
         .await
@@ -642,6 +648,8 @@ fn map_flight_status(status: Status, max_batch_bytes: usize) -> IngestError {
         | Code::Cancelled
         | Code::Unknown => IngestError::Unavailable(status.message().to_owned()),
         Code::InvalidArgument => IngestError::InvalidRequest(status.message().to_owned()),
+        // TODO(bwplotka): #99 Keep this aligned with `crates/ingest/src/ingest_api.rs` if pinned
+        // `expected_schema` mismatches switch to `FailedPrecondition` as a retryable error.
         Code::FailedPrecondition | Code::AlreadyExists | Code::NotFound => {
             IngestError::InvalidRequest(format!("{}: {}", status.code(), status.message()))
         }

@@ -74,6 +74,8 @@ impl HttpState {
         Ok(self)
     }
 
+    // TODO(bwplotka): #100 Split `/-/ready` state from write acceptance so `/api/v1/write` keeps
+    // serving during a configurable shutdown drain delay.
     /// Marks the router as draining (`/-/ready` returns 503).
     pub fn set_stopping(&self) {
         self.ready.store(false, Ordering::Release);
@@ -138,12 +140,16 @@ async fn rw2_write_handler(
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
 
+    // TODO(bwplotka): #97 Acquire a global in-flight request or byte budget before reading the
+    // body and shed overload with HTTP 503.
     let max_bytes = state.rw2_config.max_compressed_bytes();
     let raw_body = match read_bounded_body(body, max_bytes, state.body_read_timeout).await {
         Ok(bytes) => bytes,
         Err((status, msg)) => return (status, msg).into_response(),
     };
 
+    // TODO(bwplotka): #102 Reuse `Rw2Decoder` scratch buffers via a thread-local or bounded pool
+    // and offload decompression and decoding off Tokio workers with `benchfmt` benchmarks.
     let mut decoder = Rw2Decoder::new(state.rw2_config.clone());
     let (decoded, _) = match decoder.decode_http(content_type, encodings, &raw_body) {
         Ok(out) => out,
@@ -453,6 +459,8 @@ impl FlightService for RouterOtapFlightService {
         &self,
         request: TonicRequest<Streaming<FlightData>>,
     ) -> Result<TonicResponse<Self::DoPutStream>, Status> {
+        // TODO(bwplotka): #97 Hold a cross-connection stream permit inside the returned
+        // `DoPutStream` so long-lived OTAP streams stay bounded across connections.
         let override_tenant = {
             let tenant = extract_grpc_tenant(request.metadata(), &self.default_tenant)?;
             (tenant != self.default_tenant).then(|| tenant.to_owned())

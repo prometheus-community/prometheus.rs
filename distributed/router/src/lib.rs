@@ -270,6 +270,8 @@ impl Router {
             return Err(RouterError::NoPeers);
         }
 
+        // TODO(bwplotka): #102 Offload `partition_batch_by_shard` off Tokio worker threads
+        // alongside decode and encode once measured with `benchfmt`.
         let partitions = partition_batch_by_shard(
             tenant_id,
             batch,
