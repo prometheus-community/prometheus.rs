@@ -308,7 +308,8 @@ pub struct PruneQuery {
     pub min_ts: i64,
     /// Inclusive upper bound timestamp in Unix milliseconds.
     pub max_ts: i64,
-    /// Optional set of target metric names (`__name__`); `None` matches all metric names.
+    /// Optional set of target metric names (`__name__`); `None` matches all metric names, and an
+    /// empty `Some` matches no files.
     pub metric_names: Option<Vec<String>>,
     /// Resolution tier to query.
     pub resolution: Resolution,
@@ -331,6 +332,10 @@ impl PruneQuery {
     }
 
     /// Restricts pruning to files containing at least one metric in `names`.
+    ///
+    /// Passing an empty iterator sets [`Self::metric_names`] to `Some(vec![])`, which matches no
+    /// files (for example when a selector's `__name__` matcher resolves to an empty set). Omit
+    /// this call or leave `metric_names` as `None` to match all metric names.
     #[must_use]
     pub fn with_metric_names<I, S>(mut self, names: I) -> Self
     where
