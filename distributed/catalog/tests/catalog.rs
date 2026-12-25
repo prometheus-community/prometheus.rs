@@ -1556,7 +1556,7 @@ async fn register_l0_skips_checkpoints_and_compaction_checkpoints_on_version_del
     assert_eq!(ingester_store.commit_get_calls.load(Ordering::Relaxed), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn catalog_view_serves_cached_snapshot_within_max_staleness_and_refreshes_after() {
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();
@@ -1612,8 +1612,8 @@ async fn catalog_view_serves_cached_snapshot_within_max_staleness_and_refreshes_
     }
     assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 0);
 
-    // Waiting past `max_staleness` triggers a single refresh on the next read.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Advancing past `max_staleness` triggers a single refresh on the next read.
+    tokio::time::advance(Duration::from_millis(100)).await;
     let active = view
         .prune_files(&PruneQuery::new("t1", 0, 1_000))
         .await
