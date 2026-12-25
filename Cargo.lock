@@ -3186,6 +3186,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "prometheus-router"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-flight",
+ "arrow-schema",
+ "arrow-select",
+ "axum",
+ "futures-util",
+ "parquet-variant",
+ "prometheus-ingest",
+ "prometheus-schema",
+ "snap",
+ "thiserror",
+ "tokio",
+ "tonic",
+ "tower",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "prometheus-schema"
 version = "0.1.0"
 dependencies = [
