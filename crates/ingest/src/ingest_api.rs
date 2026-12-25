@@ -232,7 +232,7 @@ pub fn decode_ingest_flight_data(
     messages: &[FlightData],
     max_batch_bytes: usize,
 ) -> Result<Vec<IngestRequest>, IngestError> {
-    let mut decoder = IngestStreamDecoder::new(max_batch_bytes, None, None);
+    let mut decoder = IngestStreamDecoder::with_schema(max_batch_bytes, None, None);
     let mut out = Vec::new();
     for msg in messages {
         if let Some(req) = decoder.push_frame(msg)? {
@@ -375,8 +375,13 @@ fn ingest_error_from_status(status: Status) -> IngestError {
     }
 }
 
-/// Stateful incremental Arrow IPC decoder for a single `IngestAPI` Flight `do_put` stream.
-struct IngestStreamDecoder {
+/// Stateful, bounded Arrow IPC decoder for the frames of one `IngestAPI` Flight `do_put` stream.
+///
+/// [`IngestFlightService`] drives one decoder per stream. Receivers that must admit each frame
+/// before reading it, for example to reserve memory for it, can drive one themselves: read a frame
+/// from the stream, pass it to [`push_frame`](Self::push_frame), and hand each returned
+/// [`IngestRequest`] to their sink. The decoder keeps no frame and no batch between calls.
+pub struct IngestStreamDecoder {
     max_batch_bytes: usize,
     expected_schema: Option<SchemaRef>,
     header_tenant: Option<String>,
@@ -386,7 +391,38 @@ struct IngestStreamDecoder {
 }
 
 impl IngestStreamDecoder {
-    fn new(
+    /// Creates a decoder that rejects a batch of more than `max_batch_bytes` of IPC payload with
+    /// [`IngestError::PayloadTooLarge`].
+    ///
+    /// With `expected`, a stream's schema must match the schema of that [`SchemaConfig`];
+    /// without it, any canonical `chunk_hot_variant_v1` schema is accepted. `header_tenant` is the
+    /// stream's validated [`TENANT_HEADER`], see [`parse_tenant_header`]. A tenant in the
+    /// `FlightDescriptor` path must match it, and without either the tenant is
+    /// [`DEFAULT_TENANT_ID`].
+    pub fn new(
+        max_batch_bytes: usize,
+        expected: Option<&SchemaConfig>,
+        header_tenant: Option<String>,
+    ) -> Result<Self, IngestError> {
+        if max_batch_bytes == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_batch_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        Ok(Self::with_schema(
+            max_batch_bytes,
+            expected.map(hot_variant_schema),
+            header_tenant,
+        ))
+    }
+
+    /// Returns the most IPC payload bytes accepted per batch.
+    #[must_use]
+    pub const fn max_batch_bytes(&self) -> usize {
+        self.max_batch_bytes
+    }
+
+    fn with_schema(
         max_batch_bytes: usize,
         expected_schema: Option<SchemaRef>,
         header_tenant: Option<String>,
@@ -401,7 +437,11 @@ impl IngestStreamDecoder {
         }
     }
 
-    fn push_frame(&mut self, msg: &FlightData) -> Result<Option<IngestRequest>, IngestError> {
+    /// Feeds one `FlightData` frame of the stream to the decoder.
+    ///
+    /// Returns the decoded [`IngestRequest`] for a record batch frame, and `None` for a schema
+    /// frame. After an error, the stream must be aborted.
+    pub fn push_frame(&mut self, msg: &FlightData) -> Result<Option<IngestRequest>, IngestError> {
         let frame_bytes = msg.data_header.len().saturating_add(msg.data_body.len());
         self.buffered_bytes = self.buffered_bytes.saturating_add(frame_bytes);
         if self.buffered_bytes > self.max_batch_bytes {
@@ -675,7 +715,9 @@ type BoxedStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'sta
 ///
 /// Rejects empty, non-ASCII, and repeated headers so malformed tenant headers never fall back to
 /// [`DEFAULT_TENANT_ID`].
-fn parse_tenant_header(metadata: &tonic::metadata::MetadataMap) -> Result<Option<String>, Status> {
+pub fn parse_tenant_header(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<Option<String>, Status> {
     let mut values = metadata.get_all(TENANT_HEADER).iter();
     let Some(value) = values.next() else {
         return Ok(None);
@@ -762,7 +804,7 @@ impl<S: IngestSink> FlightService for IngestFlightService<S> {
 
         let state = DoPutState {
             stream: request.into_inner(),
-            decoder: IngestStreamDecoder::new(
+            decoder: IngestStreamDecoder::with_schema(
                 self.max_batch_bytes,
                 self.expected_schema.clone(),
                 header_tenant,

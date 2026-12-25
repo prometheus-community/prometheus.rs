@@ -36,6 +36,12 @@ use crate::{
     validate_matching_schema,
 };
 
+/// Prefix of the temporary sibling files that [`write_vortex_file`] creates and renames into place.
+///
+/// A crash between creating one and renaming it leaves it behind. Callers that own the directory
+/// can remove files with this prefix on startup.
+pub const TEMP_FILE_PREFIX: &str = ".prom-vortex.tmp.";
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn build_write_options(
@@ -204,7 +210,7 @@ async fn create_temp_sibling(path: &Path) -> std::io::Result<(std::fs::File, Tem
             // containers) do not collide with leftover temp files from earlier runs.
             let nonce = RandomState::new().hash_one((pid, seq));
             let tmp_path =
-                target.with_file_name(format!(".prom-vortex.tmp.{pid}.{nonce:016x}.{seq}"));
+                target.with_file_name(format!("{TEMP_FILE_PREFIX}{pid}.{nonce:016x}.{seq}"));
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

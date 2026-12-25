@@ -34,6 +34,14 @@ use crate::{Error, Result, SealedTable, Snapshot};
 
 static NEXT_TABLE_ID: AtomicU32 = AtomicU32::new(0);
 
+/// Series slots that eviction scans while holding the registry lock, before it lets writers in.
+#[cfg(not(test))]
+const EVICT_SCAN_SLOTS: usize = 16 << 10;
+/// A few slots in tests, so that tables of a few dozen series take many scans, and concurrent
+/// evictions overlap often enough for the tests to catch them running at the same time.
+#[cfg(test)]
+const EVICT_SCAN_SLOTS: usize = 3;
+
 /// Most segments that a table can have, because a batch cannot hold more than `i32::MAX` samples.
 const MAX_TABLE_SEGMENTS: usize = i32::MAX as usize / SEGMENT_LEN;
 
@@ -221,25 +229,30 @@ pub(crate) struct Inner {
     /// Held while building a batch, so that the working memory of builds does not add up. Tables of
     /// different tenants share it.
     build: Arc<Mutex<()>>,
+    /// Held while evicting, so that one eviction cannot free the series that another is still
+    /// retiring before that one starts its epoch.
+    evicting: Mutex<()>,
 }
 
 impl MemTable {
     /// Creates an empty table whose batches follow `config`.
     #[must_use]
     pub fn new(config: SchemaConfig, limits: Limits) -> Self {
-        Self::with_shared(config, limits, None, Arc::default(), 0)
+        Self::with_shared(config, limits, None, None, Arc::default(), 0)
     }
 
-    /// Creates a table that shares a budget and a build lock with others, and whose first sealed table
-    /// gets the id `first_table`.
+    /// Creates a table that shares budgets and a build lock with others, and whose first sealed table
+    /// gets the id `first_table`. Series count in `total`, and samples in `samples`, which must count
+    /// in `total` too.
     pub(crate) fn with_shared(
         config: SchemaConfig,
         limits: Limits,
         total: Option<Arc<Budget>>,
+        samples: Option<Arc<Budget>>,
         build: Arc<Mutex<()>>,
         first_table: u64,
     ) -> Self {
-        let registry = SeriesRegistry::new(Budget::new(limits.max_series_bytes, total.clone()));
+        let registry = SeriesRegistry::new(Budget::new(limits.max_series_bytes, total));
         let max_table_segments =
             (limits.max_table_samples / SEGMENT_LEN).clamp(1, MAX_TABLE_SEGMENTS);
         let inner = Inner {
@@ -252,9 +265,10 @@ impl MemTable {
             skipped: Duration::ZERO,
             states: Arc::clone(registry.states()),
             registry: RwLock::new(registry),
-            budget: Arc::new(Budget::new(limits.max_sample_bytes, total)),
+            budget: Arc::new(Budget::new(limits.max_sample_bytes, samples)),
             log: Mutex::new(Log::new(max_table_segments * SEGMENT_LEN, first_table)),
             build,
+            evicting: Mutex::new(()),
         };
         Self {
             inner: Arc::new(inner),
@@ -304,6 +318,12 @@ impl MemTable {
         self.len() == 0
     }
 
+    /// Returns the samples after which a table is sealed: [`Limits::max_table_samples`] after
+    /// rounding and capping. A [`len`](Self::len) of at least this means a table is sealed.
+    pub fn max_table_samples(&self) -> usize {
+        self.inner.max_table_segments * SEGMENT_LEN
+    }
+
     /// Returns the memory used by samples, including those staged in appenders or held by snapshots.
     /// Never exceeds [`Limits::max_sample_bytes`].
     pub fn sample_bytes(&self) -> usize {
@@ -325,8 +345,24 @@ impl MemTable {
         })
     }
 
-    /// Returns an id that is higher than that of every table sealed so far.
-    pub(crate) fn next_sealed_id(&self) -> u64 {
+    /// Returns how long the oldest sample that is committed and not flushed has been in the table,
+    /// or `None` if all committed samples have been flushed.
+    ///
+    /// Samples of a table that is being flushed count until [`SealedTable::finish`] returns.
+    ///
+    /// [`SealedTable::finish`]: crate::SealedTable::finish
+    pub fn unflushed_age(&self) -> Option<Duration> {
+        let since_ms = self.inner.log().unflushed_since_ms()?;
+        let now_ms = self.inner.now_ms();
+        Some(Duration::from_millis(now_ms.saturating_sub(since_ms)))
+    }
+
+    /// Returns an id that is higher than that of every table sealed so far, see
+    /// [`SealedTable::id`](crate::SealedTable::id).
+    ///
+    /// Read it right after [`rotate`](Self::rotate) to flush only the tables sealed until then,
+    /// while writers keep sealing new ones.
+    pub fn next_sealed_id(&self) -> u64 {
         self.inner.log().active_id()
     }
 
@@ -342,13 +378,33 @@ impl MemTable {
     ///
     /// Returns `false` if there are no samples to seal. Commits also seal tables that reach
     /// [`Limits::max_table_samples`], so this is only needed to limit how long samples stay in memory.
+    ///
+    /// If there are none, it evicts idle series instead, because no flush would do it then. That
+    /// scans all series, so callers that must not block use [`seal`](Self::seal) and
+    /// [`evict_idle`](Self::evict_idle) instead.
     pub fn rotate(&self) -> bool {
-        let sealed = self.inner.log().rotate(self.inner.now_ms());
+        let sealed = self.seal();
         if !sealed {
-            // Without samples there are no flushes that would do it.
-            self.inner.evict_idle();
+            self.evict_idle();
         }
         sealed
+    }
+
+    /// Like [`rotate`](Self::rotate), but never evicts idle series. Takes the log lock only, so it
+    /// is cheap enough for async code.
+    pub fn seal(&self) -> bool {
+        self.inner.log().rotate(self.inner.now_ms())
+    }
+
+    /// Evicts series that have been idle for [`Limits::series_idle_timeout`], as
+    /// [`SealedTable::finish`](crate::SealedTable::finish) does after every flush. Tables without
+    /// samples are not flushed, so call this, or [`rotate`](Self::rotate), to evict their series.
+    ///
+    /// This scans all series, releasing the registry lock in between, so it can take milliseconds
+    /// for millions of series; keep it off async workers. Does nothing while another eviction of
+    /// this table runs.
+    pub fn evict_idle(&self) {
+        self.inner.evict_idle();
     }
 
     /// Returns the oldest sealed table that no other [`SealedTable`] exists for.
@@ -400,29 +456,57 @@ impl Inner {
     ///
     /// The log lock orders this with appenders. Those that start after the new epoch see that a series
     /// is retired and reject its references. Nothing is freed until the samples of all others are gone.
+    ///
+    /// Slots are scanned [`EVICT_SCAN_SLOTS`] at a time, releasing the registry lock in between, so
+    /// that a table with millions of series does not block its writers for the whole scan. Appenders
+    /// may already stage samples between retiring and the new epoch, so the epoch protocol does not
+    /// depend on holding the lock throughout. If another eviction is running, this does nothing.
     fn evict_idle(&self) {
-        let mut registry = self.registry_mut();
-        let (old_samples_gone, flushed_until_ms) = {
-            let log = self.log();
-            (log.old_samples_gone(), log.flushed_until_ms(self.now_ms()))
+        let Ok(_evicting) = self.evicting.try_lock() else {
+            return;
         };
-        if registry.has_retired() {
-            if !old_samples_gone {
-                return;
-            }
-            registry.free_retired();
-        }
-        // Only flushed samples count as use so far, so measure idle time up to the last flush.
-        if registry.retire_idle(flushed_until_ms, self.series_idle_timeout) {
-            let old_samples_gone = {
-                let mut log = self.log();
-                log.start_epoch();
-                log.old_samples_gone()
+        let flushed_until_ms = {
+            let mut registry = self.registry_mut();
+            let (old_samples_gone, flushed_until_ms) = {
+                let log = self.log();
+                (log.old_samples_gone(), log.flushed_until_ms(self.now_ms()))
             };
-            // Without anything from before the epoch, there is no need to wait for the next call.
-            if old_samples_gone {
+            if registry.has_retired() {
+                if !old_samples_gone {
+                    return;
+                }
                 registry.free_retired();
             }
+            flushed_until_ms
+        };
+        // Only flushed samples count as use so far, so measure idle time up to the last flush.
+        let mut next = 0;
+        loop {
+            let mut registry = self.registry_mut();
+            next = registry.retire_idle(
+                next,
+                EVICT_SCAN_SLOTS,
+                flushed_until_ms,
+                self.series_idle_timeout,
+            );
+            if next < registry.num_slots() {
+                drop(registry);
+                // Let writers that wait for the lock take it before the next part.
+                std::thread::yield_now();
+                continue;
+            }
+            if registry.has_retired() {
+                let old_samples_gone = {
+                    let mut log = self.log();
+                    log.start_epoch();
+                    log.old_samples_gone()
+                };
+                // Without anything from before the epoch, there is no need to wait for the next call.
+                if old_samples_gone {
+                    registry.free_retired();
+                }
+            }
+            return;
         }
     }
 
@@ -468,6 +552,18 @@ impl Inner {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// What [`Appender::append_chunk_batch_partial`] staged and what it left out.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PartialAppend {
+    /// Samples staged.
+    pub samples: usize,
+    /// Series left out because they did not fit in [`Limits::max_series_bytes`].
+    pub rejected_series: usize,
+    /// Samples of those series.
+    pub rejected_samples: usize,
 }
 
 /// Stages samples for a [`MemTable`] and commits them atomically.
@@ -525,7 +621,7 @@ impl Appender<'_> {
         series.iter().try_for_each(|&series| self.check(series))?;
         let indexes = series.iter().map(|series| series.index);
         let segments = self.allocate(values.len())?;
-        self.stage(segments, indexes, timestamps_ms, values);
+        self.stage(&mut segments.into_iter(), indexes, timestamps_ms, values);
         Ok(())
     }
 
@@ -552,7 +648,7 @@ impl Appender<'_> {
                 .map(|series| series.index)
         })?;
         self.stage(
-            segments,
+            &mut segments.into_iter(),
             samples.series.iter().copied(),
             &samples.timestamps,
             &samples.values,
@@ -571,28 +667,67 @@ impl Appender<'_> {
     /// all samples or none. Series are only registered once the batch is validated and there is
     /// room for all samples, but stay registered if a later registration fails.
     pub fn append_chunk_batch(&mut self, batch: &RecordBatch) -> Result<usize> {
+        self.stage_chunk_batch(batch, |_| false)
+            .map(|staged| staged.samples)
+    }
+
+    /// Like [`append_chunk_batch`](Self::append_chunk_batch), but leaves out the rows whose new
+    /// series does not fit in [`Limits::max_series_bytes`] instead of failing, and stages the rest.
+    ///
+    /// This is what Remote Write receivers need: a sender cannot fix a series limit by retrying,
+    /// so rejecting the whole batch would also drop the samples of series that fit. Other errors,
+    /// including [`Error::TotalFull`] while registering a series, still fail the whole batch.
+    pub fn append_chunk_batch_partial(&mut self, batch: &RecordBatch) -> Result<PartialAppend> {
+        self.stage_chunk_batch(batch, |e| matches!(e, Error::SeriesFull))
+    }
+
+    fn stage_chunk_batch(
+        &mut self,
+        batch: &RecordBatch,
+        skip: impl Fn(&Error) -> bool,
+    ) -> Result<PartialAppend> {
         let Some(chunks) = ChunkBatch::open(batch)? else {
-            return Ok(0);
+            return Ok(PartialAppend::default());
         };
         // Reserve memory before registering, so that rejected batches do not leave series behind.
         let segments = self.allocate(chunks.num_samples())?;
         let table = self.table;
         let resolved = chunks.resolve(|name, labels| {
             // This reference needs no check: while this appender runs, the slot is not freed.
-            table
-                .register(name, labels.iter().copied())
-                .map(|series| series.index)
+            match table.register(name, labels.iter().copied()) {
+                Ok(series) => Ok(Some(series.index)),
+                Err(e) if skip(&e) => Ok(None),
+                Err(e) => Err(e),
+            }
         })?;
-        self.stage(
-            segments,
-            resolved
-                .chunks
-                .iter()
-                .flat_map(|c| std::iter::repeat_n(c.slot, c.len)),
-            resolved.timestamps,
-            resolved.values,
-        );
-        Ok(resolved.timestamps.len())
+        let mut segments = segments.into_iter();
+        if resolved.skipped_series == 0 {
+            self.stage(
+                &mut segments,
+                resolved
+                    .chunks
+                    .iter()
+                    .flat_map(|c| std::iter::repeat_n(c.slot, c.len)),
+                resolved.timestamps,
+                resolved.values,
+            );
+        } else {
+            // The segments left over for skipped rows are dropped, which releases their memory.
+            for c in &resolved.chunks {
+                let range = c.offset..c.offset + c.len;
+                self.stage(
+                    &mut segments,
+                    std::iter::repeat_n(c.slot, c.len),
+                    &resolved.timestamps[range.clone()],
+                    &resolved.values[range],
+                );
+            }
+        }
+        Ok(PartialAppend {
+            samples: resolved.timestamps.len() - resolved.skipped_samples,
+            rejected_series: resolved.skipped_series,
+            rejected_samples: resolved.skipped_samples,
+        })
     }
 
     #[inline]
@@ -629,12 +764,11 @@ impl Appender<'_> {
     /// [`allocate`](Self::allocate).
     fn stage(
         &mut self,
-        segments: Vec<Segment>,
+        segments: &mut impl Iterator<Item = Segment>,
         mut series: impl Iterator<Item = u32>,
         mut timestamps: &[i64],
         mut values: &[f64],
     ) {
-        let mut segments = segments.into_iter();
         while !values.is_empty() {
             if self.staged.last().is_none_or(|last| last.room() == 0) {
                 self.staged.extend(segments.next());
@@ -923,6 +1057,7 @@ mod tests {
             ..LIMITS
         });
         let max = 2 * SEGMENT_LEN;
+        assert_eq!(table.max_table_samples(), max);
         let up = table.register("up", []).unwrap();
         let mut appender = table.appender();
         let (staged, err) = fill(&mut appender, up);
@@ -946,7 +1081,7 @@ mod tests {
                 max_table_samples,
                 ..LIMITS
             });
-            let max = table.inner.max_table_segments * SEGMENT_LEN;
+            let max = table.max_table_samples();
             assert!(i32::try_from(max).is_ok());
             assert!(i32::try_from(max + SEGMENT_LEN).is_err());
         }
@@ -1186,6 +1321,35 @@ mod tests {
     }
 
     #[test]
+    fn unflushed_age_counts_from_the_oldest_unflushed_commit() {
+        const SECOND: Duration = Duration::from_secs(1);
+        let mut table = table(LIMITS);
+        let up = table.register("up", []).unwrap();
+        assert_eq!(table.unflushed_age(), None);
+        // Idle for a while: the first commit after that is not old yet.
+        advance(&mut table, 60 * SECOND);
+        assert!(!table.rotate());
+        let mut appender = table.appender();
+        appender.append(up, Sample::new(1, 1.0)).unwrap();
+        appender.commit();
+        assert!(table.unflushed_age().unwrap() < SECOND);
+
+        advance(&mut table, 5 * SECOND);
+        assert!(table.rotate());
+        let mut appender = table.appender();
+        appender.append(up, Sample::new(2, 1.0)).unwrap();
+        appender.commit();
+        // The sealed table is still waiting, and so is it while it is flushed.
+        let sealed = table.next_flush().unwrap();
+        assert!(table.unflushed_age().unwrap() >= 5 * SECOND);
+        sealed.finish();
+        assert!(table.unflushed_age().unwrap() < SECOND);
+        table.rotate();
+        table.next_flush().unwrap().finish();
+        assert_eq!(table.unflushed_age(), None);
+    }
+
+    #[test]
     fn flushed_samples_keep_series_from_being_evicted() {
         const SECOND: Duration = Duration::from_secs(1);
         let mut table = table(Limits {
@@ -1234,6 +1398,53 @@ mod tests {
         commit(&table, &[(up, 1, 1.0)]);
         assert_eq!(flush_all(&table).len(), 1);
         assert!(table.is_unused());
+    }
+
+    #[test]
+    fn sealing_never_evicts() {
+        let mut table = table(EVICT_AT_ONCE);
+        table.register("a", []).unwrap();
+        assert!(!table.seal());
+        assert!(!table.inner.registry().is_empty(), "sealing evicted");
+        table.evict_idle();
+        assert!(table.is_unused());
+
+        // A table with samples is sealed, and nothing is evicted before its flush.
+        let up = table.register("up", []).unwrap();
+        commit(&table, &[(up, 1, 1.0)]);
+        assert!(table.seal());
+        assert!(!table.seal(), "nothing is left to seal");
+        assert!(!table.inner.registry().is_empty());
+        assert_eq!(flush_all(&table).len(), 1);
+        assert!(table.is_unused());
+    }
+
+    #[test]
+    fn evicts_more_series_than_one_scan_covers() {
+        let table = MemTable::new(
+            SchemaConfig::default(),
+            Limits {
+                max_series_bytes: 256 << 20,
+                ..EVICT_AT_ONCE
+            },
+        );
+        let ids: Vec<String> = (0..2 * EVICT_SCAN_SLOTS + 5)
+            .map(|i| i.to_string())
+            .collect();
+        let refs: Vec<_> = ids
+            .iter()
+            .map(|id| table.register("up", [("id", id.as_str())]).unwrap())
+            .collect();
+        // Nothing to seal, so this evicts, in several scans.
+        assert!(!table.rotate());
+        for series in [refs[0], refs[EVICT_SCAN_SLOTS + 1], refs[refs.len() - 1]] {
+            assert!(matches!(
+                table.appender().append(series, Sample::new(1, 1.0)),
+                Err(Error::UnknownSeries)
+            ));
+        }
+        // Only the 8 bytes of state per slot of the peak are left.
+        assert_eq!(table.series_bytes(), 8 * ids.len());
     }
 
     #[test]

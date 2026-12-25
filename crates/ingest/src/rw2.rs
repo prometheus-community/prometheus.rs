@@ -92,6 +92,31 @@ const MIN_ZSTD_WINDOW_BYTES: u64 = 1024;
 /// fan-out.
 pub const DEFAULT_MAX_EXPANDED_LABEL_BYTES: usize = 4 * DEFAULT_MAX_BODY_BYTES;
 
+/// Limits of one [`Rw2Decoder::decode_http_with_limits`] call that are tighter than its
+/// [`Rw2Config`], for example to keep a request within the memory reserved for it.
+///
+/// Each limit only tightens the matching [`Rw2Config`] limit, never raises it. Exceeding either
+/// fails with [`IngestError::PayloadTooLarge`] carrying the exceeded limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecodeLimits {
+    /// Maximum decompressed protobuf payload size in bytes.
+    pub max_decoded_bytes: usize,
+    /// Maximum total expanded label bytes across all emitted chunks.
+    pub max_expanded_label_bytes: usize,
+}
+
+impl DecodeLimits {
+    /// Creates limits for one call.
+    #[must_use]
+    pub const fn new(max_decoded_bytes: usize, max_expanded_label_bytes: usize) -> Self {
+        Self {
+            max_decoded_bytes,
+            max_expanded_label_bytes,
+        }
+    }
+}
+
 /// Configuration for [`Rw2Decoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rw2Config {
@@ -125,6 +150,13 @@ impl Rw2Config {
     #[must_use]
     pub const fn ingest(&self) -> &IngestConfig {
         &self.ingest
+    }
+
+    /// Returns the per-call limits that this configuration allows at most.
+    #[inline]
+    #[must_use]
+    pub const fn decode_limits(&self) -> DecodeLimits {
+        DecodeLimits::new(self.max_decoded_bytes, self.max_expanded_label_bytes)
     }
 
     /// Returns the maximum allowed compressed HTTP request body size in bytes.
@@ -552,11 +584,31 @@ impl Rw2Decoder {
     where
         I: IntoIterator<Item = &'a str>,
     {
+        self.decode_http_with_limits(
+            content_type,
+            content_encodings,
+            body,
+            self.config.decode_limits(),
+        )
+    }
+
+    /// Like [`decode_http`](Self::decode_http), but with `limits` tightening the configured
+    /// decompressed size and expanded label limits for this call.
+    pub fn decode_http_with_limits<'a, I>(
+        &mut self,
+        content_type: &str,
+        content_encodings: I,
+        body: &[u8],
+        limits: DecodeLimits,
+    ) -> Result<(PromBatch, IngestStats), IngestError>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
         // Validate Content-Type before Content-Encoding and before decompressing so unsupported
         // media types fail fast with 415 per RW 2.0.
         parse_rw2_content_type(content_type)?;
         let encoding = parse_content_encoding(content_encodings)?;
-        self.decode_compressed(encoding, body)
+        self.decode_compressed_with_limits(encoding, body, limits)
     }
 
     /// Decompresses a Snappy- or Zstd-encoded RW 2.0 protobuf body and converts it into Arrow.
@@ -565,16 +617,27 @@ impl Rw2Decoder {
         encoding: Compression,
         compressed: &[u8],
     ) -> Result<(PromBatch, IngestStats), IngestError> {
+        self.decode_compressed_with_limits(encoding, compressed, self.config.decode_limits())
+    }
+
+    fn decode_compressed_with_limits(
+        &mut self,
+        encoding: Compression,
+        compressed: &[u8],
+        limits: DecodeLimits,
+    ) -> Result<(PromBatch, IngestStats), IngestError> {
         let raw = self.decompressor.decompress(
             encoding,
             compressed,
             self.config.max_compressed_bytes,
-            self.config.max_decoded_bytes,
+            limits.max_decoded_bytes.min(self.config.max_decoded_bytes),
             self.config.max_zstd_window_bytes,
         )?;
         let result = self.scratch.decode_protobuf_bytes(
             &self.config.ingest,
-            self.config.max_expanded_label_bytes,
+            limits
+                .max_expanded_label_bytes
+                .min(self.config.max_expanded_label_bytes),
             raw,
         );
         // Release raw wire bytes immediately and trim oversized scratch buffers after spikes.
@@ -1918,6 +1981,69 @@ mod tests {
         let mut ok_decoder = Rw2Decoder::new(ok_cfg);
         let (ok_decoder_out, _) = ok_decoder.decode_protobuf(&wire).unwrap();
         assert_eq!(ok_decoder_out.batch.num_rows(), 16);
+    }
+
+    #[test]
+    fn per_call_limits_tighten_but_never_raise_the_config() {
+        let big_name = "m".repeat(2048);
+        let series: Vec<TestTimeSeries> = (0..16)
+            .map(|i| TestTimeSeries {
+                labels_refs: vec![1, 2],
+                samples: vec![TestSample {
+                    value: i as f64,
+                    timestamp: 1_000 + i,
+                    start_timestamp: 0,
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let wire = make_req(&["", "__name__", &big_name], series).encode_to_vec();
+        let body = snap::raw::Encoder::new().compress_vec(&wire).unwrap();
+        assert_eq!(
+            crate::decoded_len_hint(Compression::Snappy, &body),
+            Some(wire.len())
+        );
+        assert_eq!(crate::decoded_len_hint(Compression::Zstd, &body), None);
+        assert_eq!(crate::decoded_len_hint(Compression::Snappy, &[0x80]), None);
+        // A 4-byte header that declares 6 MiB cannot be a valid block, so it declares nothing.
+        let mut forged = Vec::new();
+        let mut len = 6usize << 20;
+        while len >= 0x80 {
+            forged.push((len as u8) | 0x80);
+            len >>= 7;
+        }
+        forged.push(len as u8);
+        assert_eq!(forged.len(), 4);
+        assert_eq!(crate::decoded_len_hint(Compression::Snappy, &forged), None);
+
+        let mut decoder = Rw2Decoder::default();
+        let decode = |decoder: &mut Rw2Decoder, limits| {
+            decoder.decode_http_with_limits(RW2_CONTENT_TYPE, ["snappy"], &body, limits)
+        };
+        // The expanded metric names take 32 KiB.
+        let err = decode(&mut decoder, DecodeLimits::new(wire.len(), 16 * 1024)).unwrap_err();
+        assert!(
+            matches!(err, IngestError::PayloadTooLarge { limit: 16384 }),
+            "got: {err}"
+        );
+        let err = decode(&mut decoder, DecodeLimits::new(wire.len() - 1, 1 << 20)).unwrap_err();
+        assert!(
+            matches!(err, IngestError::PayloadTooLarge { limit } if limit == wire.len() - 1),
+            "got: {err}"
+        );
+        let (ok, _) = decode(&mut decoder, DecodeLimits::new(wire.len(), 32 * 1024)).unwrap();
+        assert_eq!(ok.batch.num_rows(), 16);
+
+        // Limits above the config do not raise it.
+        let cfg = Rw2Config::default()
+            .with_max_expanded_label_bytes(16 * 1024)
+            .unwrap();
+        let mut tight = Rw2Decoder::new(cfg);
+        let err = decode(&mut tight, DecodeLimits::new(usize::MAX, usize::MAX)).unwrap_err();
+        assert!(
+            matches!(err, IngestError::PayloadTooLarge { limit: 16384 }),
+            "got: {err}"
+        );
     }
 
     #[test]

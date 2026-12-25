@@ -99,6 +99,8 @@ pub struct Tenants {
     config: SchemaConfig,
     limits: TenantLimits,
     total: Arc<Budget>,
+    /// The part of `total` that samples use.
+    samples: Arc<Budget>,
     build: Arc<Mutex<()>>,
     tables: RwLock<Tables>,
 }
@@ -115,10 +117,15 @@ impl Tenants {
     /// Creates a collection without tenants, whose batches all follow `config`.
     #[must_use]
     pub fn new(config: SchemaConfig, limits: TenantLimits) -> Self {
+        let total = Arc::new(Budget::new(limits.max_total_bytes, None));
         Self {
             config,
             limits,
-            total: Arc::new(Budget::new(limits.max_total_bytes, None)),
+            samples: Arc::new(Budget::new(
+                limits.max_total_bytes,
+                Some(Arc::clone(&total)),
+            )),
+            total,
             build: Arc::default(),
             tables: RwLock::default(),
         }
@@ -149,6 +156,7 @@ impl Tenants {
             self.config.clone(),
             limits,
             Some(Arc::clone(&self.total)),
+            Some(Arc::clone(&self.samples)),
             Arc::clone(&self.build),
             tables.first_table,
         ));
@@ -172,10 +180,32 @@ impl Tenants {
             .collect()
     }
 
+    /// Returns the number of tenants.
+    pub fn len(&self) -> usize {
+        let tables = self.tables.read().unwrap_or_else(PoisonError::into_inner);
+        tables.by_tenant.len()
+    }
+
+    /// Returns `true` if there are no tenants.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Returns the memory used by the samples and series of all tenants. Never exceeds
     /// [`TenantLimits::max_total_bytes`].
     pub fn total_bytes(&self) -> usize {
         self.total.used()
+    }
+
+    /// Returns the memory used by the samples of all tenants, the part of
+    /// [`total_bytes`](Self::total_bytes) that flushing frees.
+    pub fn sample_bytes(&self) -> usize {
+        self.samples.used()
+    }
+
+    /// Returns the memory used by the series of all tenants, which only eviction frees.
+    pub fn series_bytes(&self) -> usize {
+        self.total_bytes().saturating_sub(self.sample_bytes())
     }
 
     /// Removes tenants whose table has neither samples nor series left and is not in use elsewhere.
@@ -250,6 +280,7 @@ mod tests {
         ));
         assert!(matches!(fill(&b, up_b), (4, Error::SamplesFull)));
         assert!(matches!(tenants.table("c"), Err(Error::TooManyTenants)));
+        assert_eq!(tenants.len(), 2);
         assert!(Arc::ptr_eq(&tenants.table("a").unwrap(), &a));
         assert_eq!(
             tenants.total_bytes(),
@@ -285,6 +316,8 @@ mod tests {
         let left: Vec<_> = tenants.tables().into_iter().map(|(t, _)| t).collect();
         assert_eq!(left, [Arc::from("b")]);
         assert_eq!(tenants.total_bytes(), b.sample_bytes() + b.series_bytes());
+        assert_eq!(tenants.sample_bytes(), b.sample_bytes());
+        assert_eq!(tenants.series_bytes(), b.series_bytes());
         drop((b, tenants));
     }
 

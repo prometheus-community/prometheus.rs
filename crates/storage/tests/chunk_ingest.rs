@@ -31,7 +31,7 @@ use prometheus_schema::{
     COL_LABELS, COL_NAME, COL_SAMPLES, ChunkBatchBuilder, STALE_NAN, STALE_NAN_BITS, Sample,
     SchemaConfig, hot_variant_schema,
 };
-use prometheus_storage::{Error, Limits, MemTable};
+use prometheus_storage::{Error, Limits, MemTable, TenantLimits, Tenants};
 
 fn default_limits() -> Limits {
     Limits::new(4 << 20, 65_536, 4 << 20).with_series_idle_timeout(Duration::from_secs(60))
@@ -840,6 +840,168 @@ fn append_chunk_batch_series_full_releases_reserved_samples() {
     assert_eq!(table.sample_bytes(), 0);
     assert!(table.series_bytes() > 0);
     assert!(app.is_empty());
+    app.commit();
+    assert_eq!(table.len(), 0);
+}
+
+#[test]
+fn append_chunk_batch_partial_stages_the_series_that_fit() {
+    // Room for a few series only, so registration fails partway through the batch.
+    let limits = Limits::new(4 << 20, 65_536, 2 << 10);
+    let cfg = SchemaConfig::default();
+    let mut b = ChunkBatchBuilder::new(cfg.clone());
+    for row in 0..100 {
+        let instance = format!("pod-{row:03}");
+        b.push_series(
+            "up",
+            [("instance", instance.as_str())],
+            [Sample::new(1, 1.0), Sample::new(2, row as f64)],
+        )
+        .unwrap();
+    }
+    let batch = b.finish().unwrap().batch;
+
+    let table = MemTable::new(cfg, limits);
+    let mut app = table.appender();
+    let staged = app.append_chunk_batch_partial(&batch).unwrap();
+    assert!(staged.rejected_series > 0 && staged.rejected_series < 100);
+    assert_eq!(staged.rejected_samples, 2 * staged.rejected_series);
+    assert_eq!(staged.samples + staged.rejected_samples, 200);
+    assert_eq!(app.len(), staged.samples);
+    app.commit();
+
+    // Only the series that fit are in the table, each with both of its samples.
+    table.rotate();
+    let sealed = table.next_flush().unwrap();
+    let built = sealed.build().unwrap().batch;
+    let accepted = 100 - staged.rejected_series;
+    assert_eq!(built.num_rows(), accepted);
+    let samples = built.column_by_name(COL_SAMPLES).unwrap().as_list::<i32>();
+    let values = samples
+        .values()
+        .as_struct()
+        .column(1)
+        .as_primitive::<Float64Type>();
+    for row in 0..accepted {
+        assert_eq!(samples.value_length(row), 2);
+        let start = samples.value_offsets()[row] as usize;
+        assert_eq!(values.value(start), 1.0);
+        assert_eq!(values.value(start + 1), row as f64);
+    }
+    sealed.finish();
+    // The segments reserved for the rejected samples were released.
+    assert_eq!(table.sample_bytes(), 0);
+}
+
+/// Samples per memory segment of a `MemTable`.
+const SEGMENT_LEN: usize = 1024;
+/// Bytes reserved per segment: 20 bytes per sample plus a fixed overhead.
+const SEGMENT_BYTES: usize = SEGMENT_LEN * 20 + 256;
+
+/// A batch of series `up{instance="pod-NNN"}` for each row in `rows`, each with `samples`
+/// samples whose values are the row number.
+fn pods_batch(cfg: &SchemaConfig, rows: std::ops::Range<usize>, samples: i64) -> RecordBatch {
+    let mut b = ChunkBatchBuilder::new(cfg.clone());
+    for row in rows {
+        let instance = format!("pod-{row:03}");
+        b.push_series(
+            "up",
+            [("instance", instance.as_str())],
+            (0..samples).map(|ts| Sample::new(ts, row as f64)),
+        )
+        .unwrap();
+    }
+    b.finish().unwrap().batch
+}
+
+/// Flushes `table` and returns, for each series, its row number and sample values.
+fn flushed_pods(table: &MemTable) -> Vec<(usize, Vec<f64>)> {
+    table.rotate();
+    let sealed = table.next_flush().unwrap();
+    let built = sealed.build().unwrap().batch;
+    let samples = built.column_by_name(COL_SAMPLES).unwrap().as_list::<i32>();
+    let mut pods: Vec<_> = decode_series(&built)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, labels))| {
+            let row = labels[0].1["pod-".len()..].parse().unwrap();
+            let values = samples.value(i);
+            let values = values.as_struct().column(1).as_primitive::<Float64Type>();
+            (row, values.values().to_vec())
+        })
+        .collect();
+    sealed.finish();
+    pods.sort_by_key(|(row, _)| *row);
+    pods
+}
+
+#[test]
+fn append_chunk_batch_partial_keeps_known_series_after_rejected_rows() {
+    // Room for a few series only, so registration fails partway through the batch.
+    let limits = Limits::new(4 << 20, 65_536, 2 << 10);
+    let cfg = SchemaConfig::default();
+    // Whole batches, and slices whose sample offsets do not start at zero.
+    for from in [0, 20] {
+        let batch = pods_batch(&cfg, 0..100, 2);
+        let batch = batch.slice(from, batch.num_rows() - from);
+        let table = MemTable::new(cfg.clone(), limits);
+        // Registered before, so it is accepted although it comes after rows that are rejected.
+        table.register("up", [("instance", "pod-090")]).unwrap();
+
+        let mut app = table.appender();
+        let staged = app.append_chunk_batch_partial(&batch).unwrap();
+        assert!(staged.rejected_series > 0, "{from}");
+        app.commit();
+
+        let pods = flushed_pods(&table);
+        assert_eq!(pods.len(), batch.num_rows() - staged.rejected_series);
+        let (last, _) = pods.last().unwrap();
+        assert_eq!(*last, 90, "{from}: {pods:?}");
+        assert!(
+            pods[pods.len() - 2].0 < 89,
+            "{from}: the rows are not contiguous"
+        );
+        for (row, values) in &pods {
+            assert!(*row >= from, "{from}: {row}");
+            assert_eq!(values, &[*row as f64; 2], "{from}: row {row}");
+        }
+    }
+}
+
+#[test]
+fn append_chunk_batch_partial_frees_the_segments_of_rejected_rows_at_once() {
+    let limits = Limits::new(4 << 20, 65_536, 2 << 10);
+    let cfg = SchemaConfig::default();
+    // 5000 samples, which reserve five segments.
+    let batch = pods_batch(&cfg, 0..100, 50);
+    let table = MemTable::new(cfg, limits);
+    let mut app = table.appender();
+    let staged = app.append_chunk_batch_partial(&batch).unwrap();
+    assert!(staged.samples < SEGMENT_LEN, "{staged:?}");
+    // Before the commit, only the segment that holds the staged samples is left.
+    assert_eq!(table.sample_bytes(), SEGMENT_BYTES);
+    app.commit();
+    let pods = flushed_pods(&table);
+    assert_eq!(pods.len() * 50, staged.samples);
+    assert_eq!(table.sample_bytes(), 0);
+}
+
+#[test]
+fn append_chunk_batch_partial_fails_whole_batches_when_all_tenants_are_full() {
+    let cfg = SchemaConfig::default();
+    // Each tenant may hold many series, but all of them together only room for the samples and a
+    // few series.
+    let per_tenant = Limits::new(4 << 20, 65_536, 1 << 20);
+    let tenants = Tenants::new(
+        cfg.clone(),
+        TenantLimits::new(SEGMENT_BYTES + (2 << 10), 10, per_tenant),
+    );
+    let table = tenants.table("a").unwrap();
+    let mut app = table.appender();
+    let res = app.append_chunk_batch_partial(&pods_batch(&cfg, 0..100, 1));
+    assert!(matches!(res, Err(Error::TotalFull)), "{res:?}");
+    assert!(app.is_empty());
+    assert_eq!(table.sample_bytes(), 0);
     app.commit();
     assert_eq!(table.len(), 0);
 }
