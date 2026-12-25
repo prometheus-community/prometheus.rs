@@ -10,10 +10,6 @@ readme = "README.md"
 keywords = ["prometheus", "router", "sharding", "distributed", "arrow-flight"]
 categories = ["network-programming"]
 
-[[bin]]
-name = "prom-router"
-path = "src/main.rs"
-
 [dependencies]
 arrow-array.workspace = true
 arrow-flight.workspace = true

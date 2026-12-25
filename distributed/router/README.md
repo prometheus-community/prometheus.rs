@@ -1,6 +1,6 @@
-# prometheus-router (`prom-router`)
+# prometheus-router
 
-Stateless Rendezvous (HRW) sharding distributor for Distributed Prometheus.rs (#26).
+Stateless Rendezvous (HRW) sharding distributor library for Distributed Prometheus.rs (#26), exposed via `prometheus-distributed route` in [`distributed/cli`](../cli).
 
 Accepts Prometheus Remote Write 2.0 over HTTP (`/api/v1/write`) and OTAP over Arrow Flight `do_put`, normalizes incoming payloads once into canonical `chunk_hot_variant_v1` Arrow batches, partitions rows across live `prom-ingester` peers using Rendezvous (HRW) hashing, compacts view/list buffers per shard, and forwards shard batches concurrently over Arrow Flight `do_put` (RF=1).
 

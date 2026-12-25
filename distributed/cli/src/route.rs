@@ -11,7 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `prom-router`: stateless Rendezvous (HRW) sharding router binary for Distributed Prometheus.rs.
+//! `route` subcommand: stateless Rendezvous (HRW) sharding router for Distributed Prometheus.rs.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -33,7 +33,7 @@ const DEFAULT_DNS_POLL_SECS: u64 = 10;
 const DEFAULT_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(15);
 
 const USAGE: &str = "\
-usage: prom-router [flags]
+usage: prometheus-distributed route [flags]
 
 Stateless Rendezvous (HRW) sharding router for Distributed Prometheus.rs.
 Accepts Remote Write 2.0 (HTTP /api/v1/write) and OTAP (Arrow Flight do_put),
@@ -86,8 +86,8 @@ impl Default for CliConfig {
     }
 }
 
-fn main() -> ExitCode {
-    let cli = match parse_args(std::env::args().skip(1)) {
+pub(crate) fn run_cli(args: impl Iterator<Item = String>) -> ExitCode {
+    let cli = match parse_args(args) {
         Ok(Some(cfg)) => cfg,
         Ok(None) => {
             print!("{USAGE}");
