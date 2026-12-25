@@ -17,6 +17,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::{
@@ -39,10 +40,14 @@ use tonic::{Request as TonicRequest, Response as TonicResponse, Status, Streamin
 
 use crate::{Router, RouterError};
 
+/// Default deadline for reading a complete compressed Remote Write 2.0 HTTP request body.
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Shared HTTP state for `prom-router`.
 pub struct HttpState {
     router: Arc<Router>,
     rw2_config: Rw2Config,
+    body_read_timeout: Duration,
     ready: AtomicBool,
 }
 
@@ -53,8 +58,20 @@ impl HttpState {
         Self {
             router,
             rw2_config,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             ready: AtomicBool::new(true),
         }
+    }
+
+    /// Sets the deadline for reading a complete HTTP request body before returning 408.
+    pub fn with_body_read_timeout(mut self, timeout: Duration) -> Result<Self, RouterError> {
+        if timeout.is_zero() {
+            return Err(RouterError::InvalidConfig(
+                "body_read_timeout must be greater than 0".to_owned(),
+            ));
+        }
+        self.body_read_timeout = timeout;
+        Ok(self)
     }
 
     /// Marks the router as draining (`/-/ready` returns 503).
@@ -122,7 +139,7 @@ async fn rw2_write_handler(
     };
 
     let max_bytes = state.rw2_config.max_compressed_bytes();
-    let raw_body = match read_bounded_body(body, max_bytes).await {
+    let raw_body = match read_bounded_body(body, max_bytes, state.body_read_timeout).await {
         Ok(bytes) => bytes,
         Err((status, msg)) => return (status, msg).into_response(),
     };
@@ -172,7 +189,11 @@ async fn rw2_write_handler(
     }
 }
 
-async fn read_bounded_body(body: Body, max_bytes: usize) -> Result<Bytes, (StatusCode, String)> {
+async fn read_bounded_body(
+    body: Body,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Bytes, (StatusCode, String)> {
     // Reject bodies whose known lower bound already exceeds the limit before reading frames.
     if body.size_hint().lower() > max_bytes as u64 {
         return Err((
@@ -180,37 +201,46 @@ async fn read_bounded_body(body: Body, max_bytes: usize) -> Result<Bytes, (Statu
             format!("request body exceeds maximum compressed size of {max_bytes} bytes"),
         ));
     }
-    let mut stream = body.into_data_stream();
-    let mut first: Option<Bytes> = None;
-    let mut buf: Vec<u8> = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("failed reading request body: {err}"),
-            )
-        })?;
-        if chunk.is_empty() {
-            continue;
-        }
-        let current_len = first.as_ref().map_or(buf.len(), Bytes::len);
-        if current_len.saturating_add(chunk.len()) > max_bytes {
-            return Err((
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("request body exceeds maximum compressed size of {max_bytes} bytes"),
-            ));
-        }
-        if first.is_none() && buf.is_empty() {
-            first = Some(chunk);
-        } else {
-            if let Some(prev) = first.take() {
-                buf.reserve(prev.len().saturating_add(chunk.len()));
-                buf.extend_from_slice(&prev);
+    tokio::time::timeout(timeout, async move {
+        let mut stream = body.into_data_stream();
+        let mut first: Option<Bytes> = None;
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("failed reading request body: {err}"),
+                )
+            })?;
+            if chunk.is_empty() {
+                continue;
             }
-            buf.extend_from_slice(&chunk);
+            let current_len = first.as_ref().map_or(buf.len(), Bytes::len);
+            if current_len.saturating_add(chunk.len()) > max_bytes {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("request body exceeds maximum compressed size of {max_bytes} bytes"),
+                ));
+            }
+            if first.is_none() && buf.is_empty() {
+                first = Some(chunk);
+            } else {
+                if let Some(prev) = first.take() {
+                    buf.reserve(prev.len().saturating_add(chunk.len()));
+                    buf.extend_from_slice(&prev);
+                }
+                buf.extend_from_slice(&chunk);
+            }
         }
-    }
-    Ok(first.unwrap_or_else(|| Bytes::from(buf)))
+        Ok(first.unwrap_or_else(|| Bytes::from(buf)))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            format!("timed out reading request body after {timeout:?}"),
+        )
+    })?
 }
 
 fn validate_tenant_value(raw: &str) -> Result<&str, &'static str> {
@@ -512,7 +542,9 @@ mod tests {
     async fn read_bounded_body_distinguishes_size_limit_from_stream_errors() {
         // Single-chunk and multi-chunk bodies within the limit succeed.
         assert_eq!(
-            read_bounded_body(Body::from("hello"), 5).await.unwrap(),
+            read_bounded_body(Body::from("hello"), 5, DEFAULT_BODY_READ_TIMEOUT)
+                .await
+                .unwrap(),
             Bytes::from_static(b"hello")
         );
         let chunks = futures_util::stream::iter(vec![
@@ -521,14 +553,14 @@ mod tests {
             Ok(Bytes::from_static(b"llo")),
         ]);
         assert_eq!(
-            read_bounded_body(Body::from_stream(chunks), 5)
+            read_bounded_body(Body::from_stream(chunks), 5, DEFAULT_BODY_READ_TIMEOUT)
                 .await
                 .unwrap(),
             Bytes::from_static(b"hello")
         );
 
         // Fixed-length and streamed oversized bodies return 413 Payload Too Large.
-        let (status, _) = read_bounded_body(Body::from("too big"), 4)
+        let (status, _) = read_bounded_body(Body::from("too big"), 4, DEFAULT_BODY_READ_TIMEOUT)
             .await
             .unwrap_err();
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -537,9 +569,13 @@ mod tests {
             Ok::<Bytes, std::io::Error>(Bytes::from_static(b"abc")),
             Ok(Bytes::from_static(b"de")),
         ]);
-        let (status, _) = read_bounded_body(Body::from_stream(oversized_stream), 4)
-            .await
-            .unwrap_err();
+        let (status, _) = read_bounded_body(
+            Body::from_stream(oversized_stream),
+            4,
+            DEFAULT_BODY_READ_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 
         // Stream/transport read failures return 400 Bad Request, not 413.
@@ -550,10 +586,47 @@ mod tests {
                 "malformed chunked body",
             )),
         ]);
-        let (status, msg) = read_bounded_body(Body::from_stream(broken_stream), 1024)
-            .await
-            .unwrap_err();
+        let (status, msg) = read_bounded_body(
+            Body::from_stream(broken_stream),
+            1024,
+            DEFAULT_BODY_READ_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(msg.contains("malformed chunked body"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn rw2_write_times_out_stalled_body_with_408() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let router = Arc::new(Router::new(Arc::new(crate::StaticDiscovery::default())));
+        assert!(matches!(
+            HttpState::new(Arc::clone(&router), Rw2Config::default())
+                .with_body_read_timeout(Duration::ZERO),
+            Err(RouterError::InvalidConfig(_))
+        ));
+
+        let state = Arc::new(
+            HttpState::new(router, Rw2Config::default())
+                .with_body_read_timeout(Duration::from_millis(50))
+                .unwrap(),
+        );
+        let stalled = futures_util::stream::once(async {
+            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"ab"))
+        })
+        .chain(futures_util::stream::pending());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/write")
+            .body(Body::from_stream(stalled))
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(2), http_router(state).oneshot(req))
+            .await
+            .expect("stalled body handler should time out")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
     }
 }
