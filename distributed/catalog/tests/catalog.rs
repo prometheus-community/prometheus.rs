@@ -32,8 +32,9 @@ use object_store::{
 };
 use prometheus_catalog::{
     CatalogError, CatalogReader, CatalogRefreshConfig, CatalogView, CatalogWriter, CommitRequest,
-    CompactionCommit, FileDescriptor, ObjectStoreCatalogConfig, ObjectStoreCatalogReader,
-    ObjectStoreCatalogWriter, PruneQuery, Resolution, run_catalog_refresh,
+    CompactionCommit, DEFAULT_MAX_PREWARM_FILES, FileDescriptor, ObjectStoreCatalogConfig,
+    ObjectStoreCatalogReader, ObjectStoreCatalogWriter, PruneQuery, Resolution,
+    run_catalog_refresh,
 };
 use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
 use tokio::sync::{Barrier, Notify};
@@ -727,6 +728,8 @@ struct Faults {
     /// When true, `PutMode::Create` is rewritten to `PutMode::Overwrite` to simulate a store that
     /// ignores `If-None-Match: *`.
     downgrade_create_to_overwrite: bool,
+    /// Optional path prefix for which `get_opts` fails with a generic store error.
+    fail_get_prefix: Option<String>,
     /// One-shot gate pausing the next `get_opts` matching a prefix before reading.
     gate_get_prefix_once: Option<(String, Gate)>,
 }
@@ -946,6 +949,19 @@ impl ObjectStore for FaultStore {
     ) -> object_store::Result<GetResult> {
         if let Some(gate) = self.take_get_gate(location) {
             gate.wait().await;
+        }
+        let fail_get = self
+            .faults
+            .lock()
+            .unwrap()
+            .fail_get_prefix
+            .as_deref()
+            .is_some_and(|p| location.as_ref().starts_with(p));
+        if fail_get {
+            return Err(object_store::Error::Generic {
+                store: "FaultStore",
+                source: Box::new(std::io::Error::other("injected get failure")),
+            });
         }
         if location.as_ref().ends_with(".commit.json") {
             self.commit_get_calls.fetch_add(1, Ordering::Relaxed);
@@ -2280,14 +2296,35 @@ async fn run_catalog_refresh_prewarms_added_tails_and_publishes() {
 
 #[tokio::test]
 async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
+    assert_eq!(
+        CatalogRefreshConfig::default().max_prewarm_files,
+        Some(DEFAULT_MAX_PREWARM_FILES)
+    );
+
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();
+
+    // Warm three views at version 0 so incremental ticks treat `f1..=f3` as newly added.
+    let new_warm_view = || {
+        Arc::new(CatalogView::new(
+            ObjectStoreCatalogReader::new(Arc::clone(&inner), fast_config(10)).unwrap(),
+            Duration::from_secs(5),
+        ))
+    };
+    let view = new_warm_view();
+    let capped_view = new_warm_view();
+    let failing_view = new_warm_view();
+    for v in [&view, &capped_view, &failing_view] {
+        assert_eq!(v.refresh().await.unwrap().version(), 0);
+    }
 
     let files = vec![
         descriptor("f1", "t1", 0, 100, 200, &["up"]),
         descriptor("f2", "t1", 0, 200, 300, &["up"]),
         descriptor("f3", "t1", 0, 300, 400, &["up"]),
     ];
+    let f2_path = files[1].path.clone();
+    let f3_path = files[2].path.clone();
     for f in &files {
         inner
             .put(
@@ -2302,13 +2339,40 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
         .await
         .unwrap();
 
+    // A cold view (`current() == None`) skips prewarming on its first tick and publishes right
+    // away, even when `prewarm_store` would block indefinitely.
+    let cold_view = new_warm_view();
+    let cold_prewarm = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let (cold_gate, _cold_entered, _cold_release) = Gate::new();
+    cold_prewarm.faults.lock().unwrap().gate_get_prefix_once =
+        Some(("v1/data/".to_owned(), cold_gate));
+    let shutdown = Arc::new(Notify::new());
+    let task = tokio::spawn(run_catalog_refresh(
+        Arc::clone(&cold_view),
+        CatalogRefreshConfig {
+            interval: Some(Duration::from_millis(20)),
+            prewarm_store: Some(Arc::clone(&cold_prewarm) as Arc<dyn ObjectStore>),
+            prewarm_tail_bytes: 64,
+            prewarm_timeout: Some(Duration::from_secs(60)),
+            ..CatalogRefreshConfig::default()
+        },
+        Arc::clone(&shutdown).notified_owned(),
+    ));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !cold_view.current().is_some_and(|o| o.version() == 1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cold refresh loop must publish without prewarming");
+    shutdown.notify_one();
+    task.await.unwrap();
+    assert_eq!(cold_prewarm.range_gets.lock().unwrap().len(), 0);
+
     let prewarm_store = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
     let (get_gate, _get_entered, _get_release) = Gate::new();
     prewarm_store.faults.lock().unwrap().gate_get_prefix_once =
         Some(("v1/data/".to_owned(), get_gate));
-
-    let reader = ObjectStoreCatalogReader::new(Arc::clone(&inner), fast_config(10)).unwrap();
-    let view = Arc::new(CatalogView::new(reader, Duration::from_secs(5)));
 
     let shutdown = Arc::new(Notify::new());
     let task = tokio::spawn(run_catalog_refresh(
@@ -2325,10 +2389,7 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
     ));
 
     tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            if view.current().is_some_and(|o| o.version() == 1) {
-                break;
-            }
+        while !view.current().is_some_and(|o| o.version() == 1) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -2339,11 +2400,7 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
     task.await.unwrap();
     assert_eq!(prewarm_store.range_gets.lock().unwrap().len(), 0);
 
-    // Without a stall, `max_prewarm_files` caps the number of tail GETs per tick.
-    let capped_view = Arc::new(CatalogView::new(
-        ObjectStoreCatalogReader::new(inner, fast_config(10)).unwrap(),
-        Duration::from_secs(5),
-    ));
+    // Without a stall, `max_prewarm_files` caps tail GETs per tick and prefers the newest files.
     let shutdown = Arc::new(Notify::new());
     let task = tokio::spawn(run_catalog_refresh(
         Arc::clone(&capped_view),
@@ -2358,10 +2415,7 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
         Arc::clone(&shutdown).notified_owned(),
     ));
     tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            if capped_view.current().is_some_and(|o| o.version() == 1) {
-                break;
-            }
+        while !capped_view.current().is_some_and(|o| o.version() == 1) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -2369,7 +2423,48 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
     .expect("capped refresh loop should publish version 1");
     shutdown.notify_one();
     task.await.unwrap();
-    assert_eq!(prewarm_store.range_gets.lock().unwrap().len(), 2);
+    let mut warmed: Vec<String> = prewarm_store
+        .range_gets
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect();
+    warmed.sort();
+    assert_eq!(warmed, vec![f2_path, f3_path]);
+    assert_eq!(capped_view.prewarm_failures(), 0);
+
+    // Failed prewarm reads are counted without blocking publication.
+    let failing_store: Arc<dyn ObjectStore> = Arc::new(FaultStore::new(
+        inner,
+        Faults {
+            fail_get_prefix: Some("v1/data/".to_owned()),
+            ..Faults::default()
+        },
+    ));
+    let shutdown = Arc::new(Notify::new());
+    let task = tokio::spawn(run_catalog_refresh(
+        Arc::clone(&failing_view),
+        CatalogRefreshConfig {
+            interval: Some(Duration::from_millis(20)),
+            prewarm_store: Some(failing_store),
+            prewarm_tail_bytes: 64,
+            prewarm_concurrency: 2,
+            max_prewarm_files: Some(2),
+            prewarm_timeout: Some(Duration::from_secs(2)),
+        },
+        Arc::clone(&shutdown).notified_owned(),
+    ));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !failing_view.current().is_some_and(|o| o.version() == 1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("refresh loop should publish even when prewarm reads fail");
+    shutdown.notify_one();
+    task.await.unwrap();
+    assert_eq!(failing_view.prewarm_failures(), 2);
 }
 
 #[tokio::test(start_paused = true)]

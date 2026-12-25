@@ -26,8 +26,8 @@ pub use object_store_catalog::{
     ObjectStoreCatalogConfig, ObjectStoreCatalogReader, ObjectStoreCatalogWriter,
 };
 pub use view::{
-    CatalogObservation, CatalogRefreshConfig, CatalogView, DEFAULT_PREWARM_CONCURRENCY,
-    run_catalog_refresh,
+    CatalogObservation, CatalogRefreshConfig, CatalogView, DEFAULT_MAX_PREWARM_FILES,
+    DEFAULT_PREWARM_CONCURRENCY, run_catalog_refresh,
 };
 
 use std::sync::Arc;

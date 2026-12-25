@@ -33,6 +33,8 @@ use crate::{
 
 /// Default concurrency for tail-byte prewarming requests in [`run_catalog_refresh`].
 pub const DEFAULT_PREWARM_CONCURRENCY: usize = 4;
+/// Default maximum number of newly added files prewarmed per tick in [`run_catalog_refresh`].
+pub const DEFAULT_MAX_PREWARM_FILES: usize = 256;
 
 /// Point-in-time snapshot fetched by [`CatalogView::observe`] or [`CatalogView::refresh`].
 #[derive(Debug, Clone)]
@@ -99,6 +101,7 @@ pub struct CatalogView {
     state: RwLock<ViewState>,
     refresh_mu: Mutex<()>,
     refresh_failures: AtomicU64,
+    prewarm_failures: AtomicU64,
 }
 
 impl CatalogView {
@@ -114,6 +117,7 @@ impl CatalogView {
             state: RwLock::new(ViewState::default()),
             refresh_mu: Mutex::new(()),
             refresh_failures: AtomicU64::new(0),
+            prewarm_failures: AtomicU64::new(0),
         }
     }
 
@@ -141,6 +145,17 @@ impl CatalogView {
 
     pub(crate) fn record_refresh_failure(&self) {
         self.refresh_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns how many tail-byte prewarm reads failed in [`run_catalog_refresh`] (excluding reads
+    /// cancelled by `prewarm_timeout`).
+    #[must_use]
+    pub fn prewarm_failures(&self) -> u64 {
+        self.prewarm_failures.load(Ordering::Relaxed)
+    }
+
+    fn record_prewarm_failure(&self) {
+        self.prewarm_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Refreshes and publishes a snapshot observation, coalescing concurrent callers onto a single
@@ -255,7 +270,9 @@ pub struct CatalogRefreshConfig {
     /// newly added file between [`CatalogView::observe`] and [`CatalogView::publish`].
     ///
     /// Must wrap a cache (such as `foyer`); passing an uncached store fetches and discards the
-    /// bytes without warming subsequent reads.
+    /// bytes without warming subsequent reads. Skipped on the initial tick when
+    /// [`CatalogView::current`] is `None` so cold-starting readers publish immediately instead of
+    /// prewarming the entire catalog.
     pub prewarm_store: Option<Arc<dyn ObjectStore>>,
     /// Number of trailing bytes to read per newly added file (matching the reader's footer initial
     /// read size). `0` disables prewarming.
@@ -263,7 +280,11 @@ pub struct CatalogRefreshConfig {
     /// Maximum concurrent tail `get_range` requests during prewarming.
     pub prewarm_concurrency: usize,
     /// Optional cap on newly added files prewarmed per tick so large compaction bursts do not flood
-    /// the cache.
+    /// the cache. Defaults to `Some(DEFAULT_MAX_PREWARM_FILES)`; `None` disables the count cap
+    /// (still bounded by [`Self::prewarm_timeout`]).
+    ///
+    /// Newly added files are prewarmed newest-first by `(max_ts, file_id)` descending so recent
+    /// files are warmed first when capped or truncated by timeout.
     pub max_prewarm_files: Option<usize>,
     /// Maximum time spent prewarming a single tick before publishing anyway. When `None`, defaults
     /// to half of the remaining budget before `observation.fetched_at() + view.max_staleness()` so
@@ -278,7 +299,7 @@ impl Default for CatalogRefreshConfig {
             prewarm_store: None,
             prewarm_tail_bytes: 0,
             prewarm_concurrency: DEFAULT_PREWARM_CONCURRENCY,
-            max_prewarm_files: None,
+            max_prewarm_files: Some(DEFAULT_MAX_PREWARM_FILES),
             prewarm_timeout: None,
         }
     }
@@ -336,7 +357,8 @@ async fn refresh_once(
             return None;
         }
     };
-    if let Some(store) = &config.prewarm_store
+    if previous.is_some()
+        && let Some(store) = &config.prewarm_store
         && config.prewarm_tail_bytes > 0
     {
         let added = next.added_since(previous);
@@ -350,8 +372,9 @@ async fn refresh_once(
                 let _ = tokio::time::timeout(
                     budget,
                     prewarm_tails(
+                        view,
                         store.as_ref(),
-                        &added,
+                        added,
                         config.prewarm_tail_bytes,
                         config.prewarm_concurrency.max(1),
                         config.max_prewarm_files,
@@ -366,14 +389,24 @@ async fn refresh_once(
 }
 
 async fn prewarm_tails(
+    view: &CatalogView,
     store: &dyn ObjectStore,
-    files: &[Arc<FileDescriptor>],
+    mut files: Vec<Arc<FileDescriptor>>,
     tail_bytes: u64,
     concurrency: usize,
     max_files: Option<usize>,
 ) {
-    let limit = max_files.unwrap_or(files.len());
-    stream::iter(files.iter().take(limit))
+    if files.len() > 1 {
+        files.sort_by(|a, b| {
+            b.max_ts
+                .cmp(&a.max_ts)
+                .then_with(|| b.file_id.cmp(&a.file_id))
+        });
+    }
+    if let Some(limit) = max_files {
+        files.truncate(limit);
+    }
+    stream::iter(files)
         .for_each_concurrent(concurrency, |file| async move {
             if file.size_bytes == 0 {
                 return;
@@ -381,11 +414,14 @@ async fn prewarm_tails(
             // `FileDescriptor::path` stores a canonical `ObjectPath` string; parse without
             // re-encoding so percent-encoded segments (such as `team%7Ea`) are preserved.
             let Ok(path) = ObjectPath::parse(file.path.as_str()) else {
+                view.record_prewarm_failure();
                 return;
             };
             let end = file.size_bytes;
             let start = end.saturating_sub(tail_bytes);
-            let _ = store.get_range(&path, start..end).await;
+            if store.get_range(&path, start..end).await.is_err() {
+                view.record_prewarm_failure();
+            }
         })
         .await;
 }
