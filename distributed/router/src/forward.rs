@@ -584,9 +584,12 @@ async fn send_flight_frames(
     written_samples: &mut u64,
 ) -> Result<(), SendError> {
     let mut request = Request::new(futures_util::stream::iter(frames));
-    if let Ok(val) = tenant_id.parse() {
-        request.metadata_mut().insert(TENANT_HEADER, val);
-    }
+    let tenant_header = tenant_id.parse().map_err(|_| {
+        SendError::Other(IngestError::InvalidRequest(format!(
+            "tenant_id must be valid visible ASCII for `{TENANT_HEADER}` header"
+        )))
+    })?;
+    request.metadata_mut().insert(TENANT_HEADER, tenant_header);
     request.set_timeout(timeout);
 
     let response = client
@@ -740,6 +743,29 @@ mod tests {
                 "expected InvalidConfig for {invalid:?}, got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn send_flight_frames_rejects_invalid_tenant_header() {
+        let ch = Endpoint::from_static("http://127.0.0.1:9095").connect_lazy();
+        let mut client = FlightServiceClient::new(ch);
+        let mut written = 0;
+        for invalid in ["équipe-a", "team-a\nbad"] {
+            let res = send_flight_frames(
+                &mut client,
+                invalid,
+                Vec::new(),
+                DEFAULT_MAX_INGEST_BATCH_BYTES,
+                DEFAULT_FORWARD_TIMEOUT,
+                &mut written,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(SendError::Other(IngestError::InvalidRequest(_)))),
+                "expected InvalidRequest for {invalid:?}"
+            );
+        }
+        assert_eq!(written, 0);
     }
 
     #[tokio::test]
