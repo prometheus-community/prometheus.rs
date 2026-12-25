@@ -632,14 +632,21 @@ impl ObjectStoreCatalogWriter {
     /// the marker stays under `<prefix>/_probes/` without affecting commit listing.
     pub async fn check_conditional_put(&self) -> Result<()> {
         let probe_path = self.log.probe_path(&next_commit_id());
-        self.log
+        // Ignore `AlreadyExists` because an internal retry after a 5xx can hit our own persisted
+        // probe object. The second write still confirms that overwrites are rejected.
+        match self
+            .log
             .store
             .put_opts(
                 &probe_path,
                 PutPayload::from_static(b"1"),
                 PutOptions::from(PutMode::Create),
             )
-            .await?;
+            .await
+        {
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
         let result = match self
             .log
             .store

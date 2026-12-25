@@ -705,6 +705,9 @@ struct Faults {
     /// When true, `PutMode::Create` writes to `.commit.json` persist to `inner` and then return
     /// `AlreadyExists`, simulating an `object_store` retry after a 5xx on a persisted write.
     persist_then_already_exists_commits: bool,
+    /// When true, the next `PutMode::Create` write to `.probe` persists to `inner` and then
+    /// returns `AlreadyExists`, simulating an `object_store` retry after a 5xx on a persisted write.
+    persist_then_already_exists_probe_once: bool,
     /// When true, the next `PutMode::Create` write to `.commit.json` persists to `inner` and then
     /// returns a generic `object_store::Error`, simulating a client timeout after persist.
     persist_then_error_commit_once: bool,
@@ -882,7 +885,16 @@ impl ObjectStore for FaultStore {
                 .is_some_and(|p| location.as_ref().starts_with(p));
             let is_commit_create =
                 matches!(opts.mode, PutMode::Create) && location.as_ref().ends_with(".commit.json");
-            let exists = is_commit_create && f.persist_then_already_exists_commits;
+            let is_probe_create =
+                matches!(opts.mode, PutMode::Create) && location.as_ref().ends_with(".probe");
+            let probe_exists = if is_probe_create && f.persist_then_already_exists_probe_once {
+                f.persist_then_already_exists_probe_once = false;
+                true
+            } else {
+                false
+            };
+            let exists =
+                (is_commit_create && f.persist_then_already_exists_commits) || probe_exists;
             let timeout = if is_commit_create && f.persist_then_error_commit_once {
                 f.persist_then_error_commit_once = false;
                 true
@@ -1059,6 +1071,27 @@ async fn check_conditional_put_accepts_exclusive_stores_and_rejects_overwrites()
         matches!(err, CatalogError::UnsupportedConditionalPut { .. }),
         "expected UnsupportedConditionalPut, got {err:?}"
     );
+    assert!(
+        inner
+            .list(Some(&probes_prefix))
+            .collect::<Vec<_>>()
+            .await
+            .is_empty()
+    );
+
+    // An internal retry after a 5xx can return `AlreadyExists` for our own persisted first probe;
+    // the second write still runs against the store and cleans up the probe object.
+    let retried = Arc::new(FaultStore::new(
+        Arc::clone(&inner),
+        Faults {
+            persist_then_already_exists_probe_once: true,
+            ..Faults::default()
+        },
+    ));
+    let retried_store = Arc::clone(&retried) as Arc<dyn ObjectStore>;
+    let retried_writer = ObjectStoreCatalogWriter::new(retried_store, fast_config(10)).unwrap();
+    retried_writer.check_conditional_put().await.unwrap();
+    assert_eq!(retried.put_already_exists.load(Ordering::SeqCst), 1);
     assert!(
         inner
             .list(Some(&probes_prefix))
