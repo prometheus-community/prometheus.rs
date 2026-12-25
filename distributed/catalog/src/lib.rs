@@ -124,6 +124,7 @@ pub type Result<T> = std::result::Result<T, CatalogError>;
 
 /// Time-series resolution tier stored in the catalog.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum Resolution {
     /// Raw scraped or ingested samples (`res=raw`).
@@ -366,6 +367,7 @@ pub struct CompactionCommit {
 
 /// Mutation submitted to [`CatalogWriter::commit`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CommitRequest {
     /// Appends one or more newly uploaded L0 `.vortex` file descriptors (all must have `level == 0`).
     RegisterL0(Vec<FileDescriptor>),
