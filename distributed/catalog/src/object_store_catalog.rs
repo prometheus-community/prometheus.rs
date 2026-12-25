@@ -516,6 +516,11 @@ pub struct ObjectStoreCatalogReader {
 
 impl ObjectStoreCatalogReader {
     /// Creates an [`ObjectStoreCatalogReader`] backed by `store`.
+    ///
+    /// Configure request timeouts on `store` (for example via `object_store::ClientOptions`).
+    /// Sync operations impose no built-in timeout and hold the internal snapshot mutex (and
+    /// [`crate::CatalogView`]'s refresh lock) across listings and commit reads, so an unbounded
+    /// request blocks subsequent readers behind it until the future is cancelled.
     pub fn new(store: Arc<dyn ObjectStore>, config: ObjectStoreCatalogConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self::from_log(CommitLog::new(store, &config.prefix)))
@@ -585,7 +590,9 @@ pub struct ObjectStoreCatalogWriter {
 impl ObjectStoreCatalogWriter {
     /// Creates an [`ObjectStoreCatalogWriter`] backed by `store`.
     ///
-    /// Call [`Self::check_conditional_put`] once at startup to verify the backend enforces
+    /// Configure request timeouts on `store` (for example via `object_store::ClientOptions`), as
+    /// catalog reads and conditional writes impose no built-in timeout. Call
+    /// [`Self::check_conditional_put`] once at startup to verify the backend enforces
     /// `PutMode::Create` before appending commits.
     pub fn new(store: Arc<dyn ObjectStore>, config: ObjectStoreCatalogConfig) -> Result<Self> {
         config.validate()?;
