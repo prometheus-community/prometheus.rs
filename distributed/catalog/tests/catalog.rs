@@ -2372,6 +2372,83 @@ async fn run_catalog_refresh_publishes_when_prewarm_times_out_and_caps_files() {
     assert_eq!(prewarm_store.range_gets.lock().unwrap().len(), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn run_catalog_refresh_default_prewarm_timeout_leaves_freshness_headroom() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&inner), fast_config(10)).unwrap();
+
+    let f1 = descriptor("f1", "t1", 0, 100, 200, &["up"]);
+    let f2 = descriptor("f2", "t1", 0, 200, 300, &["up"]);
+    for f in [&f1, &f2] {
+        inner
+            .put(
+                &ObjectPath::from(f.path.as_str()),
+                PutPayload::from(vec![0u8; f.size_bytes as usize]),
+            )
+            .await
+            .unwrap();
+    }
+    writer
+        .commit(CommitRequest::RegisterL0(vec![f1]))
+        .await
+        .unwrap();
+
+    let view_store = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let reader = ObjectStoreCatalogReader::new(
+        Arc::clone(&view_store) as Arc<dyn ObjectStore>,
+        fast_config(10),
+    )
+    .unwrap();
+    let view = Arc::new(CatalogView::new(reader, Duration::from_secs(10)));
+    assert_eq!(view.refresh().await.unwrap().version(), 1);
+
+    writer
+        .commit(CommitRequest::RegisterL0(vec![f2]))
+        .await
+        .unwrap();
+
+    let prewarm_store = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let (get_gate, get_entered, _get_release) = Gate::new();
+    prewarm_store.faults.lock().unwrap().gate_get_prefix_once =
+        Some(("v1/data/".to_owned(), get_gate));
+
+    let shutdown = Arc::new(Notify::new());
+    let task = tokio::spawn(run_catalog_refresh(
+        Arc::clone(&view),
+        CatalogRefreshConfig {
+            interval: Some(Duration::from_secs(6)),
+            prewarm_store: Some(Arc::clone(&prewarm_store) as Arc<dyn ObjectStore>),
+            prewarm_tail_bytes: 64,
+            prewarm_concurrency: 1,
+            prewarm_timeout: None,
+            ..CatalogRefreshConfig::default()
+        },
+        Arc::clone(&shutdown).notified_owned(),
+    ));
+
+    // Wait for the stalled prewarm at t=6s (remaining staleness budget is 10s -> 5s default cap).
+    get_entered.notified().await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(view.current().unwrap().version(), 1);
+
+    // Past the 5s half-budget (t=11.5s), version 2 is published with ~4.5s of freshness left so
+    // `prune_files` serves it without triggering another listing.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(view.current().unwrap().version(), 2);
+    view_store.list_calls.store(0, Ordering::SeqCst);
+    assert_eq!(
+        view.prune_files(&PruneQuery::new("t1", 0, 1_000))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(view_store.list_calls.load(Ordering::SeqCst), 0);
+
+    shutdown.notify_one();
+    task.await.unwrap();
+}
+
 #[tokio::test]
 async fn run_catalog_refresh_counts_failures_and_skips_zero_period() {
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

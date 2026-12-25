@@ -266,7 +266,8 @@ pub struct CatalogRefreshConfig {
     /// the cache.
     pub max_prewarm_files: Option<usize>,
     /// Maximum time spent prewarming a single tick before publishing anyway. When `None`, defaults
-    /// to the remaining budget before `observation.fetched_at() + view.max_staleness()`.
+    /// to half of the remaining budget before `observation.fetched_at() + view.max_staleness()` so
+    /// the published observation stays fresh even when prewarming times out.
     pub prewarm_timeout: Option<Duration>,
 }
 
@@ -343,6 +344,7 @@ async fn refresh_once(
             let budget = config.prewarm_timeout.unwrap_or_else(|| {
                 view.max_staleness()
                     .saturating_sub(next.fetched_at().elapsed())
+                    / 2
             });
             if !budget.is_zero() {
                 let _ = tokio::time::timeout(
