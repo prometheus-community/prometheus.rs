@@ -1079,6 +1079,36 @@ async fn compaction_retry_after_timeout_or_slow_checkpoint_succeeds_idempotently
         "expected Conflict for competing output, got {competitor:?}"
     );
 
+    // Retrying with an already-active output ID that does not match the landed compaction (for
+    // example a modified descriptor or an extra/purged input) returns `InvalidInput` instead of
+    // `Conflict` so the caller never deletes a live output file.
+    let mut modified_output = descriptor("l1", "t1", 1, 1_000, 2_500, &["up"]);
+    modified_output.sample_count = 101;
+    let mismatched = writer
+        .commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec!["a".to_owned()],
+            new_outputs: vec![modified_output],
+            retired_at_ms: 6_000,
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(mismatched, CatalogError::InvalidInput(_)),
+        "expected InvalidInput for mismatched active output, got {mismatched:?}"
+    );
+    let extra_input = writer
+        .commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec!["a".to_owned(), "purged-or-extra".to_owned()],
+            new_outputs: vec![descriptor("l1", "t1", 1, 1_000, 2_000, &["up"])],
+            retired_at_ms: 6_000,
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(extra_input, CatalogError::InvalidInput(_)),
+        "expected InvalidInput for extra input with active output, got {extra_input:?}"
+    );
+
     // A 0-output compaction over already-retired inputs must also still return `Conflict`.
     let zero_out = writer
         .commit(CommitRequest::Compact(CompactionCommit {

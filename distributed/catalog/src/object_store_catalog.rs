@@ -846,28 +846,31 @@ impl ObjectStoreCatalogWriter {
                     None => missing_or_retired.push(id.clone()),
                 }
             }
-            if invalid_reason.is_none() {
+            let existing_output_error = commit.new_outputs.iter().find_map(|o| {
+                if snap.active.contains_key(&o.file_id) {
+                    Some(format!(
+                        "output file_id `{}` is already active in catalog",
+                        o.file_id
+                    ))
+                } else if snap.retired.contains_key(&o.file_id) {
+                    Some(format!(
+                        "output file_id `{}` is already retired in catalog",
+                        o.file_id
+                    ))
+                } else {
+                    None
+                }
+            });
+            if invalid_reason.is_none()
+                && let Some((tenant, res)) = scope
+            {
                 invalid_reason = commit.new_outputs.iter().find_map(|o| {
-                    if snap.active.contains_key(&o.file_id) {
-                        Some(format!(
-                            "output file_id `{}` is already active in catalog",
-                            o.file_id
-                        ))
-                    } else if snap.retired.contains_key(&o.file_id) {
-                        Some(format!(
-                            "output file_id `{}` is already retired in catalog",
-                            o.file_id
-                        ))
-                    } else if let Some((tenant, res)) = scope
-                        && (o.tenant_id != tenant || o.resolution != res)
-                    {
-                        Some(format!(
+                    (o.tenant_id != tenant || o.resolution != res).then(|| {
+                        format!(
                             "output `{}` has (`{}`, {:?}), expected (`{tenant}`, {res:?})",
                             o.file_id, o.tenant_id, o.resolution
-                        ))
-                    } else {
-                        None
-                    }
+                        )
+                    })
                 });
             }
 
@@ -875,9 +878,12 @@ impl ObjectStoreCatalogWriter {
                 if compaction_already_landed(&snap, &commit) {
                     return Ok(current_version);
                 }
+                if let Some(reason) = existing_output_error {
+                    return Err(CatalogError::InvalidInput(reason));
+                }
                 return Err(CatalogError::Conflict { missing_or_retired });
             }
-            if let Some(reason) = invalid_reason {
+            if let Some(reason) = existing_output_error.or(invalid_reason) {
                 return Err(CatalogError::InvalidInput(reason));
             }
 
