@@ -699,6 +699,9 @@ struct Faults {
     /// One-shot barrier holding `remaining` concurrent `put_opts` calls on an exact object path
     /// before writing to `inner`, forcing deterministic `AlreadyExists` contention.
     put_barrier: Option<(String, Arc<Barrier>, usize)>,
+    /// When true, `PutMode::Create` is rewritten to `PutMode::Overwrite` to simulate a store that
+    /// ignores `If-None-Match: *`.
+    downgrade_create_to_overwrite: bool,
     /// One-shot gate pausing the next `get_opts` matching a prefix before reading.
     gate_get_prefix_once: Option<(String, Gate)>,
 }
@@ -843,7 +846,7 @@ impl ObjectStore for FaultStore {
         if let Some(barrier) = self.take_put_barrier(location) {
             barrier.wait().await;
         }
-        let (fail_put, fake_exists, fake_timeout) = {
+        let (fail_put, fake_exists, fake_timeout, downgrade_create) = {
             let mut f = self.faults.lock().unwrap();
             let fail = f
                 .fail_put_prefix
@@ -858,8 +861,12 @@ impl ObjectStore for FaultStore {
             } else {
                 false
             };
-            (fail, exists, timeout)
+            (fail, exists, timeout, f.downgrade_create_to_overwrite)
         };
+        let mut opts = opts;
+        if downgrade_create && matches!(opts.mode, PutMode::Create) {
+            opts.mode = PutMode::Overwrite;
+        }
         if fail_put {
             return Err(object_store::Error::Generic {
                 store: "FaultStore",
@@ -967,6 +974,72 @@ impl ObjectStore for FaultStore {
     ) -> object_store::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
+}
+
+#[tokio::test]
+async fn check_conditional_put_accepts_exclusive_stores_and_rejects_overwrites() {
+    let probes_prefix = ObjectPath::from("v1/catalog/_probes");
+
+    // In-memory and local filesystem stores enforce `PutMode::Create` and clean up probes.
+    let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mem_writer = ObjectStoreCatalogWriter::new(Arc::clone(&mem), fast_config(10)).unwrap();
+    mem_writer.check_conditional_put().await.unwrap();
+    assert!(
+        mem.list(Some(&probes_prefix))
+            .collect::<Vec<_>>()
+            .await
+            .is_empty()
+    );
+
+    let dir = TempDir::new("cond_put");
+    let fs: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&dir.0).unwrap());
+    let fs_writer = ObjectStoreCatalogWriter::new(Arc::clone(&fs), fast_config(10)).unwrap();
+    fs_writer.check_conditional_put().await.unwrap();
+    assert!(
+        fs.list(Some(&probes_prefix))
+            .collect::<Vec<_>>()
+            .await
+            .is_empty()
+    );
+
+    // A store that silently downgrades `Create` to `Overwrite` fails with
+    // `UnsupportedConditionalPut` and still deletes the probe object.
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let broken: Arc<dyn ObjectStore> = Arc::new(FaultStore::new(
+        Arc::clone(&inner),
+        Faults {
+            downgrade_create_to_overwrite: true,
+            ..Faults::default()
+        },
+    ));
+    let broken_writer = ObjectStoreCatalogWriter::new(broken, fast_config(10)).unwrap();
+    let err = broken_writer.check_conditional_put().await.unwrap_err();
+    assert!(
+        matches!(err, CatalogError::UnsupportedConditionalPut { .. }),
+        "expected UnsupportedConditionalPut, got {err:?}"
+    );
+    assert!(
+        inner
+            .list(Some(&probes_prefix))
+            .collect::<Vec<_>>()
+            .await
+            .is_empty()
+    );
+
+    // Store errors during the probe propagate as `CatalogError::ObjectStore`.
+    let failing: Arc<dyn ObjectStore> = Arc::new(FaultStore::new(
+        inner,
+        Faults {
+            fail_put_prefix: Some("v1/catalog/_probes/".to_owned()),
+            ..Faults::default()
+        },
+    ));
+    let failing_writer = ObjectStoreCatalogWriter::new(failing, fast_config(10)).unwrap();
+    let err = failing_writer.check_conditional_put().await.unwrap_err();
+    assert!(
+        matches!(err, CatalogError::ObjectStore(_)),
+        "expected ObjectStore error, got {err:?}"
+    );
 }
 
 #[tokio::test]

@@ -101,6 +101,15 @@ pub enum CatalogError {
         reason: String,
     },
 
+    /// Object store accepted a duplicate `PutMode::Create` instead of returning `AlreadyExists`.
+    #[error(
+        "object store does not enforce conditional PutMode::Create writes (probe `{path}` was overwritten)"
+    )]
+    UnsupportedConditionalPut {
+        /// Probe object path that was unexpectedly overwritten.
+        path: String,
+    },
+
     /// Underlying `object_store` I/O failure.
     #[error("object store error: {0}")]
     ObjectStore(#[from] object_store::Error),

@@ -323,6 +323,10 @@ impl CommitLog {
         ObjectPath::from(format!("{}/{LAST_CHECKPOINT_NAME}", self.prefix))
     }
 
+    fn probe_path(&self, id: &str) -> ObjectPath {
+        ObjectPath::from(format!("{}/_probes/{id}.probe", self.prefix))
+    }
+
     fn parse_commit_version(path: &ObjectPath) -> Option<u64> {
         let filename = path.filename()?;
         let num = filename.strip_suffix(COMMIT_SUFFIX)?;
@@ -580,6 +584,9 @@ pub struct ObjectStoreCatalogWriter {
 
 impl ObjectStoreCatalogWriter {
     /// Creates an [`ObjectStoreCatalogWriter`] backed by `store`.
+    ///
+    /// Call [`Self::check_conditional_put`] once at startup to verify the backend enforces
+    /// `PutMode::Create` before appending commits.
     pub fn new(store: Arc<dyn ObjectStore>, config: ObjectStoreCatalogConfig) -> Result<Self> {
         config.validate()?;
         let log = CommitLog::new(store, &config.prefix);
@@ -592,6 +599,46 @@ impl ObjectStoreCatalogWriter {
             last_checkpoint_version: AtomicU64::new(0),
             checkpoint_failures: AtomicU64::new(0),
         })
+    }
+
+    /// Probes `store` once to verify that `PutMode::Create` rejects overwrites with
+    /// `AlreadyExists`.
+    ///
+    /// Some S3-compatible stores and proxies ignore `If-None-Match: *` and silently overwrite
+    /// existing commits, causing concurrent writes to lose entries. Call this once during startup
+    /// (for example in `prom-ingester` and `prom-compactor`) to fail fast instead.
+    ///
+    /// Writes a unique 1-byte probe object under `<prefix>/_probes/` twice and issues a
+    /// best-effort delete afterwards. If the caller lacks delete permission or crashes mid-probe,
+    /// the marker stays under `<prefix>/_probes/` without affecting commit listing.
+    pub async fn check_conditional_put(&self) -> Result<()> {
+        let probe_path = self.log.probe_path(&next_commit_id());
+        self.log
+            .store
+            .put_opts(
+                &probe_path,
+                PutPayload::from_static(b"1"),
+                PutOptions::from(PutMode::Create),
+            )
+            .await?;
+        let result = match self
+            .log
+            .store
+            .put_opts(
+                &probe_path,
+                PutPayload::from_static(b"2"),
+                PutOptions::from(PutMode::Create),
+            )
+            .await
+        {
+            Ok(_) => Err(CatalogError::UnsupportedConditionalPut {
+                path: probe_path.to_string(),
+            }),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        };
+        let _ = self.log.store.delete(&probe_path).await;
+        result
     }
 
     /// Returns how many best-effort automatic checkpoints failed after a commit succeeded.
