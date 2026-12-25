@@ -13,12 +13,15 @@ categories = ["database-implementations"]
 [dependencies]
 async-trait.workspace = true
 futures-util.workspace = true
-object_store = { workspace = true, features = ["fs"] }
+object_store.workspace = true
 prometheus-schema.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+object_store = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true
