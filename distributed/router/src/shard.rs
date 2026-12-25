@@ -768,6 +768,10 @@ fn push_slice_range(
     }
 }
 
+fn internal_err(err: impl std::fmt::Display) -> RouterError {
+    RouterError::Internal(err.to_string())
+}
+
 /// Fast path when `shard_by_labels == ["__name__"]` with no bucketing/sub-shard rules: scans
 /// contiguous `__name__` runs once per distinct metric name and slices runs directly.
 fn partition_by_metric_name(
@@ -837,16 +841,15 @@ fn partition_by_metric_name(
     for (peer_idx, ranges) in slices_by_peer {
         let shard_batch = if ranges.len() == 1 {
             let (start, len) = ranges[0];
-            compact_record_batch(&batch.slice(start, len))
-                .map_err(|e| RouterError::InvalidBatch(e.to_string()))?
+            compact_record_batch(&batch.slice(start, len)).map_err(internal_err)?
         } else {
             let slices: Vec<RecordBatch> = ranges
                 .into_iter()
                 .map(|(start, len)| batch.slice(start, len))
                 .collect();
-            let merged = arrow_select::concat::concat_batches(&schema, &slices)
-                .map_err(|e| RouterError::InvalidBatch(e.to_string()))?;
-            compact_record_batch(&merged).map_err(|e| RouterError::InvalidBatch(e.to_string()))?
+            let merged =
+                arrow_select::concat::concat_batches(&schema, &slices).map_err(internal_err)?;
+            compact_record_batch(&merged).map_err(internal_err)?
         };
         out.push((peer_idx, shard_batch));
     }
@@ -871,13 +874,12 @@ fn gather_shard_batches(
         let shard_batch = if is_contiguous {
             let start = indices[0] as usize;
             let len = indices.len();
-            compact_record_batch(&batch.slice(start, len))
-                .map_err(|e| RouterError::InvalidBatch(e.to_string()))?
+            compact_record_batch(&batch.slice(start, len)).map_err(internal_err)?
         } else {
             let idx_arr = UInt32Array::from(indices);
-            let taken = arrow_select::take::take_record_batch(batch, &idx_arr)
-                .map_err(|e| RouterError::InvalidBatch(e.to_string()))?;
-            compact_record_batch(&taken).map_err(|e| RouterError::InvalidBatch(e.to_string()))?
+            let taken =
+                arrow_select::take::take_record_batch(batch, &idx_arr).map_err(internal_err)?;
+            compact_record_batch(&taken).map_err(internal_err)?
         };
         out.push((peer_idx, shard_batch));
     }
@@ -1331,5 +1333,19 @@ mod tests {
             empty_row_peers.len() >= 2,
             "empty metric-name rows should fall back to series_id and spread across peers"
         );
+    }
+
+    #[test]
+    fn gather_shard_batches_maps_arrow_take_error_to_internal() {
+        let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+        builder
+            .push_series("up", [("job", "api")], [Sample::new(1_000, 1.0)])
+            .unwrap();
+        let batch = builder.finish().unwrap().batch;
+        // Non-contiguous out-of-bounds indices force `take_record_batch` to fail without panicking.
+        let rows_by_peer = BTreeMap::from([(0, vec![0, 99])]);
+        let err = gather_shard_batches(&batch, rows_by_peer).unwrap_err();
+        assert!(matches!(err, RouterError::Internal(_)), "got {err:?}");
+        assert_eq!(err.http_status_code(), 500);
     }
 }

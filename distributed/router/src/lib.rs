@@ -66,9 +66,13 @@ pub enum RouterError {
     #[error("no ingester peers available")]
     NoPeers,
 
-    /// Incoming Arrow batch failed canonical `chunk_hot_variant_v1` validation or slicing.
+    /// Incoming Arrow batch failed canonical `chunk_hot_variant_v1` validation.
     #[error("invalid batch: {0}")]
     InvalidBatch(String),
+
+    /// Internal error while slicing, gathering, or compacting an already-validated batch.
+    #[error("internal router error: {0}")]
+    Internal(String),
 
     /// One or more target shards failed during concurrent fan-out.
     #[error("failed forwarding to {} shard(s) ({written_samples} samples written)", failures.len())]
@@ -98,7 +102,7 @@ impl RouterError {
     #[must_use]
     pub fn http_status_code(&self) -> u16 {
         match self {
-            Self::InvalidConfig(_) => 500,
+            Self::InvalidConfig(_) | Self::Internal(_) => 500,
             Self::NoPeers => 503,
             Self::InvalidBatch(_) => 400,
             Self::PartialFailure { failures, .. } => {
@@ -136,6 +140,7 @@ impl RouterError {
             Self::InvalidConfig(msg) => IngestError::InvalidConfig(msg),
             Self::NoPeers => IngestError::Unavailable("no ingester peers available".to_owned()),
             Self::InvalidBatch(msg) => IngestError::InvalidRequest(msg),
+            Self::Internal(msg) => IngestError::Internal(msg),
             Self::PartialFailure {
                 written_samples,
                 failures,
@@ -419,6 +424,15 @@ mod tests {
         let mapped_internal = internal_err.into_ingest_error();
         assert!(matches!(mapped_internal, IngestError::Internal(_)));
         assert_eq!(mapped_internal.grpc_status().code(), tonic::Code::Internal);
+
+        let internal_router = RouterError::Internal("concat overflow".to_owned());
+        assert_eq!(internal_router.http_status_code(), 500);
+        let mapped_router_internal = internal_router.into_ingest_error();
+        assert!(matches!(mapped_router_internal, IngestError::Internal(_)));
+        assert_eq!(
+            mapped_router_internal.grpc_status().code(),
+            tonic::Code::Internal
+        );
 
         let too_large = RouterError::PartialFailure {
             written_samples: 0,
