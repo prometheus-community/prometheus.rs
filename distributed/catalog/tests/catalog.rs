@@ -431,6 +431,31 @@ async fn rejects_unsorted_or_duplicate_metric_names() {
             "expected InvalidInput for path `{bad_path}`, got {err:?}"
         );
     }
+
+    // Zero-row descriptors would be skipped by `overlaps_time` and could never be pruned or GC'd.
+    let mut empty = descriptor("empty-l0", "t1", 0, 1_000, 2_000, &["up"]);
+    empty.row_count = 0;
+    let err = writer
+        .commit(CommitRequest::RegisterL0(vec![empty.clone()]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CatalogError::InvalidInput(_)),
+        "expected InvalidInput for zero-row RegisterL0, got {err:?}"
+    );
+    empty.level = 1;
+    let err = writer
+        .commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec!["a".to_owned()],
+            new_outputs: vec![empty],
+            retired_at_ms: 5_000,
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CatalogError::InvalidInput(_)),
+        "expected InvalidInput for zero-row Compact output, got {err:?}"
+    );
 }
 
 #[tokio::test]

@@ -205,7 +205,7 @@ impl FileDescriptor {
         }
     }
 
-    /// Validates required fields and timestamp bounds.
+    /// Validates required fields, non-zero row count, and timestamp bounds.
     pub fn validate(&self) -> Result<()> {
         if self.file_id.is_empty() {
             return Err(CatalogError::InvalidInput(
@@ -237,7 +237,13 @@ impl FileDescriptor {
                 "tenant_id must not be empty".to_owned(),
             ));
         }
-        if self.row_count > 0 && self.min_ts > self.max_ts {
+        if self.row_count == 0 {
+            return Err(CatalogError::InvalidInput(format!(
+                "file `{}` must have row_count > 0",
+                self.file_id
+            )));
+        }
+        if self.min_ts > self.max_ts {
             return Err(CatalogError::InvalidInput(format!(
                 "file `{}` has min_ts {} > max_ts {}",
                 self.file_id, self.min_ts, self.max_ts
@@ -355,7 +361,8 @@ impl PruneQuery {
 pub struct CompactionCommit {
     /// Active file IDs that must still be active for the commit to succeed.
     pub expected_active_inputs: Vec<String>,
-    /// Newly uploaded compacted files to activate atomically.
+    /// Newly uploaded non-empty compacted files (`row_count > 0`) to activate atomically. Omit
+    /// empty outputs instead of registering a zero-row file.
     pub new_outputs: Vec<FileDescriptor>,
     /// Unix millisecond timestamp stamped onto retired tombstones for GC grace periods.
     ///
