@@ -6,7 +6,7 @@ Decodes wire metric payloads (Remote Write `2.0-rc.7` and OTAP) directly into ca
 
 ## Features
 
-- `flight` (optional): enables `OtapFlightService`, an Arrow Flight `do_put` gRPC receiver streaming OTAP batches into any caller-supplied `OtapBatchSink`.
+- `flight` (optional): enables `OtapFlightService` (streaming OTAP batches into `OtapBatchSink`) and `IngestFlightService` (Prometheus `IngestAPI` over Arrow Flight `do_put`, streaming `chunk_hot_variant_v1` `IngestRequest`s into `IngestSink`).
 
 ## Remote Write 2.0 version
 
@@ -22,4 +22,5 @@ Decodes wire metric payloads (Remote Write `2.0-rc.7` and OTAP) directly into ca
 mise run test -p prometheus-ingest
 mise run bench -p prometheus-ingest --bench rw2_decode -- -- -benchtime 200ms -count 6
 mise run bench -p prometheus-ingest --bench otap_ingest -- -- -benchtime 200ms -count 6
+mise run bench -p prometheus-ingest --bench ingest_api -- -- -bench '^IngestApi' -benchtime 500ms -count 6 -cpu 2 -benchmem
 ```

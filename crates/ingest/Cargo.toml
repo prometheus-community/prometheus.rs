@@ -12,8 +12,8 @@ workspace = true
 
 [features]
 default = []
-# Optional Arrow Flight `do_put` gRPC receiver for streaming OTAP batches.
-flight = ["dep:arrow-buffer", "dep:arrow-flight", "dep:arrow-ipc", "dep:futures-util", "dep:tonic"]
+# Optional Arrow Flight `do_put` gRPC receivers for OTAP and internal `IngestAPI` batches.
+flight = ["dep:arrow-buffer", "dep:arrow-flight", "dep:arrow-ipc", "dep:futures-util", "dep:tokio", "dep:tonic"]
 
 [dependencies]
 arrow-array.workspace = true
@@ -26,6 +26,9 @@ prometheus-schema.workspace = true
 ruzstd.workspace = true
 snap.workspace = true
 thiserror.workspace = true
+# `tonic` with `transport` already enables `tokio/time`; declare it directly for end-to-end
+# streaming ack deadlines without pulling in extra runtime features.
+tokio = { version = "1", default-features = false, features = ["time"], optional = true }
 tonic = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -43,3 +46,8 @@ harness = false
 [[bench]]
 name = "otap_ingest"
 harness = false
+
+[[bench]]
+name = "ingest_api"
+harness = false
+required-features = ["flight"]

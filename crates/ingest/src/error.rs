@@ -15,6 +15,13 @@
 
 use thiserror::Error;
 
+/// gRPC metadata header carrying the exceeded byte limit for [`IngestError::PayloadTooLarge`].
+///
+/// Both `PayloadTooLarge` and `RateLimited` map to `RESOURCE_EXHAUSTED` on the wire so `IngestAPI`
+/// Flight clients use this header to recover a non-retryable 413 instead of a retryable 429.
+#[cfg(feature = "flight")]
+pub(crate) const GRPC_PAYLOAD_LIMIT_HEADER: &str = "x-prometheus-max-batch-bytes";
+
 /// Error returned while validating or decoding an ingestion payload.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -50,6 +57,18 @@ pub enum IngestError {
     #[error("invalid ingest config: {0}")]
     InvalidConfig(String),
 
+    /// Downstream sink rejected the write due to memory, rate, or disk backpressure.
+    #[error("ingestion rate limited: {0}")]
+    RateLimited(String),
+
+    /// Downstream sink is temporarily unavailable (for example shutting down or unreachable).
+    #[error("ingestion service unavailable: {0}")]
+    Unavailable(String),
+
+    /// Unexpected internal or downstream failure that callers should not retry blindly.
+    #[error("internal ingestion error: {0}")]
+    Internal(String),
+
     /// Canonical schema or batch construction error from [`prometheus_schema`].
     #[error("schema error: {0}")]
     Schema(#[from] prometheus_schema::Error),
@@ -62,9 +81,11 @@ impl IngestError {
         match self {
             Self::UnsupportedContentType(_) | Self::UnsupportedContentEncoding(_) => 415,
             Self::PayloadTooLarge { .. } => 413,
+            Self::RateLimited(_) => 429,
+            Self::Unavailable(_) => 503,
             Self::Decompress(_) | Self::ProtoDecode(_) | Self::InvalidRequest(_) => 400,
             Self::Schema(prometheus_schema::Error::InvalidData(_)) => 400,
-            Self::InvalidConfig(_) | Self::Schema(_) => 500,
+            Self::InvalidConfig(_) | Self::Internal(_) | Self::Schema(_) => 500,
         }
     }
 
@@ -74,7 +95,16 @@ impl IngestError {
     #[must_use]
     pub fn grpc_status(&self) -> tonic::Status {
         match self {
-            Self::PayloadTooLarge { .. } => tonic::Status::resource_exhausted(self.to_string()),
+            Self::PayloadTooLarge { limit } => {
+                let mut status = tonic::Status::resource_exhausted(self.to_string());
+                status.metadata_mut().insert(
+                    GRPC_PAYLOAD_LIMIT_HEADER,
+                    tonic::metadata::MetadataValue::from(*limit as u64),
+                );
+                status
+            }
+            Self::RateLimited(_) => tonic::Status::resource_exhausted(self.to_string()),
+            Self::Unavailable(_) => tonic::Status::unavailable(self.to_string()),
             Self::UnsupportedContentType(_)
             | Self::UnsupportedContentEncoding(_)
             | Self::Decompress(_)
@@ -83,7 +113,9 @@ impl IngestError {
             | Self::Schema(prometheus_schema::Error::InvalidData(_)) => {
                 tonic::Status::invalid_argument(self.to_string())
             }
-            Self::InvalidConfig(_) | Self::Schema(_) => tonic::Status::internal(self.to_string()),
+            Self::InvalidConfig(_) | Self::Internal(_) | Self::Schema(_) => {
+                tonic::Status::internal(self.to_string())
+            }
         }
     }
 }
@@ -105,6 +137,9 @@ mod tests {
             (IngestError::ProtoDecode("bad wire".into()), 400),
             (IngestError::InvalidRequest("missing __name__".into()), 400),
             (IngestError::InvalidConfig("bad config".into()), 500),
+            (IngestError::RateLimited("memtable full".into()), 429),
+            (IngestError::Unavailable("draining".into()), 503),
+            (IngestError::Internal("boom".into()), 500),
             (
                 IngestError::Schema(prometheus_schema::Error::InvalidData("empty".into())),
                 400,
@@ -158,6 +193,15 @@ mod tests {
                 Code::Internal,
             ),
             (
+                IngestError::RateLimited("memtable full".into()),
+                Code::ResourceExhausted,
+            ),
+            (
+                IngestError::Unavailable("draining".into()),
+                Code::Unavailable,
+            ),
+            (IngestError::Internal("boom".into()), Code::Internal),
+            (
                 IngestError::Schema(prometheus_schema::Error::InvalidData("empty".into())),
                 Code::InvalidArgument,
             ),
@@ -173,5 +217,21 @@ mod tests {
         for (err, expected) in cases {
             assert_eq!(err.grpc_status().code(), expected, "for error: {err}");
         }
+
+        let too_large = IngestError::PayloadTooLarge { limit: 128 }.grpc_status();
+        assert_eq!(
+            too_large
+                .metadata()
+                .get(GRPC_PAYLOAD_LIMIT_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("128")
+        );
+        assert!(
+            IngestError::RateLimited("busy".into())
+                .grpc_status()
+                .metadata()
+                .get(GRPC_PAYLOAD_LIMIT_HEADER)
+                .is_none()
+        );
     }
 }
