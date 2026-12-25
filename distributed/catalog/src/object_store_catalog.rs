@@ -156,6 +156,8 @@ mod arc_btreemap {
     }
 }
 
+// TODO(bwplotka): Consider Arc<str> interning for repeated metric_names/tenant_id and a non-JSON
+// checkpoint format if catalog scale warrants it.
 /// On-disk JSON representation of a compacted catalog checkpoint at `version`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CatalogSnapshot {
@@ -165,6 +167,8 @@ pub(crate) struct CatalogSnapshot {
     /// deterministic serialization.
     #[serde(with = "arc_btreemap")]
     pub(crate) active: BTreeMap<String, Arc<FileDescriptor>>,
+    // TODO(bwplotka): #93 Purge expired tombstones once the purge commit variant and retention
+    // window land.
     /// Retired tombstones keyed by `file_id` for asynchronous garbage collection.
     #[serde(with = "arc_btreemap")]
     pub(crate) retired: BTreeMap<String, Arc<RetiredFile>>,
@@ -340,6 +344,9 @@ impl CommitLog {
         })
     }
 
+    // TODO(bwplotka): #96 Enforce max_object_bytes via GetResult.meta.size and offload JSON
+    // decoding to spawn_blocking across read_last_checkpoint, read_commit, and
+    // load_checkpoint_at_least.
     async fn read_last_checkpoint(&self) -> Result<Option<LastCheckpoint>> {
         match self.store.get(&self.last_checkpoint_path()).await {
             Ok(resp) => {
@@ -411,6 +418,8 @@ impl CommitLog {
         Ok(pending)
     }
 
+    // TODO(bwplotka): #95 Fetch pending commits concurrently with buffered(k), keep the applied
+    // contiguous prefix on error, and support an optional sync_timeout.
     /// Advances past `base` by loading the latest checkpoint (when cold or when a gap is covered by
     /// a newer checkpoint) and tailing contiguous commits via `list_with_offset`.
     ///
@@ -474,6 +483,9 @@ impl CommitLog {
         Ok(working)
     }
 
+    // TODO(bwplotka): Consider storing commit_id in object metadata and checking it via head() on
+    // AlreadyExists if metric_names bloat L0 commits, with a fallback for stores that reject
+    // custom attributes.
     /// Attempts to write `entry` with `PutMode::Create`.
     ///
     /// Returns `Ok(true)` if the write created the object or if `AlreadyExists` was caused by our
@@ -697,6 +709,7 @@ impl ObjectStoreCatalogWriter {
         Ok(self.advance_latest_known_version(high))
     }
 
+    // TODO(bwplotka): #96 Offload large checkpoint JSON encoding to spawn_blocking.
     /// Writes a compacted checkpoint at the latest committed version and updates
     /// `_last_checkpoint`.
     pub async fn write_checkpoint(&self) -> Result<u64> {
@@ -725,7 +738,8 @@ impl ObjectStoreCatalogWriter {
 
         // Best-effort update: the read and `put` are separate, so a slow writer can overwrite
         // `_last_checkpoint` with an older version (costing only extra commit replay today).
-        // Future commit pruning must not rely on this pointer moving monotonically.
+        // TODO(bwplotka): #93 Do not rely on this pointer moving monotonically when pruning old
+        // commits and checkpoints.
         let should_update = match self.read_last_checkpoint().await? {
             Some(existing) => version > existing.version,
             None => true,
@@ -746,6 +760,8 @@ impl ObjectStoreCatalogWriter {
         Ok(version)
     }
 
+    // TODO(bwplotka): #25 Move automatic checkpointing into a dedicated prom-compactor maintenance
+    // loop once prom-compactor lands.
     async fn maybe_checkpoint(&self, committed_version: u64) {
         let interval = self.config.checkpoint_interval;
         if interval == 0 {

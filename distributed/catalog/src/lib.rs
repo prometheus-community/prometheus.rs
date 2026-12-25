@@ -38,6 +38,8 @@ use prometheus_schema::FileMeta;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+// TODO(bwplotka): Add is_retryable() and outcome() helpers once prom-ingester (#23) and
+// prom-compactor (#25) wire up retry loops.
 /// Errors returned by `CatalogAPI` implementations.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -417,6 +419,8 @@ pub trait CatalogReader: Send + Sync {
     /// Returns active file descriptors overlapping `query`.
     async fn prune_files(&self, query: &PruneQuery) -> Result<Vec<Arc<FileDescriptor>>>;
 
+    // TODO(bwplotka): #93 Move retired_files() into a dedicated GC trait alongside tombstone
+    // purging so CatalogView cannot be passed to GC.
     /// Returns retired file tombstones for garbage collection.
     async fn retired_files(&self) -> Result<Vec<RetiredFile>>;
 }

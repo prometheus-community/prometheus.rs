@@ -158,6 +158,8 @@ impl CatalogView {
         self.prewarm_failures.fetch_add(1, Ordering::Relaxed);
     }
 
+    // TODO(bwplotka): #94 Coalesce failed refresh errors across queued waiters instead of retrying
+    // serially.
     /// Refreshes and publishes a snapshot observation, coalescing concurrent callers onto a single
     /// object-store listing.
     ///
@@ -234,6 +236,7 @@ impl CatalogView {
         (current, installed)
     }
 
+    // TODO(bwplotka): #94 Support an optional max_stale_on_error cap for transient refresh errors.
     async fn ensure_fresh(&self) -> Result<Arc<CatalogSnapshot>> {
         if let Some(obs) = self.current()
             && obs.fetched_at.elapsed() < self.max_staleness
