@@ -37,9 +37,10 @@ pub use error::IngestError;
 pub use ingest_api::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL, DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
     DEFAULT_MAX_INGEST_BATCH_BYTES, DEFAULT_REQUEST_TIMEOUT, DEFAULT_TENANT_ID, INGEST_API_PATH,
-    IngestFlightService, IngestRequest, IngestSink, TENANT_HEADER, compact_record_batch,
-    connect_ingest_client, count_batch_samples, decode_ingest_flight_data,
-    encode_ingest_flight_data, send_ingest_batch, send_ingest_batch_with_timeout,
+    IngestFlightService, IngestRequest, IngestSink, IngestStreamDecoder, TENANT_HEADER,
+    compact_record_batch, connect_ingest_client, count_batch_samples, decode_ingest_flight_data,
+    encode_ingest_flight_data, parse_tenant_header, send_ingest_batch,
+    send_ingest_batch_with_timeout,
 };
 pub use otap::{
     DATA_POINT_FLAG_NO_RECORDED_VALUE, DEFAULT_MAX_OTAP_LABELS_PER_SERIES,
