@@ -265,10 +265,12 @@ impl Router {
         batch: &RecordBatch,
     ) -> Result<RouteOutcome, RouterError> {
         let peers = self.discovery.peers();
-        self.forwarder.retain_peers(&peers);
         if peers.is_empty() {
             return Err(RouterError::NoPeers);
         }
+        // Skip pruning on an empty snapshot so a transient empty discovery result does not wipe
+        // pooled channels and learned peer limits.
+        self.forwarder.retain_peers(&peers);
 
         // TODO(bwplotka): #102 Offload `partition_batch_by_shard` off Tokio worker threads
         // alongside decode and encode once measured with `benchfmt`.
@@ -449,5 +451,63 @@ mod tests {
             too_large.into_ingest_error(),
             IngestError::PayloadTooLarge { limit: 1024 }
         ));
+    }
+
+    #[tokio::test]
+    async fn route_batch_skips_retain_peers_when_discovery_is_empty() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use prometheus_schema::{ChunkBatchBuilder, SchemaConfig};
+
+        struct RecordingForwarder {
+            retain_calls: AtomicUsize,
+        }
+
+        impl ShardForwarder for RecordingForwarder {
+            fn forward<'a>(
+                &'a self,
+                _peer: &'a Peer,
+                _tenant_id: &'a str,
+                _batch: RecordBatch,
+            ) -> Pin<Box<dyn Future<Output = Result<u64, ForwardError>> + Send + 'a>> {
+                Box::pin(async { unreachable!("empty batch must not forward") })
+            }
+
+            fn retain_peers(&self, _peers: &[Peer]) {
+                self.retain_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let discovery = Arc::new(StaticDiscovery::new(Vec::new()));
+        let forwarder = Arc::new(RecordingForwarder {
+            retain_calls: AtomicUsize::new(0),
+        });
+        let router = Router::with_components(
+            Arc::clone(&discovery) as _,
+            Arc::new(RendezvousRouter),
+            Arc::clone(&forwarder) as _,
+            ShardByLabels::default(),
+        );
+        let empty = ChunkBatchBuilder::new(SchemaConfig::default())
+            .finish()
+            .unwrap()
+            .batch;
+
+        let err = router.route_batch("default", &empty).await.unwrap_err();
+        assert!(matches!(err, RouterError::NoPeers), "got {err:?}");
+        assert_eq!(forwarder.retain_calls.load(Ordering::SeqCst), 0);
+
+        discovery.update(vec![Peer::from_endpoint("http://127.0.0.1:9095")]);
+        let outcome = router.route_batch("default", &empty).await.unwrap();
+        assert_eq!(
+            outcome,
+            RouteOutcome {
+                written_samples: 0,
+                shards_sent: 0,
+            }
+        );
+        assert_eq!(forwarder.retain_calls.load(Ordering::SeqCst), 1);
     }
 }
