@@ -376,7 +376,15 @@ pub struct CompactionCommit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CommitRequest {
-    /// Appends one or more newly uploaded L0 `.vortex` file descriptors (all must have `level == 0`).
+    /// Appends one or more newly uploaded L0 `.vortex` file descriptors (all must have `level == 0`
+    /// and `row_count > 0`).
+    ///
+    /// Because L0 registration stays blind-append across separate commits, every `file_id` must be
+    /// globally unique forever (for example a ULID, never derived from time range or content that
+    /// could repeat after compaction). Duplicates within the same request return
+    /// [`CatalogError::InvalidInput`], whereas a `RegisterL0` reusing an already-active or retired
+    /// `file_id` from an earlier commit still returns `Ok(version)` and is silently skipped during
+    /// replay.
     RegisterL0(Vec<FileDescriptor>),
     /// Atomically verifies `expected_active_inputs` are active, retires them with `retired_at_ms`,
     /// and activates `new_outputs`. All inputs and outputs must share one tenant and resolution.
@@ -413,6 +421,10 @@ pub trait CatalogReader: Send + Sync {
 #[async_trait]
 pub trait CatalogWriter: Send + Sync {
     /// Applies `request` to the catalog and returns the committed log sequence version.
+    ///
+    /// For [`CommitRequest::RegisterL0`], `file_id` values must be globally unique forever:
+    /// duplicate IDs that are already active or retired from an earlier commit are committed as
+    /// blind appends (`Ok(version)`) and ignored on replay rather than rejected.
     ///
     /// For [`CommitRequest::Compact`]:
     /// - Returns [`CatalogError::Conflict`] only when one or more expected inputs were already
