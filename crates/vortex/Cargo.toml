@@ -48,6 +48,10 @@ name = "merge"
 harness = false
 
 [[bench]]
+name = "merge_disjoint"
+harness = false
+
+[[bench]]
 name = "vortex"
 harness = false
 
