@@ -22,7 +22,7 @@
 use std::hint::black_box;
 
 use benchfmt::{ProcessAlloc, Suite};
-use prometheus_schema::{BuiltBatch, ChunkBatchBuilder, STALE_NAN, Sample, SchemaConfig};
+use prometheus_schema::{ChunkBatchBuilder, PromBatch, STALE_NAN, Sample, SchemaConfig};
 use prometheus_vortex::{CompressionPreset, default_session, merge_disjoint, write_vortex_bytes};
 
 // Multi-threaded Tokio spawns Vortex and DataFusion work across worker threads, so use
@@ -30,7 +30,7 @@ use prometheus_vortex::{CompressionPreset, default_session, merge_disjoint, writ
 #[global_allocator]
 static ALLOC: ProcessAlloc = ProcessAlloc::new();
 
-fn build_fixture(num_series: usize, samples_per_series: usize, shard_id: usize) -> BuiltBatch {
+fn build_fixture(num_series: usize, samples_per_series: usize, shard_id: usize) -> PromBatch {
     let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
     let metric = format!("http_requests_total_{shard_id}");
     for s in 0..num_series {
