@@ -98,6 +98,8 @@ fn format_usage() -> String {
     out
 }
 
+// TODO(bwplotka): #105 Evaluate migrating CLI parsing to `clap` once `ingest`, `query`, and
+// `compact` add real flags.
 fn dispatch(
     mut args: impl Iterator<Item = String>,
     stdout: &mut impl Write,
