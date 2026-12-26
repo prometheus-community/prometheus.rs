@@ -40,13 +40,13 @@ Stateless Rendezvous (HRW) sharding router for Distributed Prometheus.rs.
 Accepts Remote Write 2.0 (HTTP /api/v1/write) and OTAP (Arrow Flight do_put),
 partitions batches by configured shard labels (or canonical series_id when unset,
 matching Prometheus queue_config.shard_by_labels), and forwards canonical
-chunk_hot_variant_v1 batches over Arrow Flight to prom-ingester pods.
+chunk_hot_variant_v1 batches over Arrow Flight to ingester pods.
 
 flags:
   --web.listen-address=<host:port>      HTTP listen address (default 0.0.0.0:9090)
   --flight.listen-address=<host:port>   OTAP Flight address, or \"none\" to disable (default 0.0.0.0:9095)
-  --ingester.endpoints=<url,url,...>    Comma-separated static prom-ingester Flight http:// URLs
-  --ingester.dns-name=<host:port>       Headless DNS name polled for prom-ingester Flight peers
+  --ingester.endpoints=<url,url,...>    Comma-separated static ingester Flight http:// URLs
+  --ingester.dns-name=<host:port>       Headless DNS name polled for ingester Flight peers
   --ingester.dns-poll-interval-secs=<n> DNS refresh interval in seconds (default 10)
   --shard.by-labels=<l1,l2,...>         Label names to shard by (e.g. job,instance or __name__; default empty = series_id)
   --shard.buckets=<n>                   Default virtual buckets per shard group via series_id % n (default 1)
@@ -261,7 +261,7 @@ async fn run(cli: CliConfig) -> Result<(), String> {
         if let Some(dns_name) = cli.dns_name {
             let dns = Arc::new(DnsDiscovery::new(dns_name));
             if let Err(err) = dns.resolve_once().await {
-                eprintln!("prom-router initial dns discovery warning: {err}");
+                eprintln!("router initial dns discovery warning: {err}");
             }
             let poller = dns.spawn_poller(Duration::from_secs(cli.dns_poll_secs));
             (dns, Some(poller))
@@ -297,9 +297,9 @@ async fn run(cli: CliConfig) -> Result<(), String> {
         None
     };
 
-    eprintln!("prom-router listening for RW 2.0 HTTP on http://{http_addr}");
+    eprintln!("router listening for RW 2.0 HTTP on http://{http_addr}");
     if let Some((_, bound_addr, _)) = &flight {
-        eprintln!("prom-router listening for OTAP Arrow Flight on grpc://{bound_addr}");
+        eprintln!("router listening for OTAP Arrow Flight on grpc://{bound_addr}");
     }
 
     let flight_server = flight.map(|(listener, _, svc)| (listener, svc));
@@ -329,7 +329,7 @@ async fn shutdown_signal() {
                 sig.recv().await;
             }
             Err(err) => {
-                eprintln!("prom-router failed to install SIGTERM handler: {err}");
+                eprintln!("router failed to install SIGTERM handler: {err}");
                 std::future::pending::<()>().await;
             }
         }
@@ -381,7 +381,7 @@ async fn drain_task<E: std::fmt::Display>(
     match tokio::time::timeout_at(deadline, handle).await {
         Ok(res) => format_join_result(name, res),
         Err(_) => {
-            eprintln!("prom-router {name} drain timed out; aborting remaining connections");
+            eprintln!("router {name} drain timed out; aborting remaining connections");
             abort_handle.abort();
             None
         }

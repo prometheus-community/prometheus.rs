@@ -2,7 +2,7 @@
 
 Stateless Rendezvous (HRW) sharding distributor library for Distributed Prometheus.rs (#26), exposed via `prometheus-distributed route` in [`distributed/cli`](../cli).
 
-Accepts Prometheus Remote Write 2.0 over HTTP (`/api/v1/write`) and OTAP over Arrow Flight `do_put`, normalizes incoming payloads once into canonical `chunk_hot_variant_v1` Arrow batches, partitions rows across live `prom-ingester` peers using Rendezvous (HRW) hashing, compacts view/list buffers per shard, and forwards shard batches concurrently over Arrow Flight `do_put` (RF=1).
+Accepts Prometheus Remote Write 2.0 over HTTP (`/api/v1/write`) and OTAP over Arrow Flight `do_put`, normalizes incoming payloads once into canonical `chunk_hot_variant_v1` Arrow batches, partitions rows across live ingester peers using Rendezvous (HRW) hashing, compacts view/list buffers per shard, and forwards shard batches concurrently over Arrow Flight `do_put` (RF=1).
 
 Sharding follows Prometheus `queue_config.shard_by_labels` ([prometheus/prometheus#20687](https://github.com/prometheus/prometheus/pull/20687)):
 
@@ -14,4 +14,4 @@ Sharding follows Prometheus `queue_config.shard_by_labels` ([prometheus/promethe
 ## Peer discovery
 
 - `--ingester.dns-name=<host:port>` polls `tokio::net::lookup_host` and keys each peer's HRW identity by its resolved IP address for the MVP (avoiding an extra SRV/PTR DNS resolver dependency). Because a recreated pod receives a new IP, HRW treats it as a new peer and remaps series on pod restarts.
-- `--ingester.endpoints=<url,url,...>` hashes each configured URL as `Peer::id`. Passing per-pod StatefulSet DNS names (for example `http://prom-ingester-0.prom-ingester-headless:9095,http://prom-ingester-1.prom-ingester-headless:9095`) keeps HRW identities stable across pod restarts with zero series remapping.
+- `--ingester.endpoints=<url,url,...>` hashes each configured URL as `Peer::id`. Passing per-pod StatefulSet DNS names (for example `http://ingester-0.ingester-headless:9095,http://ingester-1.ingester-headless:9095`) keeps HRW identities stable across pod restarts with zero series remapping.
