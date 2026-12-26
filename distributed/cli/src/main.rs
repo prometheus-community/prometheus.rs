@@ -70,8 +70,9 @@ const COMMANDS: &[Command] = &[
 ];
 
 fn main() -> ExitCode {
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
+    // Keep handles unlocked so Tokio worker logs cannot deadlock on the main thread's lock.
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
     dispatch(std::env::args().skip(1), &mut stdout, &mut stderr)
 }
 
