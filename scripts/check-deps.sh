@@ -131,6 +131,7 @@ distributed_role_forbidden = {
 
 cli_feature_forbidden = {
     "router": router_forbidden,
+    # Checked automatically once `ingester` (#23) wires dependencies.
     "ingester": ingester_forbidden,
 }
 
@@ -151,9 +152,21 @@ for crate_name, forbidden in sorted(distributed_role_forbidden.items()):
     check_tree_forbidden(crate_name, ["-p", crate_name, "--all-features"], forbidden)
     checked_roles += 1
 
+cli_pkg = next(
+    (
+        packages[pid]
+        for pid in ws_members
+        if packages[pid]["name"] == "prometheus-distributed"
+    ),
+    None,
+)
 checked_cli_features = 0
-if "prometheus-distributed" in ws_names:
+if cli_pkg is not None:
+    cli_features = cli_pkg["features"]
     for feat, forbidden in sorted(cli_feature_forbidden.items()):
+        # Skip empty placeholder features so the printed count stays accurate.
+        if feat in cli_features and not cli_features[feat]:
+            continue
         check_tree_forbidden(
             f"prometheus-distributed (--no-default-features --features {feat})",
             ["-p", "prometheus-distributed", "--no-default-features", "--features", feat],
