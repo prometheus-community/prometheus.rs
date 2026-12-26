@@ -301,7 +301,7 @@ fn log_router_failure(protocol: &str, tenant_id: &str, err: &RouterError) {
     {
         for failure in failures {
             eprintln!(
-                "prom-router {protocol} shard forward failed: tenant={tenant_id} peer={} endpoint={} written_samples={written_samples} err={}",
+                "router {protocol} shard forward failed: tenant={tenant_id} peer={} endpoint={} written_samples={written_samples} err={}",
                 failure.peer_id, failure.endpoint, failure.error
             );
         }

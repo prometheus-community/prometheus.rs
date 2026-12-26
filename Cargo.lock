@@ -3162,6 +3162,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "prometheus-distributed"
+version = "0.1.0"
+dependencies = [
+ "arrow-flight",
+ "axum",
+ "futures-util",
+ "prometheus-ingest",
+ "prometheus-router",
+ "prometheus-schema",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
 name = "prometheus-ingest"
 version = "0.1.0"
 dependencies = [

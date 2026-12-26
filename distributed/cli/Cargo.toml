@@ -1,0 +1,43 @@
+[package]
+name = "prometheus-distributed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Experimental horizontally scalable Prometheus binary with feature-gated role subcommands"
+readme = "README.md"
+publish = false
+
+[features]
+default = ["router", "ingester", "querier", "compactor"]
+# Enables the `route` subcommand backed by `prometheus-router`.
+router = [
+    "dep:arrow-flight",
+    "dep:axum",
+    "dep:futures-util",
+    "dep:prometheus-ingest",
+    "dep:prometheus-router",
+    "dep:prometheus-schema",
+    "dep:tokio",
+    "dep:tonic",
+]
+# PLACEHOLDER(#23): depend on optional `prometheus-ingester` once `distributed/ingester` lands.
+ingester = []
+# PLACEHOLDER(#24): depend on optional `prometheus-querier` once `distributed/querier` lands.
+querier = []
+# PLACEHOLDER(#25): depend on optional `prometheus-compactor` once `distributed/compactor` lands.
+compactor = []
+
+[dependencies]
+arrow-flight = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+prometheus-ingest = { workspace = true, features = ["flight"], optional = true }
+prometheus-router = { workspace = true, optional = true }
+prometheus-schema = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync", "time"], optional = true }
+tonic = { workspace = true, optional = true }
+
+[lints]
+workspace = true
