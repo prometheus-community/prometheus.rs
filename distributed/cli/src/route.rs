@@ -13,6 +13,7 @@
 
 //! `route` subcommand: stateless Rendezvous (HRW) sharding router for Distributed Prometheus.rs.
 
+use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,15 +87,19 @@ impl Default for CliConfig {
     }
 }
 
-pub(crate) fn run_cli(args: impl Iterator<Item = String>) -> ExitCode {
+pub(crate) fn run_cli(
+    args: impl Iterator<Item = String>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> ExitCode {
     let cli = match parse_args(args) {
         Ok(Some(cfg)) => cfg,
         Ok(None) => {
-            print!("{USAGE}");
+            let _ = write!(stdout, "{USAGE}");
             return ExitCode::SUCCESS;
         }
         Err(err) => {
-            eprint!("error: {err}\n\n{USAGE}");
+            let _ = write!(stderr, "error: {err}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -102,7 +107,7 @@ pub(crate) fn run_cli(args: impl Iterator<Item = String>) -> ExitCode {
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("error: starting Tokio runtime: {err}");
+            let _ = writeln!(stderr, "error: starting Tokio runtime: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -110,7 +115,7 @@ pub(crate) fn run_cli(args: impl Iterator<Item = String>) -> ExitCode {
     match runtime.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err}");
+            let _ = writeln!(stderr, "error: {err}");
             ExitCode::FAILURE
         }
     }

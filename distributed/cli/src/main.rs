@@ -144,7 +144,7 @@ fn dispatch(
 
     #[cfg(feature = "router")]
     if cmd.name == "route" {
-        return route::run_cli(args);
+        return route::run_cli(args, stdout, stderr);
     }
 
     unreachable!("enabled command {:?} has no handler", cmd.name)
@@ -255,8 +255,22 @@ mod tests {
     #[test]
     fn handles_route_command() {
         if cfg!(feature = "router") {
-            let (code, _out, _err) = run(&["route", "--help"]);
+            let (code, out, err) = run(&["route", "--help"]);
             assert_eq!(code, ExitCode::SUCCESS);
+            assert!(err.is_empty(), "got: {err}");
+            assert!(
+                out.contains("usage: prometheus-distributed route"),
+                "got: {out}"
+            );
+
+            let (code, out, err) = run(&["route"]);
+            assert_eq!(code, ExitCode::from(2));
+            assert!(out.is_empty(), "got: {out}");
+            assert!(err.contains("--ingester.endpoints"), "got: {err}");
+            assert!(
+                err.contains("usage: prometheus-distributed route"),
+                "got: {err}"
+            );
         } else {
             let (code, out, err) = run(&["route"]);
             assert_eq!(code, ExitCode::from(2));
