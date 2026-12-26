@@ -93,12 +93,15 @@ pub(crate) struct LocalParts {
 /// A part that is being written, from [`LocalParts::next`].
 ///
 /// [`LocalParts::list`] does not return it until [`added`](Self::added) counts its bytes. Dropping
-/// it without that leaves the file uncounted, so remove the file first.
+/// it without that leaves the file uncounted, so [`discard`](Self::discard) a part whose write
+/// failed instead.
 #[derive(Debug)]
 pub(crate) struct NewPart {
     parts: Arc<LocalParts>,
     seq: u64,
     path: PathBuf,
+    /// Keeps the part from being listed after it is dropped.
+    hidden: bool,
 }
 
 impl NewPart {
@@ -113,11 +116,35 @@ impl NewPart {
         self.parts
             .change_bytes(|bytes| bytes.saturating_add(size_bytes));
     }
+
+    /// Removes the file of a part whose write failed, so that its table is written into a new part
+    /// and the file, which may not be durable, is never listed.
+    ///
+    /// If the file cannot be removed, the part stays hidden from [`LocalParts::list`] until the
+    /// ingester restarts, so that no uploader takes it and [`LocalParts::remove`] never subtracts
+    /// its bytes, which were never added.
+    pub(crate) fn discard(self) {
+        self.discard_with(|path| fs::remove_file(path));
+    }
+
+    /// Like [`discard`](Self::discard), removing the file with `remove`, which tests make fail.
+    fn discard_with(mut self, remove: impl FnOnce(&Path) -> io::Result<()>) {
+        if let Err(e) = skip_not_found(remove(&self.path)) {
+            eprintln!(
+                "warning: could not remove {} after writing it failed, so it is not listed until \
+                 restart: {e}",
+                self.path.display()
+            );
+            self.hidden = true;
+        }
+    }
 }
 
 impl Drop for NewPart {
     fn drop(&mut self) {
-        self.parts.lock_seq().pending.remove(&self.seq);
+        if !self.hidden {
+            self.parts.lock_seq().pending.remove(&self.seq);
+        }
     }
 }
 
@@ -255,6 +282,7 @@ impl LocalParts {
             parts: Arc::clone(self),
             seq,
             path: dir.join(part_file_name(seq)),
+            hidden: false,
         })
     }
 
@@ -575,14 +603,41 @@ mod tests {
         parts.remove(&listed[0]).unwrap();
         assert_eq!(parts.bytes(), 0);
 
-        // A part whose write failed is removed by the caller and never listed.
+        // A part whose write failed is discarded and never listed.
         let failed = parts.next("a").unwrap();
-        fs::write(failed.path(), b"partial").unwrap();
+        let path = failed.path().to_owned();
+        fs::write(&path, b"partial").unwrap();
         assert!(parts.list().unwrap().is_empty());
-        fs::remove_file(failed.path()).unwrap();
-        drop(failed);
+        failed.discard();
+        assert!(!path.exists());
         assert!(parts.list().unwrap().is_empty());
         assert_eq!(parts.bytes(), 0);
+        // Also if the write left no file.
+        parts.next("a").unwrap().discard();
+        assert!(parts.list().unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_part_that_cannot_be_removed_stays_hidden() {
+        let dir = std::env::temp_dir().join(format!("prom-ingester-stuck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let parts = Arc::new(LocalParts::open(&dir).unwrap());
+
+        let failed = parts.next("a").unwrap();
+        let path = failed.path().to_owned();
+        fs::write(&path, b"partial").unwrap();
+        failed.discard_with(|_| Err(io::Error::other("read-only file system")));
+        assert!(path.exists());
+        // No uploader gets it, so no removal subtracts bytes that were never added.
+        assert!(parts.list().unwrap().is_empty());
+        assert_eq!(parts.bytes(), 0);
+
+        // Later parts are listed as usual.
+        let part = parts.next("a").unwrap();
+        fs::write(part.path(), b"part").unwrap();
+        part.added(4);
+        assert_eq!(parts.list().unwrap().len(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 

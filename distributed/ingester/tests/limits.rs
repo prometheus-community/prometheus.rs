@@ -346,6 +346,33 @@ async fn nearly_full_memory_rejects_requests_before_decoding_them() {
 }
 
 #[tokio::test]
+async fn too_many_tenants_rejects_new_ones_before_decoding_them() {
+    let dir = TempDir::new("max-tenants");
+    let mut config = tiny(&dir);
+    config.limits.max_tenants = 1;
+    let ingester = Ingester::open(config).unwrap();
+    push_tenant(&ingester, "a", 0, 1).unwrap();
+    // A body that is not even valid Remote Write is rejected for the tenant limit, so it was never
+    // decoded.
+    let err = ingester
+        .push_rw2("b", RW2_CONTENT_TYPE, ["snappy"], b"junk")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Storage(prometheus_storage::Error::TooManyTenants)
+        ),
+        "{err}"
+    );
+    assert_eq!(err.http_status_code(), 429);
+    // The existing tenant still decodes.
+    let err = ingester
+        .push_rw2("a", RW2_CONTENT_TYPE, ["snappy"], b"junk")
+        .unwrap_err();
+    assert_eq!(err.http_status_code(), 400, "{err}");
+}
+
+#[tokio::test]
 async fn low_memory_rejects_tenants_over_their_share_first() {
     let dir = TempDir::new("fair-share");
     let mut config = IngesterConfig::new(dir.path());

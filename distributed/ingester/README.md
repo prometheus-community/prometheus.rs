@@ -15,6 +15,9 @@ prom-router ─▶ Arrow Flight do_put (IngestAPI) ─▶ IPC batch ─▶ Tenan
   committed to one in-memory `MemTable` per tenant (`X-Prom-Tenant`, default `anonymous`).
   Tenant IDs may only hold lowercase ASCII letters, digits, `-`, `_`, and `.`, and must not start
   with `.`, so that they map to distinct directories on case-insensitive filesystems too.
+  Native histograms and exemplars are validated but not stored yet: they are counted as 0 written,
+  and a request that holds only them still returns 204
+  ([#58](https://github.com/prometheus-community/prometheus.rs/issues/58)).
 - `prom-router` decodes Remote Write 2.0 and OTAP once, at the edge, and sends each ingester its
   share as `chunk_hot_variant_v1` Arrow batches over Arrow Flight `do_put` on
   `--flight.listen-address` (default `0.0.0.0:9095`, `none` turns it off), in the `IngestAPI`
@@ -75,13 +78,14 @@ prom-router ─▶ Arrow Flight do_put (IngestAPI) ─▶ IPC batch ─▶ Tenan
   tenant's series memory are rejected with 400, while the request's other series
   are written and counted in the `X-Prometheus-Remote-Write-*-Written` headers: retrying would not
   help until series go idle, and would stall the sender's queue. `--ingester.max-tenants`
-  (default 1000) bounds the number of tenants. While local parts are full, `/-/ready` returns 503
+  (default 1000) bounds the number of tenants; a request of another tenant returns 429 before its
+  body is read. While local parts are full, `/-/ready` returns 503
   and they are recounted from disk every few seconds, in the background, so that parts deleted by
   hand free room. Tables that fill up between ticks, or tenants at half their memory, are written
   right away instead of at the next tick. Once the samples of all tenants use half of what their
-  series leave of the table memory, the tenants with the most samples are written early, only as
-  many as it takes to get below half; series do not count, because writing parts does not free
-  them. After a cut fails, early writes wait for the next tick. A request larger than one table
+  series and that last 32nd leave of the table memory, the tenants with the most samples are
+  written early, only as many as it takes to get below half; series do not count, because writing
+  parts does not free them. After a cut fails, early writes wait for the next tick. A request larger than one table
   returns 413.
 - Requests are admitted in steps, each of which can reject them before the next costs anything:
   1. Content type and encoding are negotiated first: an unsupported `Content-Type` returns 415
@@ -99,8 +103,10 @@ prom-router ─▶ Arrow Flight do_put (IngestAPI) ─▶ IPC batch ─▶ Tenan
   3. The body must arrive within 30s, or the request returns 503 and frees its memory.
   4. The request reserves what decoding is expected to use, estimated from the decompressed size
      its Snappy header declares, or for zstd from its size, and cut down to what its tenant has
-     left. A zstd request reserves at most half of that up front. Then it takes one of as many
-     decode slots as there are cores.
+     left. A zstd request reserves up front at most half of that for its decompressed bytes, plus
+     up to 1MiB of expanded labels, so all of it when the tenant has 2MiB or less left. Then it
+     takes a decode slot: there is one per core, but the pooled decoders, 4MiB each, take at most
+     a quarter of the request memory, so 16 slots with the default 1GiB of memory.
      The decoder rejects requests whose decompressed bytes or expanded labels outgrow what was
      reserved, and they are decoded again with four times as much reserved.
 

@@ -320,11 +320,12 @@ async fn write_rejects_bodies_over_the_limit() {
         samples: &[(1_000, 1.0)],
     }]);
     assert!(body.len() > 16);
-    let (status, _) = send(&app, write_request(None, RW2_CONTENT_TYPE, body.clone())).await;
+    let (status, _) = send(&app, write_request(None, RW2_CONTENT_TYPE, body)).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 
-    // A `Content-Length` over the limit is rejected before the body is read.
-    let mut request = write_request(None, RW2_CONTENT_TYPE, body);
+    // A `Content-Length` over the limit is rejected before the body is read. The body is empty,
+    // so reading it would fail to decode instead.
+    let mut request = write_request(None, RW2_CONTENT_TYPE, Vec::new());
     request
         .headers_mut()
         .insert("Content-Length", "17".parse().unwrap());

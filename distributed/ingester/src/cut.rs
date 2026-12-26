@@ -41,8 +41,8 @@ const MAX_RUNNING_CUTS: usize = 4;
 /// hold up the next tick for the others. A cut skips tenants that an earlier one still writes.
 ///
 /// Errors are printed to stderr and retried later, since samples whose part could not be written
-/// stay in memory. After a cut fails, early flushes wait for the next tick, so that a broken disk
-/// is not retried on every write.
+/// stay in memory. After a cut fails, early flushes wait until a tick that starts after the failure
+/// succeeds, so that a broken disk is not retried on every write.
 ///
 /// Once `shutdown` completes, it [closes](Ingester::close) the ingester, so that no write commits
 /// samples after the last cut, which would lose them.
@@ -57,24 +57,28 @@ pub async fn run_ingester_cut(
     let mut ticks = tokio::time::interval_at(Instant::now() + period, period);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tokio::pin!(shutdown);
-    // After a cut fails, wait for the next tick, so that a broken disk is not retried on every
-    // write.
-    let mut early_flush = true;
+    let mut early_flush = EarlyFlush::default();
     let mut cuts = JoinSet::new();
-    let spawn = |cuts: &mut JoinSet<Result<CutReport>>, rotate_all| {
-        let ingester = Arc::clone(&ingester);
-        cuts.spawn(async move { ingester.cut_in_background(rotate_all).await });
-    };
+    let spawn =
+        |cuts: &mut JoinSet<(u64, Result<CutReport>)>, early_flush: &mut EarlyFlush, rotate_all| {
+            let ingester = Arc::clone(&ingester);
+            let id = early_flush.start();
+            cuts.spawn(async move { (id, ingester.cut_in_background(rotate_all).await) });
+        };
     loop {
         tokio::select! {
             biased;
             () = &mut shutdown => break,
-            Some(done) = cuts.join_next(), if !cuts.is_empty() => {
-                early_flush = report(done.map_err(Error::from).and_then(|cut| cut));
-            }
-            _ = ticks.tick() => spawn(&mut cuts, true),
-            () = ingester.flush_requested(), if early_flush && cuts.len() < MAX_RUNNING_CUTS => {
-                spawn(&mut cuts, false);
+            Some(done) = cuts.join_next(), if !cuts.is_empty() => match done {
+                Ok((id, cut)) => early_flush.finished(id, report(cut)),
+                // A cut that panicked counts as one that failed last.
+                Err(e) => early_flush.finished(early_flush.last(), report(Err(e.into()))),
+            },
+            _ = ticks.tick() => spawn(&mut cuts, &mut early_flush, true),
+            () = ingester.flush_requested(),
+                if early_flush.enabled() && cuts.len() < MAX_RUNNING_CUTS =>
+            {
+                spawn(&mut cuts, &mut early_flush, false);
             }
         }
     }
@@ -83,7 +87,7 @@ pub async fn run_ingester_cut(
     // Let running cuts finish first, so that they do not take over tables that the last cut
     // seals. The last cut would wait for their tenants anyway.
     while let Some(done) = cuts.join_next().await {
-        report(done.map_err(Error::from).and_then(|cut| cut));
+        report(done.map_err(Error::from).and_then(|(_, cut)| cut));
     }
     let mut attempt = 1;
     loop {
@@ -99,6 +103,50 @@ pub async fn run_ingester_cut(
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// Whether full tables are flushed between ticks.
+///
+/// After a cut fails, early flushes wait until a cut that started after the failure succeeds,
+/// which is a tick, so that a broken disk is not retried on every write. A cut that was already
+/// running when another failed, such as an early flush that skipped the failing tenant because it
+/// was busy, says nothing about that tenant, so it does not turn early flushes back on.
+#[derive(Debug, Default)]
+struct EarlyFlush {
+    /// Id of the next cut.
+    next: u64,
+    /// Cuts with this id or higher turn early flushes back on when they succeed: those that
+    /// started after the last failure was seen.
+    since: u64,
+    disabled: bool,
+}
+
+impl EarlyFlush {
+    /// Returns the id of a cut that starts now.
+    fn start(&mut self) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        id
+    }
+
+    /// Returns the id of the cut started last.
+    fn last(&self) -> u64 {
+        self.next.saturating_sub(1)
+    }
+
+    /// Records that the cut `id` finished, and whether it succeeded.
+    fn finished(&mut self, id: u64, ok: bool) {
+        if !ok {
+            self.disabled = true;
+            self.since = self.next;
+        } else if id >= self.since {
+            self.disabled = false;
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        !self.disabled
     }
 }
 
@@ -118,5 +166,32 @@ fn report(result: Result<CutReport>) -> bool {
             eprintln!("error: cutting local parts: {e}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_cut_started_after_a_failure_turns_early_flushes_back_on() {
+        let mut early = EarlyFlush::default();
+        assert!(early.enabled());
+        let early_flush = early.start();
+        let failing_tick = early.start();
+        early.finished(failing_tick, false);
+        assert!(!early.enabled());
+        // An early flush that was running during the failure succeeds, for example because it
+        // skipped the failing tenant.
+        early.finished(early_flush, true);
+        assert!(
+            !early.enabled(),
+            "turned back on by a cut older than the failure"
+        );
+
+        // The next tick succeeds.
+        let tick = early.start();
+        early.finished(tick, true);
+        assert!(early.enabled());
     }
 }

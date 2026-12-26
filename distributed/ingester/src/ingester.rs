@@ -141,6 +141,9 @@ struct Recount {
     last: Mutex<Option<Instant>>,
     /// Set while a recount in the background is scheduled or running.
     scheduled: AtomicBool,
+    /// Recounts started in the background.
+    #[cfg(test)]
+    spawned: std::sync::atomic::AtomicUsize,
 }
 
 impl Recount {
@@ -194,6 +197,8 @@ impl Ingester {
             writing: Arc::clone(&writing),
             last: Mutex::new(None),
             scheduled: AtomicBool::new(false),
+            #[cfg(test)]
+            spawned: std::sync::atomic::AtomicUsize::new(0),
         });
         Ok(Self {
             requests,
@@ -229,10 +234,12 @@ impl Ingester {
     /// and it fails with [`Error::SeriesLimit`], which says what was written.
     ///
     /// Fails before decoding with [`Error::LocalPartsFull`] when local parts reach
-    /// [`IngesterConfig::max_local_bytes`], with a storage error or [`Error::TenantOverShare`] when
-    /// memory is (nearly) full, and with [`Error::FlushBehind`] when the tenant's samples wait too
-    /// long for a part. [`Error::http_status_code`] maps all of them to 429 or 503, so that
-    /// senders retry. After [`close`](Self::close), it fails with [`Error::Closed`].
+    /// [`IngesterConfig::max_local_bytes`], with a storage error when memory is (nearly) full or a
+    /// new tenant would exceed
+    /// [`TenantLimits::max_tenants`](prometheus_storage::TenantLimits::max_tenants), with
+    /// [`Error::TenantOverShare`] when memory runs low and the tenant uses more than its share, and
+    /// with [`Error::FlushBehind`] when the tenant's samples wait too long for a part.
+    /// [`Error::http_status_code`] maps all of them to 429 or 503, so that senders retry. After [`close`](Self::close), it fails with [`Error::Closed`].
     ///
     /// This takes no memory from [`IngesterConfig::max_request_bytes`] and no decode slot; the
     /// HTTP handler of [`http::router`](crate::http::router) does that before it calls this.
@@ -281,6 +288,9 @@ impl Ingester {
             }
         }
         let (batch, stats) = decoded?;
+        // PLACEHOLDER(#58): native histograms and exemplars that the decoder skips are reported as
+        // 0 written and the request still succeeds, until they are materialized and a request
+        // that drops some returns the status Remote Write 2.0 asks for.
         let mut written = Rw2ResponseHeaders::from(stats);
         let staged = self.commit_chunk_batch(tenant_id, &batch.batch)?;
         if staged.rejected_series > 0 {
@@ -350,9 +360,11 @@ impl Ingester {
                 ) {
                     // The committed samples may be too few to be sealed early, if this request
                     // alone needed much of the memory. Seal them, so that the next flush frees
-                    // their memory instead of finding nothing to write.
-                    table.seal();
-                    self.flush_needed.notify_one();
+                    // their memory instead of finding nothing to write. With nothing to seal, a
+                    // flush frees something only under memory pressure.
+                    if table.seal() || self.flush_frees_memory() {
+                        self.flush_needed.notify_one();
+                    }
                 }
                 return Err(e.into());
             }
@@ -395,9 +407,14 @@ impl Ingester {
                 limit: self.config.max_local_bytes,
             });
         }
-        self.check_memory(tenant_id, self.tenants.get(tenant_id).as_deref())?;
+        let table = self.tenants.get(tenant_id);
+        // A new tenant would fail only once its request is read and decoded.
+        if table.is_none() && self.tenants.len() >= self.config.limits.max_tenants {
+            return Err(prometheus_storage::Error::TooManyTenants.into());
+        }
+        self.check_memory(tenant_id, table.as_deref())?;
         let limit = self.config.unflushed_age_limit();
-        match self.tenant_unflushed_age(tenant_id) {
+        match table.and_then(|table| table.unflushed_age()) {
             Some(age) if age > limit => Err(Error::FlushBehind {
                 tenant_id: tenant_id.to_owned(),
                 age,
@@ -414,7 +431,7 @@ impl Ingester {
         let total = self.tenants.total_bytes();
         if total.saturating_add(headroom(max_total)) > max_total {
             // Flushing frees samples only, so with series alone in memory it would find nothing.
-            if self.tenants.sample_bytes() > 0 {
+            if self.flush_frees_memory() {
                 self.flush_needed.notify_one();
             }
             return Err(prometheus_storage::Error::TotalFull.into());
@@ -434,7 +451,9 @@ impl Ingester {
             let share = max_total / self.tenants.len().max(1);
             let used = samples.saturating_add(table.series_bytes());
             if used > share {
-                if samples > 0 {
+                // Only if a flush would write something, rather than find too little memory used
+                // to seal any table.
+                if self.flush_frees_memory() || samples >= max_samples / 2 {
                     self.flush_needed.notify_one();
                 }
                 return Err(Error::TenantOverShare {
@@ -490,6 +509,8 @@ impl Ingester {
             return;
         }
         let recount = Arc::clone(&self.recount);
+        #[cfg(test)]
+        recount.spawned.fetch_add(1, Ordering::Relaxed);
         drop(self.cut_runtime.handle().spawn_blocking(move || {
             /// Lets the next recount be scheduled, even if this one panics.
             struct Done(Arc<Recount>);
@@ -521,22 +542,31 @@ impl Ingester {
     /// half of the memory that series leave them.
     fn maybe_request_flush(&self, tenant_id: &str, table: &MemTable) {
         let max_samples = self.config.limits_for(tenant_id).max_sample_bytes;
-        let samples = self.tenants.sample_bytes();
         if table.len() >= table.max_table_samples()
             || table.sample_bytes() >= max_samples / 2
-            || (samples > 0 && samples >= self.half_of_sample_memory())
+            || self.flush_frees_memory()
         {
             self.flush_needed.notify_one();
         }
     }
 
-    /// Returns half of the memory of all tenants that their series leave to samples. Flushing
-    /// frees samples, but not series, so memory pressure is measured against this.
+    /// Returns `true` if the samples of all tenants hold at least
+    /// [`half_of_sample_memory`](Self::half_of_sample_memory), so that
+    /// [`flush_sealed`](Self::flush_sealed) seals active tables early to free memory.
+    fn flush_frees_memory(&self) -> bool {
+        let samples = self.tenants.sample_bytes();
+        samples > 0 && samples >= self.half_of_sample_memory()
+    }
+
+    /// Returns half of the memory of all tenants that their series and its [`headroom`] leave to
+    /// samples. Flushing frees samples, but not series, so memory pressure is measured against
+    /// this. Leaving out the headroom makes all memory that is full enough to reject requests count
+    /// as pressure, so that the flush those requests ask for writes something.
     fn half_of_sample_memory(&self) -> usize {
-        self.config
-            .limits
-            .max_total_bytes
+        let max_total = self.config.limits.max_total_bytes;
+        max_total
             .saturating_sub(self.tenants.series_bytes())
+            .saturating_sub(headroom(max_total))
             / 2
     }
 
@@ -567,12 +597,6 @@ impl Ingester {
     #[must_use]
     pub fn is_flush_behind(&self) -> bool {
         self.unflushed_age() > self.config.unflushed_age_limit()
-    }
-
-    /// See [`unflushed_age`](Self::unflushed_age), for one tenant. `None` if all its samples are in
-    /// parts.
-    fn tenant_unflushed_age(&self, tenant_id: &str) -> Option<Duration> {
-        self.tenants.get(tenant_id)?.unflushed_age()
     }
 
     fn lock_tenant_cuts(&self) -> std::sync::MutexGuard<'_, HashMap<Arc<str>, Arc<TenantCut>>> {
@@ -615,8 +639,8 @@ impl Ingester {
     /// and seals active tables only where memory is at least half full. This avoids cutting
     /// small parts.
     ///
-    /// When the samples of all tenants use at least half of what their series leave of
-    /// [`max_total_bytes`](prometheus_storage::TenantLimits::max_total_bytes), it seals the active
+    /// When the samples of all tenants use at least half of what their series and its headroom
+    /// leave of [`max_total_bytes`](prometheus_storage::TenantLimits::max_total_bytes), it seals the active
     /// tables of the tenants with the most samples first, only until those hold enough to bring
     /// samples back below half, so that quiet tenants are not cut into small parts.
     pub async fn flush_sealed(&self) -> Result<CutReport> {
@@ -631,7 +655,17 @@ impl Ingester {
     }
 
     async fn cut(&self, rotate_all: bool, skip_busy: bool) -> Result<CutReport> {
-        let mut tables = self.tenants.tables();
+        // Each table's samples, taken once: writers and other cuts change them meanwhile, and a
+        // sort whose keys change while it runs may panic.
+        let mut tables: Vec<_> = self
+            .tenants
+            .tables()
+            .into_iter()
+            .map(|(tenant_id, table)| {
+                let samples = table.sample_bytes();
+                (tenant_id, table, samples)
+            })
+            .collect();
         // Memory can run out before any table is full enough to be sealed by size. Then seal active
         // tables early, because nothing else frees memory: those of the tenants with the most
         // samples, until they hold what samples are over half of the memory series leave them.
@@ -642,11 +676,10 @@ impl Ingester {
             .saturating_add(1)
             .saturating_sub(self.half_of_sample_memory());
         if excess > 0 && !rotate_all {
-            tables.sort_by_key(|(_, table)| std::cmp::Reverse(table.sample_bytes()));
+            tables.sort_by_key(|&(_, _, samples)| std::cmp::Reverse(samples));
         }
         let mut cuts = Vec::new();
-        for (tenant_id, table) in tables {
-            let samples = table.sample_bytes();
+        for (tenant_id, table, samples) in tables {
             let max_samples = self.config.limits_for(&tenant_id).max_sample_bytes;
             // Sealing a table without samples frees nothing, so memory pressure skips those.
             let rotate =
@@ -850,10 +883,10 @@ impl TenantCutTask {
                     report.bytes += meta.size_bytes;
                 }
                 Err(e) => {
-                    // A failed directory `fsync` after the rename leaves a file that may not be
-                    // durable. Remove it, so that the retry writes the table into a new part. It
-                    // was never listed, so no uploader has it.
-                    let _ = tokio::fs::remove_file(part.path()).await;
+                    // A failed `fsync` after the rename leaves a file that may not be durable.
+                    // Remove it, so that the retry writes the table into a new part. It was never
+                    // listed, so no uploader has it, and if it cannot be removed it stays unlisted.
+                    tokio::task::spawn_blocking(move || part.discard()).await?;
                     return Err(e.into());
                 }
             }
@@ -1065,6 +1098,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tenant_over_its_share_wakes_the_cut_loop_only_if_a_flush_frees_memory() {
+        let dir = TempDir::new("share-no-flush");
+        let mut config = IngesterConfig::new(&dir.0);
+        let max_total = 4 << 20;
+        let per_tenant = Limits::new(512 << 10, 16 * SEGMENT, 3584 << 10);
+        config.limits = TenantLimits::new(max_total, 10, per_tenant);
+        let ingester = Ingester::open(config).unwrap();
+        commit(&ingester, "a", 1_000);
+        commit(&ingester, "b", 1_000);
+        // Series of `a` take three quarters of the memory, which flushing does not free.
+        let table = ingester.table("a").unwrap();
+        for i in 0.. {
+            if ingester.memory_bytes() >= max_total - max_total / 4 {
+                break;
+            }
+            let job = i.to_string();
+            table.register("up", [("job", job.as_str())]).unwrap();
+        }
+        let _ = flush_was_requested(&ingester).await;
+        let err = ingester.check_room("a").unwrap_err();
+        assert!(matches!(err, Error::TenantOverShare { .. }), "{err}");
+        assert!(
+            !flush_was_requested(&ingester).await,
+            "woke the cut loop for a flush that writes nothing"
+        );
+        assert_eq!(ingester.flush_sealed().await.unwrap().parts, 0);
+    }
+
+    #[tokio::test]
     async fn a_cut_writes_only_the_tables_sealed_before_it_started() {
         let dir = TempDir::new("bounded");
         let ingester = Ingester::open(IngesterConfig::new(&dir.0)).unwrap();
@@ -1253,15 +1315,15 @@ mod tests {
 
         // As if a part were being written, which the recount would skip.
         let writing = Arc::clone(&ingester.writing).read_owned().await;
+        let spawned = || ingester.recount.spawned.load(Ordering::Relaxed);
         for _ in 0..3 {
             assert!(ingester.is_local_full());
-            assert!(
-                !ingester.recount.scheduled.load(Ordering::Acquire),
-                "scheduled a recount that cannot run"
-            );
+            assert_eq!(spawned(), 0, "scheduled a recount that cannot run");
         }
+        // Once the part is written, the next check schedules one.
         drop(writing);
         assert!(ingester.is_local_full());
+        assert_eq!(spawned(), 1);
     }
 
     #[tokio::test]

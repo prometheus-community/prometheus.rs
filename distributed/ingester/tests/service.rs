@@ -74,7 +74,7 @@ async fn run_for(duration: Duration) {
 }
 
 /// Waits until the loop's cut has failed to write the first part of `team-a`, see
-/// [`block_first_part`], and then lets the loop see the failure, which takes no I/O.
+/// [`block_first_part`], and has finished, so that the loop sees the failure before anything else.
 ///
 /// The sequence number on disk is taken before the part is written, so it shows that the cut has
 /// started but not that it is done, and there is no temporary file yet either. So wait for the cut:
@@ -109,7 +109,17 @@ async fn wait_for_failed_first_part(dir: &TempDir, ingester: &Arc<Ingester>) {
     let retry = retry.await.unwrap();
     assert!(retry.is_err(), "{retry:?}");
     std::fs::remove_dir(&second_part).unwrap();
-    run_for(Duration::from_millis(100)).await;
+    // The loop's cut holds the ingester until it is done, and this test and the loop hold it too.
+    // Once it is done, the loop, which looks at finished cuts first, sees the failure before any
+    // flush request.
+    while Arc::strong_count(ingester) > 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the loop's cut never finished"
+        );
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Lets the loop run until it waits on its timer again. Parts are written on the ingester's own

@@ -72,9 +72,11 @@ pub(crate) struct RequestBudget {
     kib: Arc<Semaphore>,
     /// Bytes requests can reserve in total.
     capacity: usize,
-    /// Bytes one tenant can reserve.
+    /// Bytes one tenant can reserve, in whole KiB.
     tenant_limit: usize,
-    /// Bytes each tenant has reserved. Tenants without reservations are removed.
+    /// Bytes each tenant has reserved, each reservation rounded up to whole KiB like the permits it
+    /// holds, so that many small reservations cannot take more of `kib` than of the tenant's
+    /// limit. Tenants without reservations are removed.
     tenants: Mutex<HashMap<String, usize>>,
     /// Slots of requests being decoded and committed.
     decodes: Arc<Semaphore>,
@@ -95,7 +97,7 @@ impl RequestBudget {
         Self {
             kib: Arc::new(Semaphore::new(capacity / 1024)),
             capacity,
-            tenant_limit: config.max_tenant_request_bytes.min(capacity),
+            tenant_limit: config.max_tenant_request_bytes.min(capacity) / 1024 * 1024,
             tenants: Mutex::default(),
             decodes: Arc::new(Semaphore::new(config.max_concurrent_decodes)),
             wait: config.queue_timeout,
@@ -130,7 +132,7 @@ impl RequestBudget {
         (self.capacity / 1024 - self.kib.available_permits()) * 1024
     }
 
-    /// Bytes reserved by all requests of `tenant_id`.
+    /// Bytes reserved by all requests of `tenant_id`, rounded up to whole KiB per request.
     #[cfg(test)]
     fn tenant_bytes(&self, tenant_id: &str) -> usize {
         self.lock_tenants().get(tenant_id).copied().unwrap_or(0)
@@ -207,7 +209,7 @@ impl Reservation {
             {
                 drop(excess);
             }
-            budget.sub_tenant_bytes(&self.tenant_id, self.bytes - bytes);
+            budget.sub_tenant_bytes(&self.tenant_id, (held_kib - want_kib) * 1024);
             self.bytes = bytes;
             return Ok(());
         }
@@ -216,12 +218,13 @@ impl Reservation {
         if bytes > limit {
             return Err(Error::RequestTooLarge { bytes, limit });
         }
-        let delta = bytes - self.bytes;
+        // What the tenant is charged, in whole KiB like the permits.
+        let delta = (want_kib - held_kib) * 1024;
         // Fail at once if the tenant has no room, but take its bytes only once the memory is
         // acquired: nothing may change before the `await`, which is dropped if the client goes
         // away.
         budget.check_tenant_bytes(&self.tenant_id, delta)?;
-        let more_kib = want_kib.saturating_sub(held_kib);
+        let more_kib = want_kib - held_kib;
         let more = if more_kib == 0 {
             None
         } else {
@@ -265,7 +268,12 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.budget.sub_tenant_bytes(&self.tenant_id, self.bytes);
+        // The tenant is charged for the permits.
+        let kib = self
+            .permit
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits);
+        self.budget.sub_tenant_bytes(&self.tenant_id, kib * 1024);
     }
 }
 
@@ -470,6 +478,46 @@ mod tests {
             big.resize(600 << 10).await,
             Err(Error::RequestTooLarge { .. })
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn small_reservations_count_as_whole_kib_against_the_tenant() {
+        let budget = budget(1 << 20, 512 << 10);
+        // Each takes a whole KiB of the budget, so it counts as one against the tenant too.
+        let mut held = Vec::new();
+        for _ in 0..512 {
+            let mut a = budget.reservation("a");
+            a.resize(1).await.unwrap();
+            held.push(a);
+        }
+        assert_eq!(budget.tenant_bytes("a"), 512 << 10);
+        let mut a = budget.reservation("a");
+        assert!(matches!(
+            a.resize(1).await,
+            Err(Error::TenantRequestMemoryFull { .. })
+        ));
+        // Other tenants still get the rest.
+        let mut b = budget.reservation("b");
+        b.resize(512 << 10).await.unwrap();
+        drop(b);
+
+        // Growing within a KiB charges nothing more, and shrinking returns only whole KiB.
+        let mut c = budget.reservation("c");
+        c.resize(1).await.unwrap();
+        c.resize(1024).await.unwrap();
+        assert_eq!(budget.tenant_bytes("c"), 1024);
+        c.resize(1025).await.unwrap();
+        c.resize(1024).await.unwrap();
+        assert_eq!(budget.tenant_bytes("c"), 1024);
+        drop((held, c));
+        assert_eq!(budget.tenant_bytes("a"), 0);
+        assert_eq!(budget.tenant_bytes("c"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_tenant_limit_is_whole_kib() {
+        let budget = budget(1 << 20, (512 << 10) + 512);
+        assert_eq!(budget.tenant_limit(), 512 << 10);
     }
 
     #[tokio::test(start_paused = true)]
