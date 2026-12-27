@@ -20,6 +20,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use promql_engine::series::{self, Series};
 use promql_engine::{Engine, EngineError, InstantResult, SeriesSource};
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 /// What every request handler shares.
 pub struct AppState {
@@ -131,7 +133,28 @@ async fn query_handler(
         url_query.as_deref().unwrap_or(""),
         &body,
     );
-    instant_query(&state, &params, now_ms()).await
+    let now_ms = now_ms();
+    // A query can compute for a long time without yielding, which would block the
+    // threads that accept connections, answer health checks and handle signals.
+    // DataFusion still runs parts of a query on those threads. #81 separates them.
+    let (_client, disconnected) = oneshot::channel::<()>();
+    let runtime = Handle::current();
+    let query = tokio::task::spawn_blocking(move || {
+        runtime.block_on(async {
+            tokio::select! {
+                response = instant_query(&state, &params, now_ms) => response,
+                // This handler was dropped, so nobody reads the response.
+                _ = disconnected => error(StatusCode::SERVICE_UNAVAILABLE, "canceled", ""),
+            }
+        })
+    });
+    query.await.unwrap_or_else(|e| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            &e.to_string(),
+        )
+    })
 }
 
 fn now_ms() -> i64 {

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Experimental single-node Prometheus: PromQL instant queries over a fake in-memory store"
+description = "Experimental single-node Prometheus binary: flags, configuration check, health endpoints and PromQL instant queries over a fake in-memory store"
 readme = "README.md"
 publish = false
 
@@ -15,9 +15,10 @@ axum.workspace = true
 chrono.workspace = true
 datafusion.workspace = true
 form_urlencoded.workspace = true
+prometheus-scrape-manager.workspace = true
 promql-engine.workspace = true
 promql-parser.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 tower.workspace = true
