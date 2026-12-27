@@ -19,7 +19,9 @@
 //! mise run bench -p prometheus-vortex --bench vortex -- -- -benchtime 200ms -count 6 | tee vortex.txt
 //! ```
 
+use std::cell::OnceCell;
 use std::hint::black_box;
+use std::rc::Rc;
 
 use benchfmt::{ProcessAlloc, Suite};
 use prometheus_schema::{ChunkBatchBuilder, PromBatch, STALE_NAN, Sample, SchemaConfig};
@@ -29,6 +31,9 @@ use prometheus_vortex::{CompressionPreset, default_session, merge_disjoint, writ
 // `ProcessAlloc` instead of thread-local `CountingAlloc`.
 #[global_allocator]
 static ALLOC: ProcessAlloc = ProcessAlloc::new();
+
+const WINDOW_5M_SERIES: usize = 60_000;
+const WINDOW_5M_LABEL_NAMES: usize = 391;
 
 fn build_fixture(num_series: usize, samples_per_series: usize, shard_id: usize) -> PromBatch {
     let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
@@ -72,6 +77,48 @@ fn build_fixture(num_series: usize, samples_per_series: usize, shard_id: usize) 
     builder.finish().expect("finish batch")
 }
 
+/// Builds a 5-minute window (20 samples/series) with [`WINDOW_5M_LABEL_NAMES`] distinct label
+/// names spread over the metrics, so the residual Variant metadata differs between metrics.
+fn build_window_5m() -> PromBatch {
+    const SERIES_PER_METRIC: usize = 100;
+    let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+    for s in 0..WINDOW_5M_SERIES {
+        let m = s / SERIES_PER_METRIC;
+        let metric = format!("app_subsystem_metric_{m:04}_total");
+        let namespace = format!("ns-{}", s % 10);
+        let job = format!("job-{}", m % 8);
+        let instance = format!("10.0.{}.{}:8080", (s / 256) % 256, s % 256);
+        let pod = format!("api-server-7d9f8b6c5-{s:05x}");
+        let extra: Vec<(String, String)> = (0..4)
+            .map(|k| {
+                (
+                    format!("label_{:03}", (m * 4 + k) % WINDOW_5M_LABEL_NAMES),
+                    format!("value-{}", (s * (k + 1)) % 37),
+                )
+            })
+            .collect();
+        let labels = [
+            ("cluster", "prod-eu-west-1"),
+            ("namespace", namespace.as_str()),
+            ("job", job.as_str()),
+            ("instance", instance.as_str()),
+            ("pod", pod.as_str()),
+        ]
+        .into_iter()
+        .chain(extra.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        let samples = (0..20).map(|i| {
+            Sample::new(
+                1_760_000_000_000 + (i as i64) * 15_000,
+                (s % 1_000) as f64 + (i as f64) * 3.0,
+            )
+        });
+        builder
+            .push_series(&metric, labels, samples)
+            .expect("push series");
+    }
+    builder.finish().expect("finish batch")
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -105,7 +152,30 @@ fn main() {
         }
     }
 
-    // 2. Disjoint L0->L1 merge across 4 shards with disjoint metric/rare-label subsets.
+    // 2. Write one 5-minute file of 60,000 series, which spans several row blocks.
+    let window_5m: Rc<OnceCell<PromBatch>> = Rc::default();
+    for preset in [CompressionPreset::Compact, CompressionPreset::Default] {
+        let name = format!("Write/window=l0_5m/preset={}", preset.as_str());
+        let rt_ref = &rt;
+        let sess_ref = &session;
+        let window_5m = Rc::clone(&window_5m);
+        suite = suite.bench(name, move |b| {
+            // Build the batch on first use, so filtered `-bench` runs skip it.
+            let built = window_5m.get_or_init(build_window_5m);
+            b.report_allocs();
+            b.set_bytes(built.batch.get_array_memory_size() as u64);
+            b.reset_timer();
+            while b.keep_running() {
+                black_box(
+                    rt_ref
+                        .block_on(write_vortex_bytes(sess_ref, built, preset))
+                        .expect("write"),
+                );
+            }
+        });
+    }
+
+    // 3. Disjoint L0->L1 merge across 4 shards with disjoint metric/rare-label subsets.
     {
         let mut shards = Vec::with_capacity(4);
         for shard_id in 0..4 {
@@ -140,7 +210,7 @@ fn main() {
         });
     }
 
-    // 3. PromQL scan benchmarks over a 2h L1 file (broad, selective hot, selective rare).
+    // 4. PromQL scan benchmarks over a 2h L1 file (broad, selective hot, selective rare).
     #[cfg(feature = "promql")]
     {
         use std::sync::Arc;

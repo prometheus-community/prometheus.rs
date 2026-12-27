@@ -19,6 +19,11 @@
 //! - `multi_block`: 4 shards, 10,000 series total, 20 samples/series (200,000 samples, crossing
 //!   Vortex's 8,192-row default block size and `DictStrategy` probe window).
 //!
+//! Two more shapes write several row blocks of 480 samples/series, on 2 threads and on all cores,
+//! to show how compressing blocks in parallel scales:
+//! - `l1_2h_12k`: 4 shards, 12,000 series total (5,760,000 samples).
+//! - `l1_2h_32k`: 4 shards, 32,768 series total (15,728,640 samples).
+//!
 //! Recommended CLI invocation:
 //! ```sh
 //! mise run bench -p prometheus-vortex --bench merge_disjoint -- -- -benchtime 500ms -count 6 | tee merge_disjoint.txt
@@ -33,6 +38,7 @@ use prometheus_vortex::{
     ByteBuffer, CompressionPreset, VortexSession, default_session, merge_disjoint,
     write_vortex_bytes,
 };
+use tokio::runtime::Runtime;
 
 // Vortex runs write compression on Tokio worker threads, so use `ProcessAlloc` to count Rust
 // allocations across all threads. `vortex-zstd` links C `libzstd`, whose `malloc` calls bypass
@@ -70,6 +76,23 @@ const SHAPES: &[Shape] = &[
         metrics_per_shard: 25,
         series_per_metric: 100,
         samples_per_series: 20,
+    },
+];
+
+const MULTI_BLOCK_2H_SHAPES: &[Shape] = &[
+    Shape {
+        name: "l1_2h_12k",
+        num_shards: 4,
+        metrics_per_shard: 30,
+        series_per_metric: 100,
+        samples_per_series: 480,
+    },
+    Shape {
+        name: "l1_2h_32k",
+        num_shards: 4,
+        metrics_per_shard: 64,
+        series_per_metric: 128,
+        samples_per_series: 480,
     },
 ];
 
@@ -143,15 +166,65 @@ async fn build_shards(
     }
 }
 
+fn runtime(threads: usize) -> Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+}
+
+fn add_bench<'a>(
+    suite: Suite<'a>,
+    name: String,
+    rt: &'a Runtime,
+    session: &'a VortexSession,
+    config: SchemaConfig,
+    preset: CompressionPreset,
+    shape: Shape,
+) -> Suite<'a> {
+    let bench_name = name.clone();
+    let mut fixture: Option<ShardFixture> = None;
+    suite.bench(name, move |b| {
+        // Build and warm up shards lazily on first invocation so `--list` and filtered
+        // `-bench` runs skip unused cases without rebuilding across calibration passes
+        // or `-count` epochs.
+        let fixture = fixture.get_or_insert_with(|| {
+            let built = rt.block_on(build_shards(session, &config, preset, shape));
+            let shard_bytes: u64 = built.shards.iter().map(|(buf, _)| buf.len() as u64).sum();
+            let total_samples = (built.expected_rows * shape.samples_per_series) as f64;
+            let (warmup_out, warmup_rows) = rt
+                .block_on(merge_disjoint(session, &built.shards, preset))
+                .expect("warmup merge disjoint");
+            assert_eq!(warmup_rows, built.expected_rows);
+            // Emit exact serialized shard and merged sizes to stderr so stdout stays
+            // pure benchfmt for benchstat.
+            eprintln!(
+                "# {bench_name}: input={shard_bytes} B, output={} B ({:.4} bytes/sample)",
+                warmup_out.len(),
+                warmup_out.len() as f64 / total_samples
+            );
+            built
+        });
+        b.report_allocs();
+        b.set_bytes(fixture.input_bytes);
+        b.reset_timer();
+        while b.keep_running() {
+            let (out, rows) = rt
+                .block_on(merge_disjoint(session, &fixture.shards, preset))
+                .expect("merge disjoint");
+            assert_eq!(rows, fixture.expected_rows);
+            black_box((out, rows));
+        }
+    })
+}
+
 fn main() {
     // Use a fixed 2-worker multi-thread runtime (unlike `current_thread` in `merge.rs`) so
     // Vortex's `spawn_cpu` column compression runs on worker threads while keeping variance
     // bounded across hosts with different core counts.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
+    let rt = runtime(2);
+    let rt_all = runtime(std::thread::available_parallelism().map_or(2, usize::from));
     let session = default_session();
 
     let mut suite = Suite::from_env("prometheus-vortex").with_alloc(&ALLOC);
@@ -166,49 +239,26 @@ fn main() {
     for &shape in SHAPES {
         for (labels_mode, config) in &configs {
             for preset in [CompressionPreset::Default, CompressionPreset::Compact] {
-                let config = config.clone();
                 let name = format!(
                     "MergeDisjoint/shape={}/labels={labels_mode}/preset={}",
                     shape.name,
                     preset.as_str()
                 );
-                let bench_name = name.clone();
-                let rt_ref = &rt;
-                let sess_ref = &session;
-                let mut fixture: Option<ShardFixture> = None;
-                suite = suite.bench(name, move |b| {
-                    // Build and warm up shards lazily on first invocation so `--list` and filtered
-                    // `-bench` runs skip unused cases without rebuilding across calibration passes
-                    // or `-count` epochs.
-                    let fixture = fixture.get_or_insert_with(|| {
-                        let built = rt_ref.block_on(build_shards(sess_ref, &config, preset, shape));
-                        let shard_bytes: u64 =
-                            built.shards.iter().map(|(buf, _)| buf.len() as u64).sum();
-                        let total_samples = (built.expected_rows * shape.samples_per_series) as f64;
-                        let (warmup_out, warmup_rows) = rt_ref
-                            .block_on(merge_disjoint(sess_ref, &built.shards, preset))
-                            .expect("warmup merge disjoint");
-                        assert_eq!(warmup_rows, built.expected_rows);
-                        // Emit exact serialized shard and merged sizes to stderr so stdout stays
-                        // pure benchfmt for benchstat.
-                        eprintln!(
-                            "# {bench_name}: input={shard_bytes} B, output={} B ({:.4} bytes/sample)",
-                            warmup_out.len(),
-                            warmup_out.len() as f64 / total_samples
-                        );
-                        built
-                    });
-                    b.report_allocs();
-                    b.set_bytes(fixture.input_bytes);
-                    b.reset_timer();
-                    while b.keep_running() {
-                        let (out, rows) = rt_ref
-                            .block_on(merge_disjoint(sess_ref, &fixture.shards, preset))
-                            .expect("merge disjoint");
-                        assert_eq!(rows, fixture.expected_rows);
-                        black_box((out, rows));
-                    }
-                });
+                suite = add_bench(suite, name, &rt, &session, config.clone(), preset, shape);
+            }
+        }
+    }
+
+    for &shape in MULTI_BLOCK_2H_SHAPES {
+        for preset in [CompressionPreset::Default, CompressionPreset::Compact] {
+            for (threads, rt) in [("2", &rt), ("all", &rt_all)] {
+                let name = format!(
+                    "MergeDisjoint/shape={}/labels=default/preset={}/threads={threads}",
+                    shape.name,
+                    preset.as_str()
+                );
+                let config = SchemaConfig::default();
+                suite = add_bench(suite, name, rt, &session, config, preset, shape);
             }
         }
     }
