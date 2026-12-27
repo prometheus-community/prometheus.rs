@@ -4618,7 +4618,8 @@ mod tests {
     fn skips_non_cumulative_metrics_and_preserves_cumulative_metrics() {
         let mut norm = OtapNormalizer::default();
 
-        // Delta-only batch returns an empty PromBatch and counts skipped_delta_samples.
+        // Without `metric_type`, a batch of delta and unspecified metrics returns an empty PromBatch
+        // and counts skipped_delta_samples.
         let delta_only_metrics = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
                 Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
@@ -4626,9 +4627,9 @@ mod tests {
                 Field::new("aggregation_temporality", DataType::Int32, true),
             ])),
             vec![
-                Arc::new(UInt16Array::from(vec![0u16])),
-                Arc::new(StringArray::from(vec!["delta_sum"])),
-                Arc::new(Int32Array::from(vec![1])), // DELTA
+                Arc::new(UInt16Array::from(vec![0u16, 1])),
+                Arc::new(StringArray::from(vec!["delta_sum", "unspecified_sum"])),
+                Arc::new(Int32Array::from(vec![1, 0])), // DELTA, UNSPECIFIED
             ],
         )
         .unwrap();
@@ -4636,13 +4637,18 @@ mod tests {
             .with_table(OtapPayloadType::UnivariateMetrics, delta_only_metrics)
             .with_table(
                 OtapPayloadType::NumberDataPoints,
-                simple_dp(&[0, 1], &[0, 0], &[1_000_000, 2_000_000], &[1.0, 2.0]),
+                simple_dp(
+                    &[0, 1, 2],
+                    &[0, 0, 1],
+                    &[1_000_000, 2_000_000, 3_000_000],
+                    &[1.0, 2.0, 3.0],
+                ),
             );
         let (out, stats) = norm.normalize(&delta_only).unwrap();
         assert_eq!(out.batch.num_rows(), 0);
         assert_eq!(stats.written_samples, 0);
         assert_eq!(stats.series, 0);
-        assert_eq!(stats.skipped_delta_samples, 2);
+        assert_eq!(stats.skipped_delta_samples, 3);
 
         // Mixed batch: delta and unspecified metrics interspersed with cumulative metrics must drop
         // only their own points and preserve all cumulative samples.
