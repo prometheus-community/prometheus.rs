@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Verifies PROM-116 one-way dependency boundaries:
+# Verifies PROM-116 one-way dependency boundaries and distributed role isolation:
 # - Workspace members under crates/ and monolith/ must not depend on distributed/.
 # - Workspace members under crates/ and monolith/ must not depend on cloud object-store SDKs.
+# - Slim distributed role crates and single-feature `prometheus-distributed` builds must not
+#   pull unrelated heavy dependencies (for example DataFusion, Vortex, or object_store in router,
+#   or DataFusion/PromQL in ingester).
 
 set -euo pipefail
 
@@ -39,6 +42,12 @@ forbidden_features = {
         "http-base",
     },
 }
+
+def cargo_tree_lines(*args):
+    return subprocess.check_output(
+        ["cargo", "tree", *args, "--target", "all", "--prefix", "none"],
+        text=True,
+    ).splitlines()
 
 def rel_manifest_dir(pkg):
     rel = os.path.relpath(os.path.realpath(pkg["manifest_path"]), ws_root)
@@ -79,24 +88,8 @@ for root in guarded_ids:
     if feature_checked:
         # Resolve features per guarded crate with cargo tree because workspace-wide
         # cargo metadata unifies features across distributed/ and core crates.
-        out = subprocess.check_output(
-            [
-                "cargo",
-                "tree",
-                "-p",
-                root_name,
-                "--all-features",
-                "--target",
-                "all",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}\t{f}",
-            ],
-            text=True,
-        )
         bad_by_crate = {}
-        for line in out.splitlines():
+        for line in cargo_tree_lines("-p", root_name, "--all-features", "--format", "{p}\t{f}"):
             if "\t" not in line:
                 continue
             pkg_spec, feat_str = line.removesuffix(" (*)").split("\t", 1)
@@ -113,10 +106,84 @@ for root in guarded_ids:
                 f"{root_name} must not enable cloud features on {dep_name}: {feats}"
             )
 
+# Per-role normal-dependency boundaries inside distributed/. Resolved with `cargo tree`
+# rather than `cargo metadata` so workspace-wide feature unification does not leak across crates.
+router_forbidden = {
+    "datafusion",
+    "object_store",
+    "prometheus-vortex",
+    "promql-engine",
+    "promql-parser",
+    "vortex",
+} | forbidden_external
+
+ingester_forbidden = {
+    "datafusion",
+    "promql-engine",
+    "promql-parser",
+}
+
+distributed_role_forbidden = {
+    "prometheus-router": router_forbidden,
+    # Checked automatically once `distributed/ingester` (#23) joins the workspace.
+    "prometheus-ingester": ingester_forbidden,
+}
+
+cli_feature_forbidden = {
+    "router": router_forbidden,
+    # Checked automatically once `ingester` (#23) wires dependencies.
+    "ingester": ingester_forbidden,
+}
+
+def check_tree_forbidden(label, tree_args, forbidden):
+    found = set()
+    for line in cargo_tree_lines(*tree_args, "--edges", "normal", "--format", "{p}"):
+        dep_name = line.split(" ", 1)[0]
+        if dep_name in forbidden:
+            found.add(dep_name)
+    for dep_name in sorted(found):
+        errors.append(f"{label} must not depend on {dep_name}")
+
+ws_names = {packages[pid]["name"] for pid in ws_members}
+checked_roles = 0
+for crate_name, forbidden in sorted(distributed_role_forbidden.items()):
+    if crate_name not in ws_names:
+        continue
+    check_tree_forbidden(crate_name, ["-p", crate_name, "--all-features"], forbidden)
+    checked_roles += 1
+
+cli_pkg = next(
+    (
+        packages[pid]
+        for pid in ws_members
+        if packages[pid]["name"] == "prometheus-distributed"
+    ),
+    None,
+)
+checked_cli_features = 0
+if cli_pkg is not None:
+    cli_features = cli_pkg["features"]
+    for feat, forbidden in sorted(cli_feature_forbidden.items()):
+        # Skip empty placeholder features so the printed count stays accurate.
+        if feat in cli_features and not cli_features[feat]:
+            continue
+        check_tree_forbidden(
+            f"prometheus-distributed (--no-default-features --features {feat})",
+            ["-p", "prometheus-distributed", "--no-default-features", "--features", feat],
+            forbidden,
+        )
+        checked_cli_features += 1
+else:
+    errors.append("missing expected workspace crate prometheus-distributed")
+
 if errors:
     for err in errors:
         print(f"ERROR: {err}", file=sys.stderr)
     sys.exit(1)
 
-print(f"OK: checked {len(guarded_ids)} monolith/core workspace crate(s).")
+print(
+    f"OK: checked {len(guarded_ids)} monolith/core workspace crate(s), "
+    f"{checked_roles} distributed role crate(s), and "
+    f"{checked_cli_features} prometheus-distributed feature build(s)."
+)
 '

@@ -102,10 +102,7 @@ impl DnsDiscovery {
             loop {
                 ticker.tick().await;
                 if let Err(err) = this.resolve_once().await {
-                    eprintln!(
-                        "prom-router dns discovery failed for {}: {err}",
-                        this.target
-                    );
+                    eprintln!("router dns discovery failed for {}: {err}", this.target);
                 }
             }
         })
@@ -132,9 +129,7 @@ fn peers_from_socket_addrs(addrs: impl IntoIterator<Item = std::net::SocketAddr>
                 std::net::SocketAddr::V6(v6) => format!("http://[{}]:{}", v6.ip(), v6.port()),
             };
             if let Err(err) = crate::validate_ingester_endpoint(&endpoint) {
-                eprintln!(
-                    "prom-router dns discovery skipping invalid endpoint {endpoint:?}: {err}"
-                );
+                eprintln!("router dns discovery skipping invalid endpoint {endpoint:?}: {err}");
                 return None;
             }
             Some(Peer::new(addr.ip().to_string(), endpoint))

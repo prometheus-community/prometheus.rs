@@ -7,4 +7,5 @@ Per [PROM-116](https://github.com/prometheus/proposals/blob/main/proposals/0116-
 | Path | Scope |
 | :--- | :--- |
 | [`distributed/catalog`](./catalog) | `prometheus-catalog` `CatalogAPI` traits (`CatalogReader`, `CatalogWriter`), embedded object-store commit log, and `CatalogView` refresh loop. |
-| [`distributed/router`](./router) | `prometheus-router` (`prom-router`) stateless Rendezvous (HRW) sharding router for multi-ingester ingest. |
+| [`distributed/cli`](./cli) | `prometheus-distributed` single binary dispatching feature-gated `route`, `ingest`, `query`, and `compact` subcommands. |
+| [`distributed/router`](./router) | `prometheus-router` stateless Rendezvous (HRW) sharding router library for multi-ingester ingest (run via `prometheus-distributed route`). |

@@ -10,10 +10,6 @@ readme = "README.md"
 keywords = ["prometheus", "router", "sharding", "distributed", "arrow-flight"]
 categories = ["network-programming"]
 
-[[bin]]
-name = "prom-router"
-path = "src/main.rs"
-
 [dependencies]
 arrow-array.workspace = true
 arrow-flight.workspace = true
@@ -24,13 +20,16 @@ parquet-variant.workspace = true
 prometheus-ingest = { workspace = true, features = ["flight"] }
 prometheus-schema.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+# Declare `tokio` directly without workspace features (matching `crates/ingest/Cargo.toml`)
+# so `prometheus-router` does not pull `rt-multi-thread` or `signal` into library callers.
+tokio = { version = "1", default-features = false, features = ["net", "rt", "time"] }
 tonic.workspace = true
 xxhash-rust.workspace = true
 
 [dev-dependencies]
 arrow-schema.workspace = true
 snap.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 tower.workspace = true
 
 [lints]
