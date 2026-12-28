@@ -1410,6 +1410,10 @@ mod tests {
             "left to the next tick"
         );
         assert_eq!(ingester.flush_sealed().await.unwrap().parts, 1);
+        assert!(
+            !flush_was_requested(&ingester).await,
+            "woken with nothing sealed meanwhile"
+        );
         assert!(table.is_empty());
     }
 
