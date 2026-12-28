@@ -1,0 +1,28 @@
+[package]
+name = "prometheus-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Minimal Catalog trait and embedded object-store commit log for Distributed Prometheus.rs"
+readme = "README.md"
+keywords = ["prometheus", "catalog", "object-store", "distributed"]
+categories = ["database-implementations"]
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+object_store.workspace = true
+prometheus-schema.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+object_store = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

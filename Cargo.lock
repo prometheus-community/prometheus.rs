@@ -3148,6 +3148,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "prometheus-catalog"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "object_store",
+ "prometheus-schema",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "prometheus-distributed"
+version = "0.1.0"
+dependencies = [
+ "arrow-flight",
+ "axum",
+ "futures-util",
+ "prometheus-ingest",
+ "prometheus-router",
+ "prometheus-schema",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
 name = "prometheus-ingest"
 version = "0.1.0"
 dependencies = [
@@ -3186,6 +3214,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "prometheus-router"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-flight",
+ "arrow-schema",
+ "arrow-select",
+ "axum",
+ "futures-util",
+ "parquet-variant",
+ "prometheus-ingest",
+ "prometheus-schema",
+ "snap",
+ "thiserror",
+ "tokio",
+ "tonic",
+ "tower",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "prometheus-schema"
 version = "0.1.0"
 dependencies = [
@@ -3221,21 +3270,26 @@ dependencies = [
  "arrow-buffer",
  "arrow-schema",
  "arrow-select",
+ "async-trait",
  "benchfmt",
+ "datafusion",
  "parquet-variant",
  "parquet-variant-compute",
  "prometheus-schema",
+ "promql-engine",
+ "promql-parser",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "vortex",
+ "vortex-compressor",
 ]
 
 [[package]]
 name = "promql-common"
 version = "0.1.0"
-source = "git+https://github.com/prometheus-community/promql-rs?rev=8675a14beddcc333ae3dbd644875979ffd823dd2#8675a14beddcc333ae3dbd644875979ffd823dd2"
+source = "git+https://github.com/prometheus-community/promql-rs?rev=22b9a2ed04fa392d4a80c31d32812abe76006c74#22b9a2ed04fa392d4a80c31d32812abe76006c74"
 dependencies = [
  "chrono",
  "thiserror",
@@ -3244,7 +3298,7 @@ dependencies = [
 [[package]]
 name = "promql-engine"
 version = "0.1.0"
-source = "git+https://github.com/prometheus-community/promql-rs?rev=8675a14beddcc333ae3dbd644875979ffd823dd2#8675a14beddcc333ae3dbd644875979ffd823dd2"
+source = "git+https://github.com/prometheus-community/promql-rs?rev=22b9a2ed04fa392d4a80c31d32812abe76006c74#22b9a2ed04fa392d4a80c31d32812abe76006c74"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3253,6 +3307,7 @@ dependencies = [
  "promql-common",
  "promql-parser",
  "regex",
+ "regex-syntax",
  "thiserror",
  "tokio",
 ]
@@ -3260,12 +3315,13 @@ dependencies = [
 [[package]]
 name = "promql-parser"
 version = "0.1.0"
-source = "git+https://github.com/prometheus-community/promql-rs?rev=8675a14beddcc333ae3dbd644875979ffd823dd2#8675a14beddcc333ae3dbd644875979ffd823dd2"
+source = "git+https://github.com/prometheus-community/promql-rs?rev=22b9a2ed04fa392d4a80c31d32812abe76006c74#22b9a2ed04fa392d4a80c31d32812abe76006c74"
 dependencies = [
  "cfgrammar",
  "lrlex",
  "lrpar",
  "promql-common",
+ "regex",
  "thiserror",
 ]
 
