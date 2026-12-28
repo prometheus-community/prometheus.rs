@@ -192,12 +192,14 @@ fn invalid_flags_exit_with_2() {
         "--storage.tsdb.retention.time=24h",
         "--web.external-url=http://host:port/",
     ] {
-        let (code, _, stderr) = run(&["--config.file", CONFIG, LOOPBACK, arg]);
+        let (code, stdout, stderr) = run(&["--config.file", CONFIG, LOOPBACK, arg]);
         assert_eq!(code, Some(2), "{arg}: {stderr}");
         assert!(
             stderr.starts_with("Error parsing command line arguments: "),
             "{arg}: {stderr}"
         );
+        assert!(!stderr.contains("usage:"), "{arg}: {stderr}");
+        assert!(stdout.starts_with("usage: prometheus-monolith"), "{stdout}");
     }
 }
 

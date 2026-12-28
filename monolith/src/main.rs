@@ -36,7 +36,8 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprint!("Error parsing command line arguments: {e}\n\n{USAGE}");
+            eprintln!("Error parsing command line arguments: {e}");
+            print!("{USAGE}");
             return ExitCode::from(2);
         }
     };
