@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use object_store::{GetResult, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -37,6 +38,8 @@ pub const DEFAULT_CATALOG_PREFIX: &str = "v1/catalog";
 pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 50;
 /// Default maximum `PutMode::Create` retry attempts under concurrent commit contention.
 pub const DEFAULT_MAX_COMMIT_RETRIES: usize = 32;
+/// Default maximum size in bytes of one commit or checkpoint object (256 MiB).
+pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 
 const COMMIT_SUFFIX: &str = ".commit.json";
 const CHECKPOINT_SUFFIX: &str = ".checkpoint.json";
@@ -77,6 +80,14 @@ pub struct ObjectStoreCatalogConfig {
     pub base_retry_backoff: Duration,
     /// Upper bound on backoff delay between retries.
     pub max_retry_backoff: Duration,
+    /// Maximum size in bytes of one commit or checkpoint object.
+    ///
+    /// Reads check the size before buffering the body and fail with
+    /// [`CatalogError::ObjectTooLarge`]. Writes above the limit are rejected before the PUT,
+    /// because readers cannot skip a commit that they refuse to load.
+    ///
+    /// Readers must use a limit at least as large as every writer on the same prefix.
+    pub max_object_bytes: u64,
 }
 
 impl Default for ObjectStoreCatalogConfig {
@@ -87,6 +98,7 @@ impl Default for ObjectStoreCatalogConfig {
             max_commit_retries: DEFAULT_MAX_COMMIT_RETRIES,
             base_retry_backoff: Duration::from_millis(5),
             max_retry_backoff: Duration::from_millis(250),
+            max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
         }
     }
 }
@@ -102,6 +114,11 @@ impl ObjectStoreCatalogConfig {
         if self.max_commit_retries == 0 {
             return Err(CatalogError::InvalidInput(
                 "max_commit_retries must be greater than 0".to_owned(),
+            ));
+        }
+        if self.max_object_bytes == 0 {
+            return Err(CatalogError::InvalidInput(
+                "max_object_bytes must be greater than 0".to_owned(),
             ));
         }
         Ok(())
@@ -295,13 +312,15 @@ struct LastCheckpoint {
 struct CommitLog {
     store: Arc<dyn ObjectStore>,
     prefix: String,
+    max_object_bytes: u64,
 }
 
 impl CommitLog {
-    fn new(store: Arc<dyn ObjectStore>, prefix: &str) -> Self {
+    fn new(store: Arc<dyn ObjectStore>, config: &ObjectStoreCatalogConfig) -> Self {
         Self {
             store,
-            prefix: prefix.trim_matches('/').to_owned(),
+            prefix: config.prefix.trim_matches('/').to_owned(),
+            max_object_bytes: config.max_object_bytes,
         }
     }
 
@@ -344,13 +363,34 @@ impl CommitLog {
         })
     }
 
-    // TODO(bwplotka): #96 Enforce max_object_bytes via GetResult.meta.size and offload JSON
-    // decoding to spawn_blocking across read_last_checkpoint, read_commit, and
-    // load_checkpoint_at_least.
+    fn check_object_size(&self, path: &ObjectPath, size: u64) -> Result<()> {
+        if size > self.max_object_bytes {
+            return Err(CatalogError::ObjectTooLarge {
+                path: path.to_string(),
+                size,
+                limit: self.max_object_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Buffers the body of `resp`, unless the store reports a size above `max_object_bytes`.
+    async fn read_body(
+        &self,
+        path: &ObjectPath,
+        resp: GetResult,
+    ) -> Result<impl Deref<Target = [u8]>> {
+        self.check_object_size(path, resp.meta.size)?;
+        Ok(resp.bytes().await?)
+    }
+
+    // TODO(bwplotka): #96 Offload JSON decoding to spawn_blocking across read_last_checkpoint,
+    // read_commit, and load_checkpoint_at_least.
     async fn read_last_checkpoint(&self) -> Result<Option<LastCheckpoint>> {
-        match self.store.get(&self.last_checkpoint_path()).await {
+        let path = self.last_checkpoint_path();
+        match self.store.get(&path).await {
             Ok(resp) => {
-                let bytes = resp.bytes().await?;
+                let bytes = self.read_body(&path, resp).await?;
                 Ok(Some(serde_json::from_slice(&bytes)?))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
@@ -359,7 +399,8 @@ impl CommitLog {
     }
 
     async fn read_commit(&self, path: &ObjectPath) -> Result<CommitLogEntry> {
-        let bytes = self.store.get(path).await?.bytes().await?;
+        let resp = self.store.get(path).await?;
+        let bytes = self.read_body(path, resp).await?;
         decode_versioned(&bytes, |entry: &CommitLogEntry| entry.format_version)
     }
 
@@ -375,7 +416,7 @@ impl CommitLog {
         let cp_path = self.checkpoint_path(last_cp.version);
         match self.store.get(&cp_path).await {
             Ok(resp) => {
-                let bytes = resp.bytes().await?;
+                let bytes = self.read_body(&cp_path, resp).await?;
                 let loaded =
                     decode_versioned(&bytes, |snap: &CatalogSnapshot| snap.format_version)?;
                 if loaded.version != last_cp.version {
@@ -490,10 +531,14 @@ impl CommitLog {
     ///
     /// Returns `Ok(true)` if the write created the object or if `AlreadyExists` was caused by our
     /// own earlier write persisting before a transient error and internal retry. Returns `Ok(false)`
-    /// if a different writer won `entry.version`.
+    /// if a different writer won `entry.version`. An entry above `max_object_bytes` is rejected
+    /// with [`CatalogError::InvalidInput`] without writing.
     async fn put_commit_idempotent(&self, entry: &CommitLogEntry) -> Result<bool> {
         let bytes = serde_json::to_vec(entry)?;
         let path = self.commit_path(entry.version);
+        // `InvalidInput` tells callers that nothing was written, unlike `ObjectTooLarge`.
+        self.check_object_size(&path, bytes.len() as u64)
+            .map_err(|e| CatalogError::InvalidInput(e.to_string()))?;
         match self
             .store
             .put_opts(
@@ -535,7 +580,7 @@ impl ObjectStoreCatalogReader {
     /// request blocks subsequent readers behind it until the future is cancelled.
     pub fn new(store: Arc<dyn ObjectStore>, config: ObjectStoreCatalogConfig) -> Result<Self> {
         config.validate()?;
-        Ok(Self::from_log(CommitLog::new(store, &config.prefix)))
+        Ok(Self::from_log(CommitLog::new(store, &config)))
     }
 
     fn from_log(log: CommitLog) -> Self {
@@ -608,7 +653,7 @@ impl ObjectStoreCatalogWriter {
     /// `PutMode::Create` before appending commits.
     pub fn new(store: Arc<dyn ObjectStore>, config: ObjectStoreCatalogConfig) -> Result<Self> {
         config.validate()?;
-        let log = CommitLog::new(store, &config.prefix);
+        let log = CommitLog::new(store, &config);
         let compaction_reader = ObjectStoreCatalogReader::from_log(log.clone());
         Ok(Self {
             log,
@@ -719,6 +764,10 @@ impl ObjectStoreCatalogWriter {
     // TODO(bwplotka): #96 Offload large checkpoint JSON encoding to spawn_blocking.
     /// Writes a compacted checkpoint at the latest committed version and updates
     /// `_last_checkpoint`.
+    ///
+    /// Fails with [`CatalogError::ObjectTooLarge`] without writing when the checkpoint is above
+    /// [`ObjectStoreCatalogConfig::max_object_bytes`]. Readers then keep replaying commits from
+    /// the previous checkpoint.
     pub async fn write_checkpoint(&self) -> Result<u64> {
         let snap = self.compaction_reader.sync_latest().await?;
         let version = snap.version;
@@ -728,6 +777,7 @@ impl ObjectStoreCatalogWriter {
         }
         let payload = serde_json::to_vec(&*snap)?;
         let cp_path = self.log.checkpoint_path(version);
+        self.log.check_object_size(&cp_path, payload.len() as u64)?;
         // Ignore AlreadyExists if another writer wrote the exact same immutable version checkpoint.
         match self
             .log

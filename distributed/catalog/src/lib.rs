@@ -23,7 +23,8 @@ mod view;
 
 pub use object_store_catalog::{
     DEFAULT_CATALOG_PREFIX, DEFAULT_CHECKPOINT_INTERVAL, DEFAULT_MAX_COMMIT_RETRIES,
-    ObjectStoreCatalogConfig, ObjectStoreCatalogReader, ObjectStoreCatalogWriter,
+    DEFAULT_MAX_OBJECT_BYTES, ObjectStoreCatalogConfig, ObjectStoreCatalogReader,
+    ObjectStoreCatalogWriter,
 };
 pub use view::{
     CatalogObservation, CatalogRefreshConfig, CatalogView, DEFAULT_MAX_PREWARM_FILES,
@@ -101,6 +102,18 @@ pub enum CatalogError {
         path: String,
         /// Description of the violated invariant.
         reason: String,
+    },
+
+    /// Commit or checkpoint object is larger than
+    /// [`ObjectStoreCatalogConfig::max_object_bytes`], so it was not read or not written.
+    #[error("catalog object `{path}` is {size} bytes, above max_object_bytes ({limit})")]
+    ObjectTooLarge {
+        /// Path of the commit, checkpoint, or checkpoint pointer.
+        path: String,
+        /// Size of the object in bytes.
+        size: u64,
+        /// Configured limit in bytes.
+        limit: u64,
     },
 
     /// Object store accepted a duplicate `PutMode::Create` instead of returning `AlreadyExists`.
