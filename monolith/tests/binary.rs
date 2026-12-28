@@ -190,7 +190,7 @@ fn invalid_flags_exit_with_2() {
         "--web.enable-lifecycle",
         "--web.config.file=/etc/prometheus/web_config/web-config.yaml",
         "--storage.tsdb.retention.time=24h",
-        "--web.external-url=http://host:port/",
+        "--web.external-url=host:9090",
     ] {
         let (code, stdout, stderr) = run(&["--config.file", CONFIG, LOOPBACK, arg]);
         assert_eq!(code, Some(2), "{arg}: {stderr}");

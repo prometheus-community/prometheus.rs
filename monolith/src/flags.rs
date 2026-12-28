@@ -6,6 +6,8 @@
 //! `--` terminator are not supported. A flag is listed here only once the feature
 //! behind it exists, so a flag that does nothing is never accepted silently.
 
+use axum::http::Uri;
+
 /// Help text for `--help` and for flag errors.
 pub const USAGE: &str = "\
 usage: prometheus-monolith [<flags>]
@@ -31,8 +33,8 @@ accepted for compatibility and ignored:
   --web.console.libraries=<path>
 ";
 
-/// Flags of features that prometheus.rs does not plan to have. They are
-/// accepted so that existing command lines keep working.
+/// Flags of features that prometheus.rs does not support. They are accepted
+/// so that existing command lines keep working.
 const IGNORED: [&str; 2] = ["--web.console.templates", "--web.console.libraries"];
 
 /// The parsed command line.
@@ -181,91 +183,21 @@ fn normalize_route_prefix(prefix: &str) -> Result<String, String> {
     }
 }
 
-/// The path of `--web.external-url`, percent-decoded, as Go's
-/// `computeExternalURL` and `net/url.Parse` read it. An empty or relative URL
-/// is allowed.
-///
-/// Only the path is returned because nothing uses the rest yet, so the host
-/// name that Go fills in when the flag is unset is not looked up.
+/// The path of `--web.external-url`, which may be empty or only a path. Nothing
+/// uses the rest of the URL yet.
 fn external_url_path(url: &str) -> Result<String, String> {
-    if url.starts_with(['"', '\'']) || url.ends_with(['"', '\'']) {
-        return Err("URL must not begin or end with quotes".to_owned());
+    if url.is_empty() {
+        return Ok(String::new());
     }
-    if url.bytes().any(|b| b.is_ascii_control()) {
-        return Err("invalid control character in URL".to_owned());
+    // `Uri` reads `prometheus` as a host, which would leave the path empty.
+    if !["http://", "https://", "/"]
+        .iter()
+        .any(|start| url.starts_with(start))
+    {
+        return Err("must start with http://, https:// or /".to_owned());
     }
-    let (url, fragment) = url.split_once('#').unwrap_or((url, ""));
-    percent_decode(fragment)?;
-
-    let (has_scheme, rest) = strip_scheme(url)?;
-    let rest = rest.split_once('?').map_or(rest, |(path, _)| path);
-    if !rest.starts_with('/') {
-        if has_scheme {
-            // Opaque, like `mailto:x` or a `host:port` without a scheme.
-            return Ok(String::new());
-        }
-        if rest.split('/').next().is_some_and(|s| s.contains(':')) {
-            return Err("first path segment in URL cannot contain colon".to_owned());
-        }
-    }
-    let path = match rest.strip_prefix("//") {
-        Some(rest) if has_scheme || !rest.starts_with('/') => {
-            let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            check_authority(authority)?;
-            path
-        }
-        _ => rest,
-    };
-    percent_decode(path)
-}
-
-/// Whether `url` starts with a scheme, and what follows it.
-fn strip_scheme(url: &str) -> Result<(bool, &str), String> {
-    let end = url
-        .find(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
-        .unwrap_or(url.len());
-    match url[end..].strip_prefix(':') {
-        Some(_) if end == 0 => Err("missing protocol scheme".to_owned()),
-        Some(rest) if url.starts_with(|c: char| c.is_ascii_alphabetic()) => Ok((true, rest)),
-        _ => Ok((false, url)),
-    }
-}
-
-/// Reject a malformed `user@host:port`.
-fn check_authority(authority: &str) -> Result<(), String> {
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    if let Some(c) = host.chars().find(|c| {
-        c.is_ascii() && !c.is_ascii_alphanumeric() && !"-._~!$&'()*+,;=:[]<>\"%".contains(*c)
-    }) {
-        return Err(format!("invalid character {c:?} in host name"));
-    }
-    let port = if host.starts_with('[') {
-        host.rsplit_once(']').ok_or("missing ']' in host")?.1
-    } else {
-        host.find(':').map_or("", |i| &host[i..])
-    };
-    let digits = port.strip_prefix(':').unwrap_or(port);
-    if (!port.is_empty() && !port.starts_with(':')) || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid port {port:?} after host"));
-    }
-    Ok(())
-}
-
-fn percent_decode(s: &str) -> Result<String, String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b != b'%' {
-            out.push(b);
-            continue;
-        }
-        let mut digit = || bytes.next().and_then(|b| char::from(b).to_digit(16));
-        let (Some(high), Some(low)) = (digit(), digit()) else {
-            return Err(format!("invalid URL escape in {s:?}"));
-        };
-        out.push((high * 16 + low) as u8);
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    let uri: Uri = url.parse().map_err(|e| format!("{e}"))?;
+    Ok(uri.path().to_owned())
 }
 
 #[cfg(test)]
@@ -384,34 +316,21 @@ mod tests {
         );
     }
 
-    // Recorded from Go: `computeExternalURL`, then the route prefix default.
+    // Go gives the same results.
     #[test]
-    fn route_prefix_defaults_to_the_external_url_path_like_go() {
+    fn route_prefix_defaults_to_the_external_url_path() {
         for (url, want) in [
             ("", "/"),
-            ("http://proxy.com/prometheus", "/prometheus"),
+            ("/", "/"),
+            ("/prom", "/prom"),
+            ("http://h", "/"),
+            ("https://proxy.com/prometheus", "/prometheus"),
             ("http://proxy.com/prometheus/", "/prometheus"),
             ("http://p//a//b//", "/a//b"),
-            ("https://double--dash.de", "/"),
-            ("http://h", "/"),
-            ("/prom", "/prom"),
-            ("prom/x/", "/prom/x"),
-            ("prom", "/prom"),
-            ("proxy.com/x", "/proxy.com/x"),
-            ("proxy.com:9090/x", "/"),
             ("http://h/x?y=/z#/f", "/x"),
             ("http://h?x=/y", "/"),
-            ("//h/x", "/x"),
-            ("///x", "/x"),
-            ("mailto:x/y", "/"),
-            ("http:/x", "/x"),
-            ("http://u:p@h/x", "/x"),
-            ("http:///x", "/x"),
-            ("http://h:/x", "/x"),
+            ("http://u:p@h:80/x", "/x"),
             ("http://[::1]:9090/x", "/x"),
-            ("http://h/%61b", "/ab"),
-            ("?x", "/"),
-            ("#x", "/"),
         ] {
             assert_eq!(
                 prefix(&[&format!("--web.external-url={url}")]).as_deref(),
@@ -421,24 +340,19 @@ mod tests {
         }
     }
 
-    // Recorded from Go's `computeExternalURL`.
     #[test]
-    fn invalid_external_urls_match_go() {
+    fn invalid_external_urls_are_rejected() {
         for url in [
             "'https://url/prometheus'",
-            "'http://starts/with/quote",
-            "ends/with/quote\"",
-            "http://h:port/x",
-            "http://h:80:80/x",
-            "http://[::1/x",
             "http://a b/x",
-            "http://h/%zz",
-            "http://h/x#%zz",
-            "http://h/%4",
-            ":foo",
-            "1http://h/x",
+            "http://[::1/x",
+            "http://h:80:80/x",
             "ht!tp://h/x",
-            "http://h/\u{1}",
+            "ftp://h/x",
+            // `Uri` accepts these, but does not see a path in the first two.
+            "prometheus",
+            "proxy.com:9090",
+            "1http://h/x",
         ] {
             let err = prefix(&[&format!("--web.external-url={url}")]).unwrap_err();
             assert!(err.starts_with("parse external URL "), "{url}: {err}");

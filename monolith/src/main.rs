@@ -79,6 +79,7 @@ fn run_to_end<T>(runtime: Runtime, server: impl Future<Output = T>) -> T {
 /// uses the configuration after startup yet.
 fn check_config(path: &str) -> Result<(), String> {
     let agent_mode = false;
+    // Always on since Prometheus 3.
     let expand_external_labels = true;
     config::load_file(path, agent_mode, expand_external_labels)?.get_scrape_configs()?;
     Ok(())

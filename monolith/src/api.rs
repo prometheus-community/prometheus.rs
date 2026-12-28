@@ -134,9 +134,8 @@ async fn query_handler(
         &body,
     );
     let now_ms = now_ms();
-    // A query can compute for a long time without yielding, which would block the
-    // threads that accept connections, answer health checks and handle signals.
-    // DataFusion still runs parts of a query on those threads. #81 separates them.
+    // Keep most of a heavy query off the server's threads. DataFusion still runs parts of
+    // it there until #81.
     let (_client, disconnected) = oneshot::channel::<()>();
     let runtime = Handle::current();
     let query = tokio::task::spawn_blocking(move || {
