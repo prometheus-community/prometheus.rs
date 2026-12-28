@@ -184,23 +184,45 @@ fn serves_under_the_external_url_path_and_stops_on_sigint() {
 }
 
 #[test]
-fn invalid_flags_exit_with_2() {
-    for arg in [
-        // prometheus-operator passes these.
+fn unknown_flags_exit_with_1_without_usage() {
+    // prometheus-operator passes these.
+    for flag in [
         "--web.enable-lifecycle",
         "--web.config.file=/etc/prometheus/web_config/web-config.yaml",
         "--storage.tsdb.retention.time=24h",
-        "--web.external-url=host:9090",
     ] {
-        let (code, stdout, stderr) = run(&["--config.file", CONFIG, LOOPBACK, arg]);
-        assert_eq!(code, Some(2), "{arg}: {stderr}");
+        let (code, stdout, stderr) = run(&["--config.file", CONFIG, LOOPBACK, flag]);
+        assert_eq!(code, Some(1), "{flag}: {stderr}");
         assert!(
-            stderr.starts_with("Error parsing command line arguments: "),
-            "{arg}: {stderr}"
+            stderr.starts_with("Error parsing command line arguments: unknown flag "),
+            "{flag}: {stderr}"
         );
-        assert!(!stderr.contains("usage:"), "{arg}: {stderr}");
-        assert!(stdout.starts_with("usage: prometheus-monolith"), "{stdout}");
+        assert_eq!(stdout, "", "{flag}");
     }
+}
+
+#[test]
+fn a_repeated_flag_exits_with_2_and_usage() {
+    let (code, stdout, stderr) = run(&["--config.file", CONFIG, LOOPBACK, "--config.file=x"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("cannot be repeated"), "{stderr}");
+    assert!(stdout.starts_with("usage: prometheus-monolith"), "{stdout}");
+}
+
+#[test]
+fn an_invalid_external_url_exits_with_2_without_usage() {
+    let (code, stdout, stderr) = run(&[
+        "--config.file",
+        CONFIG,
+        LOOPBACK,
+        "--web.external-url=host:9090",
+    ]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.starts_with("parse external URL \"host:9090\": "),
+        "{stderr}"
+    );
+    assert_eq!(stdout, "");
 }
 
 #[test]
@@ -230,6 +252,14 @@ fn help_exits_with_0() {
     let (code, stdout, _) = run(&["--help"]);
     assert_eq!(code, Some(0));
     assert!(stdout.starts_with("usage: prometheus-monolith"), "{stdout}");
+}
+
+#[test]
+fn version_exits_with_0() {
+    let (code, stdout, _) = run(&["--version"]);
+    assert_eq!(code, Some(0));
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(stdout, format!("prometheus-monolith, version {version}\n"));
 }
 
 #[test]

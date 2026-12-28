@@ -2,9 +2,10 @@
 //!
 //! Go Prometheus uses kingpin. This is the part of it these flags need:
 //! `--flag=value` and `--flag value`, one value per flag except where Go allows
-//! more, and an error for anything unknown. kingpin's `@file` arguments and its
-//! `--` terminator are not supported. A flag is listed here only once the feature
-//! behind it exists, so a flag that does nothing is never accepted silently.
+//! more, `-h`, `--help`, `--version`, and an error for anything unknown.
+//! kingpin's `@file` arguments and its `--` terminator are not supported. A flag
+//! is listed here only once the feature behind it exists, so a flag that does
+//! nothing is never accepted silently.
 
 use axum::http::Uri;
 
@@ -17,6 +18,7 @@ Experimental single-node Prometheus. Serves the instant query API
 
 flags:
   -h, --help                        show this help
+  --version                         show the version
   --config.file=<path>              Prometheus configuration file path
                                     (default prometheus.yml)
   --web.listen-address=<host:port>  address to listen on, can be repeated
@@ -37,6 +39,39 @@ accepted for compatibility and ignored:
 /// so that existing command lines keep working.
 const IGNORED: [&str; 2] = ["--web.console.templates", "--web.console.libraries"];
 
+/// The `--version` output.
+#[must_use]
+pub fn version() -> String {
+    format!("prometheus-monolith, version {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// What the command line asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parsed {
+    /// Run the server with these flags.
+    Run(Flags),
+    /// Print [`USAGE`] to stdout and exit with 0.
+    Help,
+    /// Print [`version`] to stdout and exit with 0.
+    Version,
+}
+
+/// A command line that does not start the server, grouped by the exit code Go
+/// uses for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlagError {
+    /// An unknown flag, a flag without its value, or an unexpected argument. Go
+    /// exits with 1 without the usage, because kingpin fails again while
+    /// printing it.
+    Syntax(String),
+    /// A flag that takes one value was given twice. Go prints the usage and
+    /// exits with 2.
+    Repeated(String),
+    /// A value that is checked after kingpin, such as the external URL. Go
+    /// prints only the error and exits with 2.
+    Invalid(String),
+}
+
 /// The parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flags {
@@ -53,20 +88,19 @@ pub struct Flags {
 }
 
 impl Flags {
-    /// Parse `args`, without the program name. Returns `None` when help was
-    /// asked for.
+    /// Parse `args`, without the program name.
     ///
     /// # Errors
     ///
-    /// If a flag is unknown, repeated, without a value, or has an invalid
-    /// value. The message says which.
-    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>, String> {
+    /// If the command line does not start the server. See [`FlagError`].
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, FlagError> {
         let mut config_file = None;
         let mut listen_addresses = Vec::new();
         let mut external_url = None;
         let mut route_prefix = None;
         let mut ignored = Vec::new();
         let mut help = false;
+        let mut version = false;
 
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -80,6 +114,10 @@ impl Flags {
                 help = true;
                 continue;
             }
+            if name == "--version" && inline.is_none() {
+                version = true;
+                continue;
+            }
             let known = matches!(
                 name,
                 "--config.file"
@@ -88,16 +126,16 @@ impl Flags {
                     | "--web.route-prefix"
             ) || IGNORED.contains(&name);
             if !known {
-                return Err(if name.starts_with('-') {
+                return Err(FlagError::Syntax(if name.starts_with('-') {
                     format!("unknown flag '{name}'")
                 } else {
                     format!("unexpected {arg}")
-                });
+                }));
             }
             // As in Go, a value that starts with `-` needs the `=` form.
             let value = inline
                 .or_else(|| args.next().filter(|v| !v.starts_with('-')))
-                .ok_or_else(|| format!("expected argument for flag '{name}'"))?;
+                .ok_or_else(|| FlagError::Syntax(format!("expected argument for flag '{name}'")))?;
             let repeated = match name {
                 "--web.listen-address" => {
                     listen_addresses.push(value);
@@ -113,11 +151,16 @@ impl Flags {
                 }
             };
             if repeated {
-                return Err(format!("flag '{name}' cannot be repeated"));
+                return Err(FlagError::Repeated(format!(
+                    "flag '{name}' cannot be repeated"
+                )));
             }
         }
+        if version {
+            return Ok(Parsed::Version);
+        }
         if help {
-            return Ok(None);
+            return Ok(Parsed::Help);
         }
 
         if listen_addresses.is_empty() {
@@ -125,25 +168,25 @@ impl Flags {
         }
         for address in &listen_addresses {
             if address.starts_with("unix://") {
-                return Err(format!(
+                return Err(FlagError::Invalid(format!(
                     "--web.listen-address {address:?}: UNIX domain sockets are not supported"
-                ));
+                )));
             }
-            split_host_port(address)
-                .map_err(|e| format!("--web.listen-address {address:?}: {e}"))?;
+            split_host_port(address).map_err(|e| {
+                FlagError::Invalid(format!("--web.listen-address {address:?}: {e}"))
+            })?;
         }
 
         let external_url = external_url.unwrap_or_default();
-        let external_path = external_url_path(&external_url)
-            .map_err(|e| format!("parse external URL {external_url:?}: {e}"))?;
-        let route_prefix = normalize_route_prefix(
-            route_prefix
-                .as_deref()
-                .filter(|p| !p.is_empty())
-                .unwrap_or(&external_path),
-        )?;
+        let url_error =
+            |e: String| FlagError::Invalid(format!("parse external URL {external_url:?}: {e}"));
+        let external_path = external_url_path(&external_url).map_err(url_error)?;
+        let route_prefix = match route_prefix.filter(|p| !p.is_empty()) {
+            Some(prefix) => normalize_route_prefix(&prefix).map_err(FlagError::Invalid)?,
+            None => normalize_route_prefix(&external_path).map_err(url_error)?,
+        };
 
-        Ok(Some(Self {
+        Ok(Parsed::Run(Self {
             config_file: config_file.unwrap_or_else(|| "prometheus.yml".to_owned()),
             listen_addresses,
             route_prefix,
@@ -189,12 +232,11 @@ fn external_url_path(url: &str) -> Result<String, String> {
     if url.is_empty() {
         return Ok(String::new());
     }
-    // `Uri` reads `prometheus` as a host, which would leave the path empty.
-    if !["http://", "https://", "/"]
-        .iter()
-        .any(|start| url.starts_with(start))
-    {
-        return Err("must start with http://, https:// or /".to_owned());
+    // `Uri` reads `prometheus` as a host, which would leave the path empty, and
+    // `//host/x` as a path, where Go reads a host.
+    let is_path = url.starts_with('/') && !url.starts_with("//");
+    if !(is_path || url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("must start with http://, https:// or a single /".to_owned());
     }
     let uri: Uri = url.parse().map_err(|e| format!("{e}"))?;
     Ok(uri.path().to_owned())
@@ -204,16 +246,26 @@ fn external_url_path(url: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Option<Flags>, String> {
+    fn parse(args: &[&str]) -> Result<Parsed, FlagError> {
         Flags::parse(args.iter().map(|s| (*s).to_owned()))
     }
 
     fn flags(args: &[&str]) -> Flags {
-        parse(args).unwrap().unwrap()
+        match parse(args) {
+            Ok(Parsed::Run(flags)) => flags,
+            other => panic!("{args:?}: {other:?}"),
+        }
     }
 
-    fn prefix(args: &[&str]) -> Result<String, String> {
-        parse(args).map(|f| f.unwrap().route_prefix)
+    fn prefix(args: &[&str]) -> String {
+        flags(args).route_prefix
+    }
+
+    fn invalid(args: &[&str]) -> String {
+        match parse(args) {
+            Err(FlagError::Invalid(e)) => e,
+            other => panic!("{args:?}: {other:?}"),
+        }
     }
 
     #[test]
@@ -241,18 +293,17 @@ mod tests {
             flags(&["--web.listen-address=:1", "--web.listen-address", "[::1]:2"]).listen_addresses,
             [":1", "[::1]:2"]
         );
-        assert_eq!(parse(&["--help"]), Ok(None));
-        assert_eq!(parse(&["-h"]), Ok(None));
+        assert_eq!(parse(&["--help"]), Ok(Parsed::Help));
+        assert_eq!(parse(&["-h"]), Ok(Parsed::Help));
+        assert_eq!(parse(&["--version"]), Ok(Parsed::Version));
     }
 
+    // Go exits with 1 for these and with 2 for a repeated flag.
     #[test]
     fn errors_match_kingpin() {
         for args in [
             &["--config.file"][..],
             &["--config.file", "--web.route-prefix=/x"],
-            &["--config.file=a", "--config.file=b"],
-            &["--web.external-url=", "--web.external-url=x"],
-            &["--web.console.templates=a", "--web.console.templates=b"],
             &["--config.fil=x"],
             &["-config.file=x"],
             &["--no-config.file"],
@@ -263,7 +314,17 @@ mod tests {
             &["--help", "--bogus"],
             &["--bogus", "--help"],
         ] {
-            assert!(parse(args).is_err(), "{args:?}");
+            assert!(matches!(parse(args), Err(FlagError::Syntax(_))), "{args:?}");
+        }
+        for args in [
+            &["--config.file=a", "--config.file=b"][..],
+            &["--web.external-url=", "--web.external-url=x"],
+            &["--web.console.templates=a", "--web.console.templates=b"],
+        ] {
+            assert!(
+                matches!(parse(args), Err(FlagError::Repeated(_))),
+                "{args:?}"
+            );
         }
     }
 
@@ -281,7 +342,7 @@ mod tests {
         ] {
             assert_eq!(
                 parse(&[&format!("{flag}=x")]),
-                Err(format!("unknown flag '{flag}'"))
+                Err(FlagError::Syntax(format!("unknown flag '{flag}'")))
             );
         }
     }
@@ -302,17 +363,12 @@ mod tests {
     #[test]
     fn listen_addresses_are_checked() {
         for address in ["9090", "a:b:1", "::1:9090", "[::1:9090", "h:http"] {
-            assert!(
-                parse(&[&format!("--web.listen-address={address}")]).is_err(),
-                "{address}"
-            );
+            let err = invalid(&[&format!("--web.listen-address={address}")]);
+            assert!(err.starts_with("--web.listen-address "), "{address}: {err}");
         }
         assert_eq!(
-            parse(&["--web.listen-address=unix:///x"]),
-            Err(
-                "--web.listen-address \"unix:///x\": UNIX domain sockets are not supported"
-                    .to_owned()
-            )
+            invalid(&["--web.listen-address=unix:///x"]),
+            "--web.listen-address \"unix:///x\": UNIX domain sockets are not supported"
         );
     }
 
@@ -333,8 +389,8 @@ mod tests {
             ("http://[::1]:9090/x", "/x"),
         ] {
             assert_eq!(
-                prefix(&[&format!("--web.external-url={url}")]).as_deref(),
-                Ok(want),
+                prefix(&[&format!("--web.external-url={url}")]),
+                want,
                 "{url}"
             );
         }
@@ -349,12 +405,15 @@ mod tests {
             "http://h:80:80/x",
             "ht!tp://h/x",
             "ftp://h/x",
-            // `Uri` accepts these, but does not see a path in the first two.
+            // `Uri` accepts these, but does not see a path in the first two
+            // and reads the host as part of the path in the last two.
             "prometheus",
             "proxy.com:9090",
             "1http://h/x",
+            "//h/x",
+            "//h",
         ] {
-            let err = prefix(&[&format!("--web.external-url={url}")]).unwrap_err();
+            let err = invalid(&[&format!("--web.external-url={url}")]);
             assert!(err.starts_with("parse external URL "), "{url}: {err}");
         }
     }
@@ -369,8 +428,8 @@ mod tests {
             ("//prom/x//", "/prom/x"),
         ] {
             assert_eq!(
-                prefix(&[url, &format!("--web.route-prefix={route_prefix}")]).as_deref(),
-                Ok(want)
+                prefix(&[url, &format!("--web.route-prefix={route_prefix}")]),
+                want
             );
         }
     }
@@ -378,12 +437,19 @@ mod tests {
     #[test]
     fn unsupported_route_prefix_characters_are_rejected() {
         for route_prefix in ["/{x}", "/:x", "/*", "/a b", "/a%20b", "/é"] {
-            assert!(prefix(&[&format!("--web.route-prefix={route_prefix}")]).is_err());
+            let err = invalid(&[&format!("--web.route-prefix={route_prefix}")]);
+            assert!(err.starts_with("route prefix "), "{route_prefix}: {err}");
         }
+        // A prefix from the external URL names the URL.
+        let err = invalid(&["--web.external-url=http://h/a%20b"]);
+        assert!(
+            err.starts_with("parse external URL \"http://h/a%20b\": "),
+            "{err}"
+        );
         // The external URL may hold them when the prefix does not come from it.
         assert_eq!(
-            prefix(&["--web.external-url=http://h/a%20b", "--web.route-prefix=/"]).as_deref(),
-            Ok("/")
+            prefix(&["--web.external-url=http://h/a%20b", "--web.route-prefix=/"]),
+            "/"
         );
     }
 }

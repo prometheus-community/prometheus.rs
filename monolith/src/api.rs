@@ -141,9 +141,13 @@ async fn query_handler(
     let query = tokio::task::spawn_blocking(move || {
         runtime.block_on(async {
             tokio::select! {
-                response = instant_query(&state, &params, now_ms) => response,
+                // A query can compute for long before it first yields, so check
+                // first that it is still wanted: it may have waited for a thread
+                // while the client left.
+                biased;
                 // This handler was dropped, so nobody reads the response.
                 _ = disconnected => error(StatusCode::SERVICE_UNAVAILABLE, "canceled", ""),
+                response = instant_query(&state, &params, now_ms) => response,
             }
         })
     });

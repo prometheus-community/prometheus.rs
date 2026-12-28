@@ -18,6 +18,7 @@ form_urlencoded.workspace = true
 prometheus-scrape-manager.workspace = true
 promql-engine.workspace = true
 promql-parser.workspace = true
+socket2.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]

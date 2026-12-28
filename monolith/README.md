@@ -32,7 +32,7 @@ These files are placeholders, marked with `PLACEHOLDER(#<issue>)` as [CONTRIBUTI
 | `--web.external-url` | |
 | `--web.route-prefix` | the path of `--web.external-url` |
 
-`--web.console.templates` and `--web.console.libraries` are accepted and ignored, because prometheus.rs does not support consoles. Every other flag is an error: a Prometheus flag is added together with the feature it controls. The exit code is 2 for invalid flags or configuration and 1 for other failures, as in Go.
+`--web.console.templates` and `--web.console.libraries` are accepted and ignored, because prometheus.rs does not support consoles. Every other flag is an error: a Prometheus flag is added together with the feature it controls. As in Go, an unknown flag exits with 1, a repeated flag, an invalid flag value or an invalid configuration exits with 2, and other failures exit with 1.
 
 ## Run it
 

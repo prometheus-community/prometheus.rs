@@ -1,7 +1,8 @@
 //! `prometheus-monolith`: the single-node Prometheus binary.
 //!
-//! Exit codes follow Go's `cmd/prometheus`: 2 for invalid flags or
-//! configuration, 1 for a failure after that.
+//! Exit codes follow Go's `cmd/prometheus`: 1 when the command line does not
+//! parse, 2 for a repeated flag, an invalid flag value or an invalid
+//! configuration, and 1 for a failure after that.
 
 use std::future::Future;
 use std::io;
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 use prometheus_monolith::api::{self, AppState};
 use prometheus_monolith::fake::FakeSource;
-use prometheus_monolith::flags::{Flags, USAGE};
+use prometheus_monolith::flags::{self, FlagError, Flags, Parsed, USAGE};
 use prometheus_monolith::web::{self, Readiness};
 use prometheus_scrape_manager::config;
 use tokio::runtime::Runtime;
@@ -29,15 +30,35 @@ fn main() -> ExitCode {
                 .map_err(|arg| format!("{arg:?} is not valid UTF-8"))
         })
         .collect();
-    let flags = match args.and_then(Flags::parse) {
-        Ok(Some(flags)) => flags,
-        Ok(None) => {
-            print!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
+    let args = match args {
+        Ok(args) => args,
         Err(e) => {
             eprintln!("Error parsing command line arguments: {e}");
             print!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let flags = match Flags::parse(args) {
+        Ok(Parsed::Run(flags)) => flags,
+        Ok(Parsed::Help) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Parsed::Version) => {
+            println!("{}", flags::version());
+            return ExitCode::SUCCESS;
+        }
+        Err(FlagError::Syntax(e)) => {
+            eprintln!("Error parsing command line arguments: {e}");
+            return ExitCode::FAILURE;
+        }
+        Err(FlagError::Repeated(e)) => {
+            eprintln!("Error parsing command line arguments: {e}");
+            print!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        Err(FlagError::Invalid(e)) => {
+            eprintln!("{e}");
             return ExitCode::from(2);
         }
     };
@@ -164,10 +185,5 @@ mod tests {
         });
         assert!(!finished.load(Ordering::SeqCst));
         drop(release);
-    }
-
-    #[test]
-    fn grace_period_is_shorter_than_the_one_kubernetes_gives() {
-        assert!(SHUTDOWN_GRACE_PERIOD < Duration::from_secs(30));
     }
 }

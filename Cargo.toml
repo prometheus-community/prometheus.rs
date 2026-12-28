@@ -40,6 +40,8 @@ object_store = { version = "0.14.2", default-features = false }
 # Prometheus config loading. Default features stay off: `arrow` pins Arrow 59 (this workspace is on
 # 60) and `rustls-aws-lc-rs` builds aws-lc, and neither is needed to parse a config file.
 prometheus-scrape-manager = { version = "0.3.0", default-features = false }
+# Clears `IPV6_V6ONLY` on wildcard listeners, as Go does. Already in the tree through tokio.
+socket2 = "0.6"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 

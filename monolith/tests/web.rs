@@ -2,6 +2,7 @@
 
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -372,10 +373,68 @@ async fn a_panic_in_a_query_is_an_internal_error() {
     );
 }
 
+#[test]
+fn a_query_whose_client_left_while_it_waited_for_a_thread_does_not_run() {
+    #[derive(Debug)]
+    struct Counts(AtomicUsize);
+    #[async_trait]
+    impl SeriesSource for Counts {
+        async fn select(
+            &self,
+            _: &dyn Session,
+            _: &[LabelMatcher],
+            _: SelectHints,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            plan_err!("counted")
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let source = Arc::new(Counts(AtomicUsize::new(0)));
+    let state = Arc::new(AppState::new(Arc::clone(&source) as _));
+    runtime.block_on(async {
+        let (release, released) = mpsc::channel::<()>();
+        let (started, has_started) = oneshot::channel();
+        let busy = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+        has_started.await.unwrap();
+        // Without a check of the client first, each query would run with even odds.
+        for _ in 0..20 {
+            let request = Request::get("/api/v1/query?query=up")
+                .body(Body::empty())
+                .unwrap();
+            let call = api::router(Arc::clone(&state)).oneshot(request);
+            // Start the handler, which queues its query, then leave.
+            tokio::select! {
+                biased;
+                _ = call => panic!("answered while the blocking thread was busy"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        drop(release);
+        busy.await.unwrap();
+        // The one blocking thread takes tasks in order, so the queries ran before this.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+    });
+    assert_eq!(source.0.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn wildcard_addresses_accept_ipv4_and_ipv6() {
     let has_ipv6 = TcpListener::bind("[::1]:0").await.is_ok();
-    for address in [":0", "0.0.0.0:0"] {
+    let wildcards: &[&str] = if has_ipv6 {
+        &[":0", "0.0.0.0:0", "[::]:0"]
+    } else {
+        &[":0", "0.0.0.0:0"]
+    };
+    for address in wildcards {
         let listener = web::listen(address).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         TcpStream::connect(("127.0.0.1", port)).await.unwrap();

@@ -3318,6 +3318,7 @@ dependencies = [
  "prometheus-scrape-manager",
  "promql-engine",
  "promql-parser",
+ "socket2",
  "tokio",
  "tower",
 ]
