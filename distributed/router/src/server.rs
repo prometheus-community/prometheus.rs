@@ -133,7 +133,8 @@ async fn rw2_write_handler(
     let encodings: Vec<&str> = headers
         .get_all(header::CONTENT_ENCODING)
         .iter()
-        .filter_map(|v| v.to_str().ok())
+        // Keep unreadable values so they get a 415 instead of being taken for a missing header.
+        .map(|v| v.to_str().unwrap_or("not visible ASCII"))
         .collect();
     let tenant_id = match extract_http_tenant(&headers) {
         Ok(id) => id,
@@ -636,5 +637,30 @@ mod tests {
             .expect("stalled body handler should time out")
             .unwrap();
         assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn rw2_write_rejects_non_ascii_content_encoding_with_415() {
+        use axum::http::Request;
+        use prometheus_ingest::RW2_CONTENT_TYPE;
+        use tower::ServiceExt;
+
+        let router = Arc::new(Router::new(Arc::new(crate::StaticDiscovery::default())));
+        let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+
+        for encodings in [vec!["snappyé"], vec!["snappy", "é"]] {
+            let mut req =
+                Request::post("/api/v1/write").header(header::CONTENT_TYPE, RW2_CONTENT_TYPE);
+            for value in &encodings {
+                req = req.header(header::CONTENT_ENCODING, value.as_bytes());
+            }
+            let req = req.body(Body::empty()).unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{encodings:?}"
+            );
+        }
     }
 }
