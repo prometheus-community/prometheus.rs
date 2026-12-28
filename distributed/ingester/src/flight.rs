@@ -54,7 +54,9 @@
 //!
 //! Outside of the request memory, each connection buffers at most
 //! [`CONNECTION_WINDOW_BYTES`] that HTTP/2 flow control lets the peer send before a stream reads
-//! it.
+//! it. The window of each stream is that divided by the streams a connection may have open, so
+//! that streams waiting for memory, which do not read, cannot fill the connection window and
+//! starve the streams that hold memory of their frames.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -78,12 +80,33 @@ use crate::{Error, FLIGHT_FRAME_OVERHEAD, Ingester, validate_tenant_id};
 /// [`IngesterConfig::queue_timeout`](crate::IngesterConfig::queue_timeout).
 pub const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 64;
 
-/// HTTP/2 flow-control window of one stream: how much a peer may send before the stream reads it.
-pub const STREAM_WINDOW_BYTES: u32 = 1 << 20;
-
 /// HTTP/2 flow-control window of one connection, shared by its streams. This bounds the memory
-/// a connection holds outside of request memory.
+/// a connection holds outside of request memory, unless the streams it may have open need more
+/// for windows of [`MIN_STREAM_WINDOW_BYTES`].
 pub const CONNECTION_WINDOW_BYTES: u32 = 8 << 20;
+
+/// Smallest HTTP/2 flow-control window of one stream: the HTTP/2 default.
+pub const MIN_STREAM_WINDOW_BYTES: u32 = 65_535;
+
+/// Largest HTTP/2 flow-control window (RFC 9113, section 6.9.1).
+const MAX_WINDOW_BYTES: u32 = (1 << 31) - 1;
+
+/// HTTP/2 flow-control windows of one stream and of one connection that may have
+/// `max_concurrent_streams` streams open.
+///
+/// The windows of all streams together fit in the connection window. A stream waiting for
+/// request memory does not read, so what the peer sent it stays in both windows; were the stream
+/// windows larger, such streams could take the whole connection window and leave the streams that
+/// hold memory without frames until they all time out.
+fn flow_control_windows(max_concurrent_streams: u32) -> (u32, u32) {
+    let streams = max_concurrent_streams.max(1);
+    let stream = (CONNECTION_WINDOW_BYTES / streams).max(MIN_STREAM_WINDOW_BYTES);
+    // Only past 32,768 streams does the window they need exceed the largest one HTTP/2 allows.
+    let connection = stream
+        .saturating_mul(streams)
+        .clamp(CONNECTION_WINDOW_BYTES, MAX_WINDOW_BYTES);
+    (stream, connection)
+}
 
 /// Interval of HTTP/2 pings, so that connections to peers that went away are closed.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -138,19 +161,21 @@ fn frame_limit(ingester: &Ingester) -> usize {
 /// Serves [`FlightIngest`] on `listener` until `shutdown` resolves, then stops accepting
 /// connections and waits for open streams to finish.
 ///
-/// Connections have at most `max_concurrent_streams` streams open, and flow-control windows of
-/// [`STREAM_WINDOW_BYTES`] and [`CONNECTION_WINDOW_BYTES`]. They are pinged every 30s and closed
-/// if a ping goes unanswered for 10s.
+/// Connections have at most `max_concurrent_streams` streams open, and a flow-control window of
+/// [`CONNECTION_WINDOW_BYTES`] split evenly between them, but no less than
+/// [`MIN_STREAM_WINDOW_BYTES`] per stream. They are pinged every 30s and closed if a ping goes
+/// unanswered for 10s.
 pub async fn serve(
     listener: TcpListener,
     state: Arc<AppState>,
     max_concurrent_streams: u32,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), tonic::transport::Error> {
+    let (stream_window, connection_window) = flow_control_windows(max_concurrent_streams);
     tonic::transport::Server::builder()
         .max_concurrent_streams(max_concurrent_streams)
-        .initial_stream_window_size(STREAM_WINDOW_BYTES)
-        .initial_connection_window_size(CONNECTION_WINDOW_BYTES)
+        .initial_stream_window_size(stream_window)
+        .initial_connection_window_size(connection_window)
         .http2_adaptive_window(Some(false))
         .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
@@ -791,6 +816,100 @@ mod tests {
             .map(|part| part.tenant_id)
             .collect();
         assert_eq!(tenants, ["team-a"]);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_windows_fit_in_the_connection_window() {
+        // The default: 64 streams of 128 KiB.
+        assert_eq!(
+            flow_control_windows(DEFAULT_MAX_CONCURRENT_STREAMS),
+            (128 << 10, CONNECTION_WINDOW_BYTES)
+        );
+        // One stream may take the whole connection window.
+        assert_eq!(
+            flow_control_windows(1),
+            (CONNECTION_WINDOW_BYTES, CONNECTION_WINDOW_BYTES)
+        );
+        // Past 128 streams, the connection window grows to keep stream windows of the minimum.
+        assert_eq!(
+            flow_control_windows(1_000),
+            (MIN_STREAM_WINDOW_BYTES, MIN_STREAM_WINDOW_BYTES * 1_000)
+        );
+        // Up to the largest window HTTP/2 allows.
+        assert_eq!(
+            flow_control_windows(u32::MAX),
+            (MIN_STREAM_WINDOW_BYTES, MAX_WINDOW_BYTES)
+        );
+        for streams in [1, 2, 3, 7, 64, 100, 128, 129, 1_000, 32_768] {
+            let (stream, connection) = flow_control_windows(streams);
+            assert!(
+                u64::from(stream) * u64::from(streams) <= u64::from(connection),
+                "{streams} streams of {stream} bytes over a connection window of {connection}"
+            );
+            assert!(stream >= MIN_STREAM_WINDOW_BYTES);
+            assert!(connection <= MAX_WINDOW_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn streams_waiting_for_memory_do_not_stall_a_stream_that_holds_it() {
+        let (ingester, client, server, dir) = start("window", |config| {
+            // Longer than the test waits, so that only a stall can end the streams.
+            config.queue_timeout = Duration::from_secs(30);
+            config.body_timeout = Duration::from_secs(30);
+        })
+        .await;
+        let config = ingester.config();
+        let requests = ingester.requests();
+        let read_bytes = 2 * (config.flight_batch_bytes() + FLIGHT_FRAME_OVERHEAD);
+        let limit = requests.tenant_limit();
+        let mut frames = prometheus_ingest::encode_ingest_flight_data("team-a", &batch())
+            .unwrap()
+            .into_iter();
+
+        // Only `team-a`'s stream gets memory, and holds it while it waits for its batch frame.
+        let (send_a, request_a) = manual(Some("team-a"));
+        send_a.send(frames.next().unwrap()).await.unwrap();
+        let mut acks_a = client.clone().do_put(request_a).await.unwrap().into_inner();
+        wait_for_tenant_bytes(&ingester, "team-a", |bytes| bytes == read_bytes).await;
+        let mut hogs = Vec::new();
+        let mut left = config.request_capacity() - read_bytes;
+        while left > 0 {
+            let mut hog = requests.reservation(&format!("hog-{}", hogs.len()));
+            let bytes = left.min(limit);
+            hog.resize(bytes).await.unwrap();
+            left -= bytes;
+            hogs.push(hog);
+        }
+
+        // Streams on the same connection that wait for memory, and so do not read, each with a
+        // frame larger than any stream window ready to send.
+        let waiting = DEFAULT_MAX_CONCURRENT_STREAMS as usize - 1;
+        let mut waiters = Vec::new();
+        for _ in 0..waiting {
+            let (send, request) = manual(Some("team-b"));
+            send.send(FlightData {
+                data_body: vec![0; 2 << 20].into(),
+                ..FlightData::default()
+            })
+            .await
+            .unwrap();
+            let acks = client.clone().do_put(request).await.unwrap().into_inner();
+            waiters.push((send, acks));
+        }
+        // Long enough for their frames to take what flow control lets them.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        send_a.send(frames.next().unwrap()).await.unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(5), acks_a.message())
+            .await
+            .expect("the batch frame of the stream that holds memory arrives")
+            .unwrap()
+            .expect("an acknowledgment");
+        assert_eq!(ack.app_metadata.as_ref(), 1u64.to_le_bytes().as_slice());
+        drop((send_a, acks_a, waiters, hogs));
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

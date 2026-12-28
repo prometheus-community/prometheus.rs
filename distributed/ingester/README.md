@@ -53,8 +53,11 @@ prom-router ─▶ Arrow Flight do_put (IngestAPI) ─▶ IPC batch ─▶ Tenan
   - Waiting for memory, also for the tenant's half of it, or for a slot ends after 1s with
     `RESOURCE_EXHAUSTED`, which `prom-router` answers with 429.
   - A connection may have `--flight.max-concurrent-streams` (default 64) streams open, and HTTP/2
-    flow control lets a peer send at most 1MiB per stream and 8MiB per connection ahead of what
-    streams read, which is the only memory a connection holds outside of the request memory.
+    flow control lets a peer send at most 8MiB per connection ahead of what streams read, which
+    is the only memory a connection holds outside of the request memory. Each stream gets an
+    equal share of it (128KiB by default, at least 64KiB, past 128 streams the connection gets
+    more), so streams that wait for memory and do not read never fill the connection window and
+    stall the streams that hold memory.
     Connections are pinged every 30s and closed after 10s without an answer.
 - Every part interval (default 10s), committed samples are cut into an immutable local `.vortex`
   part with `write`, `fsync`, and rename. Samples leave memory only once their part is durable,
