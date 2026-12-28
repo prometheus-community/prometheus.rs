@@ -17,8 +17,8 @@ use prometheus_monolith::web::{self, Readiness};
 use prometheus_scrape_manager::config;
 use tokio::runtime::Runtime;
 
-/// How long requests in progress may take to finish on shutdown. Go closes them
-/// at once. The value is below the 30s that Kubernetes waits before it kills a pod.
+/// How long requests in progress may take to finish on shutdown. Go does not wait
+/// for them. The value is below the 30s that Kubernetes waits before it kills a pod.
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(15);
 
 fn main() -> ExitCode {
