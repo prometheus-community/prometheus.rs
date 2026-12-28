@@ -25,7 +25,7 @@ mod source;
 mod writer;
 
 pub use merge::{
-    BufferInput, FileInput, MergeFileInput, merge_overlapping_batches, merge_overlapping_buffers,
+    BufferInput, MergeFile, NamedFile, merge_overlapping_batches, merge_overlapping_buffers,
     merge_overlapping_files, merge_overlapping_files_to_bytes,
 };
 pub use reader::{

@@ -34,7 +34,7 @@ use prometheus_schema::{
     is_stale_nan, sample_struct_fields, validate_schema,
 };
 use prometheus_vortex::{
-    BufferInput, ByteBuffer, CompressionPreset, Error, FileInput, default_session, merge_disjoint,
+    BufferInput, ByteBuffer, CompressionPreset, Error, NamedFile, default_session, merge_disjoint,
     merge_overlapping_batches, merge_overlapping_buffers, merge_overlapping_files,
     merge_overlapping_files_to_bytes, open_vortex_buffer, open_vortex_file, read_all_batches,
     read_file_meta, read_file_meta_from_buffer, read_file_meta_from_path, write_vortex_bytes,
@@ -912,7 +912,7 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     );
 
     // Distinct directories with identical basenames are rejected as plain paths, and succeed
-    // with explicit `FileInput` identifiers.
+    // with explicit `NamedFile` identifiers.
     let sub_a = dir.path().join("a");
     let sub_b = dir.path().join("b");
     std::fs::create_dir_all(&sub_a).unwrap();
@@ -940,8 +940,8 @@ async fn merge_overlapping_async_edge_cases_and_multi_batch_files() {
     let named_meta = merge_overlapping_files(
         &session,
         &[
-            FileInput::new("a/part.vortex", &part_a),
-            FileInput::new("b/part.vortex", &part_b),
+            NamedFile::new("a/part.vortex", &part_a),
+            NamedFile::new("b/part.vortex", &part_b),
         ],
         &schema,
         &named_out,
@@ -1918,12 +1918,12 @@ async fn merge_overlapping_files_rejects_output_that_is_a_parent() {
     for output in [a.clone(), other_dir.join("a.vortex")] {
         assert_invalid_merge(
             merge_overlapping_files(&session, &[&a, &b], &schema, &output, None, preset).await,
-            "output file name `a.vortex` matches one of its parents",
+            "output identifier `a.vortex` matches one of its parents",
         );
     }
 
     // Explicit identifiers hide the name, but the output would still replace the input.
-    let named = [FileInput::new("id-a", &a), FileInput::new("id-b", &b)];
+    let named = [NamedFile::new("id-a", &a), NamedFile::new("id-b", &b)];
     assert_invalid_merge(
         merge_overlapping_files(
             &session,
@@ -1940,8 +1940,11 @@ async fn merge_overlapping_files_rejects_output_that_is_a_parent() {
     {
         let link = dir.path().join("link.vortex");
         std::os::unix::fs::symlink(&a, &link).unwrap();
-        let named = [FileInput::new("id-a", &link), FileInput::new("id-b", &b)];
-        for output in [&a, &link] {
+        // A second, relative link: every entry on the way to the data is protected.
+        let alias = dir.path().join("alias.vortex");
+        std::os::unix::fs::symlink("link.vortex", &alias).unwrap();
+        let named = [NamedFile::new("id-a", &alias), NamedFile::new("id-b", &b)];
+        for output in [&a, &link, &alias] {
             assert_invalid_merge(
                 merge_overlapping_files(&session, &named, &schema, output, None, preset).await,
                 "would replace input",
@@ -1955,7 +1958,28 @@ async fn merge_overlapping_files_rejects_output_that_is_a_parent() {
         .unwrap();
     assert_invalid_merge(
         merge_overlapping_files(&session, &[&l1], &schema, &a, None, preset).await,
-        "output file name `a.vortex` matches one of its parents",
+        "output identifier `a.vortex` matches one of its parents",
+    );
+
+    // Same explicit identifier as an inherited parent, although the basename differs from it.
+    let named_l1 = dir.path().join("named_l1.vortex");
+    let output = NamedFile::new("tenant/l1.vortex", &named_l1);
+    let named = [NamedFile::new("tenant/a.vortex", &a)];
+    let meta = merge_overlapping_files(&session, &named, &schema, &output, None, preset)
+        .await
+        .unwrap();
+    assert_eq!(meta.parents, vec!["tenant/a.vortex"]);
+    assert_invalid_merge(
+        merge_overlapping_files(
+            &session,
+            &[&output],
+            &schema,
+            NamedFile::new("tenant/a.vortex", other_dir.join("a.vortex")),
+            None,
+            preset,
+        )
+        .await,
+        "output identifier `tenant/a.vortex` matches one of its parents",
     );
 
     assert_eq!(std::fs::read(&a).unwrap(), before);

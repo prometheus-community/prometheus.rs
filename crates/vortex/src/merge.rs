@@ -730,21 +730,21 @@ impl BufferInput {
     }
 }
 
-/// One local `.vortex` file input to a merge, paired with its stable file identifier recorded in
-/// [`FileMeta::parents`].
+/// A local `.vortex` file read or written by a merge, paired with the stable identifier used for it
+/// in [`FileMeta::parents`].
 ///
-/// Pass [`FileInput`] when input files live in different directories or share a basename; plain
-/// [`Path`] / [`PathBuf`] values can also be passed directly when their UTF-8 basenames uniquely
-/// identify the inputs.
+/// Pass [`NamedFile`] when files live in different directories, share a basename, or are known to a
+/// catalog by something else than their basename; plain [`Path`] / [`PathBuf`] values can be passed
+/// directly when their UTF-8 basenames uniquely identify them.
 #[derive(Debug, Clone)]
-pub struct FileInput {
+pub struct NamedFile {
     /// Stable identifier of the input file recorded in [`FileMeta::parents`].
     pub id: String,
     /// Local filesystem path to the `.vortex` file.
     pub path: PathBuf,
 }
 
-impl FileInput {
+impl NamedFile {
     /// Creates a named local `.vortex` file input for a merge.
     pub fn new(id: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         Self {
@@ -754,64 +754,63 @@ impl FileInput {
     }
 }
 
-/// Input accepted by [`merge_overlapping_files`] and [`merge_overlapping_files_to_bytes`].
+/// File accepted by [`merge_overlapping_files`] and [`merge_overlapping_files_to_bytes`].
 ///
-/// Implemented for [`FileInput`] (explicit caller-chosen parent ID) and for path types
-/// ([`PathBuf`], `&PathBuf`, `&Path`), which default the parent ID to the UTF-8
-/// [`Path::file_name`].
-pub trait MergeFileInput {
-    /// Local filesystem path of the input `.vortex` file.
+/// Implemented for [`NamedFile`] (explicit caller-chosen identifier) and for path types
+/// ([`PathBuf`], `&PathBuf`, `&Path`), whose identifier is their UTF-8 [`Path::file_name`].
+pub trait MergeFile {
+    /// Local filesystem path of the `.vortex` file.
     fn path(&self) -> &Path;
-    /// Parent identifier to record in [`FileMeta::parents`].
-    fn parent_id(&self) -> Result<String>;
+    /// Identifier of the file in [`FileMeta::parents`].
+    fn file_id(&self) -> Result<String>;
 }
 
-impl MergeFileInput for FileInput {
+impl MergeFile for NamedFile {
     fn path(&self) -> &Path {
         &self.path
     }
 
-    fn parent_id(&self) -> Result<String> {
+    fn file_id(&self) -> Result<String> {
         Ok(self.id.clone())
     }
 }
 
-impl MergeFileInput for &FileInput {
+impl MergeFile for &NamedFile {
     fn path(&self) -> &Path {
         &self.path
     }
 
-    fn parent_id(&self) -> Result<String> {
+    fn file_id(&self) -> Result<String> {
         Ok(self.id.clone())
     }
 }
 
-impl MergeFileInput for PathBuf {
+impl MergeFile for PathBuf {
     fn path(&self) -> &Path {
         self.as_path()
     }
 
-    fn parent_id(&self) -> Result<String> {
+    fn file_id(&self) -> Result<String> {
         parent_name_from_path(self.as_path())
     }
 }
 
-impl MergeFileInput for &PathBuf {
+impl MergeFile for &PathBuf {
     fn path(&self) -> &Path {
         self.as_path()
     }
 
-    fn parent_id(&self) -> Result<String> {
+    fn file_id(&self) -> Result<String> {
         parent_name_from_path(self.as_path())
     }
 }
 
-impl MergeFileInput for &Path {
+impl MergeFile for &Path {
     fn path(&self) -> &Path {
         self
     }
 
-    fn parent_id(&self) -> Result<String> {
+    fn file_id(&self) -> Result<String> {
         parent_name_from_path(self)
     }
 }
@@ -863,13 +862,13 @@ impl ParentIds {
     }
 
     /// Rejects an output that would list itself as a parent.
-    fn reject_output(&self, output_path: &Path) -> Result<()> {
-        match output_path.file_name().and_then(|name| name.to_str()) {
-            Some(name) if self.seen.contains(name) => Err(Error::InvalidMerge(format!(
-                "output file name `{name}` matches one of its parents"
-            ))),
-            _ => Ok(()),
+    fn reject_output(&self, output_id: &str) -> Result<()> {
+        if self.seen.contains(output_id) {
+            return Err(Error::InvalidMerge(format!(
+                "output identifier `{output_id}` matches one of its parents"
+            )));
         }
+        Ok(())
     }
 
     pub(crate) fn into_vec(self) -> Vec<String> {
@@ -955,7 +954,7 @@ pub async fn merge_overlapping_buffers(
 /// Do not store the output under an identifier listed in its [`FileMeta::parents`]: a catalog that
 /// deletes parents would delete the output.
 ///
-/// Pass plain path slices when UTF-8 basenames uniquely identify every input, or [`FileInput`]
+/// Pass plain path slices when UTF-8 basenames uniquely identify every input, or [`NamedFile`]
 /// values when inputs live in different directories or share a basename. Duplicate parent
 /// identifiers are rejected with [`Error::InvalidMerge`].
 ///
@@ -971,7 +970,7 @@ pub async fn merge_overlapping_buffers(
 /// Decoding Vortex chunks into Arrow and running [`merge_overlapping_batches`] execute
 /// synchronously on the calling async task. Callers on a latency-sensitive Tokio runtime should
 /// offload large merges to `tokio::task::spawn_blocking` or a dedicated CPU pool.
-pub async fn merge_overlapping_files_to_bytes<I: MergeFileInput>(
+pub async fn merge_overlapping_files_to_bytes<I: MergeFile>(
     session: &VortexSession,
     inputs: &[I],
     schema: &Schema,
@@ -983,13 +982,15 @@ pub async fn merge_overlapping_files_to_bytes<I: MergeFileInput>(
 }
 
 /// Reads and merges overlapping local `.vortex` files and atomically writes the merged output to
-/// `output_path`, returning the finalized [`FileMeta`] with `size_bytes` and `parents` populated
+/// `output`, returning the finalized [`FileMeta`] with `size_bytes` and `parents` populated
 /// and written into the output file footer.
 ///
-/// Returns [`Error::InvalidMerge`] before writing if the output file name matches one of the
-/// output's parents or if `output_path` would replace an input.
+/// Returns [`Error::InvalidMerge`] before writing if the identifier of `output` matches one of its
+/// parents or if its path would replace an input. When inputs or their ancestors have explicit
+/// identifiers, pass `output` as a [`NamedFile`] using the same scheme: a plain path is only known
+/// by its basename.
 ///
-/// Pass plain path slices when UTF-8 basenames uniquely identify every input, or [`FileInput`]
+/// Pass plain path slices when UTF-8 basenames uniquely identify every input, or [`NamedFile`]
 /// values when inputs live in different directories or share a basename. Duplicate parent
 /// identifiers are rejected with [`Error::InvalidMerge`].
 ///
@@ -1006,31 +1007,31 @@ pub async fn merge_overlapping_files_to_bytes<I: MergeFileInput>(
 /// Decoding Vortex chunks into Arrow and running [`merge_overlapping_batches`] execute
 /// synchronously on the calling async task. Callers on a latency-sensitive Tokio runtime should
 /// offload large merges to `tokio::task::spawn_blocking` or a dedicated CPU pool.
-pub async fn merge_overlapping_files<I: MergeFileInput>(
+pub async fn merge_overlapping_files<I: MergeFile>(
     session: &VortexSession,
     inputs: &[I],
     schema: &Schema,
-    output_path: impl AsRef<Path>,
+    output: impl MergeFile,
     max_samples_per_chunk: Option<usize>,
     preset: CompressionPreset,
 ) -> Result<FileMeta> {
-    let output_path = output_path.as_ref();
+    let output_id = output.file_id()?;
     let built = load_and_merge_files(
         session,
         inputs,
         schema,
-        Some(output_path),
+        Some((&output_id, output.path())),
         max_samples_per_chunk,
     )
     .await?;
-    write_vortex_file(session, output_path, &built, preset).await
+    write_vortex_file(session, output.path(), &built, preset).await
 }
 
-async fn load_and_merge_files<I: MergeFileInput>(
+async fn load_and_merge_files<I: MergeFile>(
     session: &VortexSession,
     inputs: &[I],
     schema: &Schema,
-    output_path: Option<&Path>,
+    output: Option<(&str, &Path)>,
     max_samples_per_chunk: Option<usize>,
 ) -> Result<PromBatch> {
     if inputs.is_empty() {
@@ -1043,11 +1044,11 @@ async fn load_and_merge_files<I: MergeFileInput>(
     validate_merge_schema_fields(schema)?;
     let direct_ids: Vec<String> = inputs
         .iter()
-        .map(MergeFileInput::parent_id)
+        .map(MergeFile::file_id)
         .collect::<Result<_>>()?;
     let mut parents = ParentIds::from_inputs(direct_ids)?;
-    if let Some(output_path) = output_path {
-        parents.reject_output(output_path)?;
+    if let Some((output_id, output_path)) = output {
+        parents.reject_output(output_id)?;
         reject_output_replacing_input(inputs, output_path).await?;
     }
     let schema_ref = Arc::new(schema.clone());
@@ -1057,8 +1058,8 @@ async fn load_and_merge_files<I: MergeFileInput>(
     for (input_idx, input) in inputs.iter().enumerate() {
         let file = open_vortex_file(session, input.path()).await?;
         parents.inherit(&file)?;
-        if let Some(output_path) = output_path {
-            parents.reject_output(output_path)?;
+        if let Some((output_id, _)) = output {
+            parents.reject_output(output_id)?;
         }
         let batches = read_all_batches(&file, schema).await?;
         if batches.is_empty() {
@@ -1081,9 +1082,13 @@ async fn load_and_merge_files<I: MergeFileInput>(
     Ok(built)
 }
 
-/// Rejects an output that would replace one of its inputs on disk, which [`FileInput::id`] can hide
-/// from the name check in [`ParentIds::reject_output`].
-async fn reject_output_replacing_input<I: MergeFileInput>(
+/// Symlinks followed for one input before giving up, matching the Linux limit; opening an input with
+/// a longer chain fails anyway.
+const MAX_SYMLINKS: usize = 40;
+
+/// Rejects an output that would replace one of its inputs on disk, which distinct identifiers hide
+/// from [`ParentIds::reject_output`].
+async fn reject_output_replacing_input<I: MergeFile>(
     inputs: &[I],
     output_path: &Path,
 ) -> Result<()> {
@@ -1093,15 +1098,23 @@ async fn reject_output_replacing_input<I: MergeFileInput>(
         return Ok(());
     };
     for input in inputs {
-        let path = input.path();
-        if resolve_entry(path).await.as_ref() == Some(&output)
-            || tokio::fs::canonicalize(path).await.ok().as_ref() == Some(&output)
-        {
-            return Err(Error::InvalidMerge(format!(
-                "output path `{}` would replace input `{}`",
-                output_path.display(),
-                path.display()
-            )));
+        // Replacing any link between the input path and its data changes what the input reads.
+        let mut entry = resolve_entry(input.path()).await;
+        for _ in 0..MAX_SYMLINKS {
+            let Some(path) = entry else { break };
+            if path == output {
+                return Err(Error::InvalidMerge(format!(
+                    "output path `{}` would replace input `{}`",
+                    output_path.display(),
+                    input.path().display()
+                )));
+            }
+            // `read_link` fails once `path` is not a symlink. A relative target is relative to the
+            // directory of the link, and `join` keeps an absolute one.
+            let Ok(target) = tokio::fs::read_link(&path).await else {
+                break;
+            };
+            entry = resolve_entry(&path.with_file_name("").join(target)).await;
         }
     }
     Ok(())
@@ -1119,15 +1132,12 @@ async fn resolve_entry(path: &Path) -> Option<PathBuf> {
 fn parent_name_from_path(path: &Path) -> Result<String> {
     let name = path.file_name().ok_or_else(|| {
         Error::InvalidMerge(format!(
-            "input path `{}` must include a file name",
+            "path `{}` must include a file name",
             path.display()
         ))
     })?;
     let name = name.to_str().ok_or_else(|| {
-        Error::InvalidMerge(format!(
-            "input file name `{}` is not valid UTF-8",
-            path.display()
-        ))
+        Error::InvalidMerge(format!("file name `{}` is not valid UTF-8", path.display()))
     })?;
     Ok(name.to_owned())
 }
