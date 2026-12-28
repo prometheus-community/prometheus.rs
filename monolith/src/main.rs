@@ -34,7 +34,6 @@ fn main() -> ExitCode {
         Ok(args) => args,
         Err(e) => {
             eprintln!("Error parsing command line arguments: {e}");
-            print!("{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -51,11 +50,6 @@ fn main() -> ExitCode {
         Err(FlagError::Syntax(e)) => {
             eprintln!("Error parsing command line arguments: {e}");
             return ExitCode::FAILURE;
-        }
-        Err(FlagError::Repeated(e)) => {
-            eprintln!("Error parsing command line arguments: {e}");
-            print!("{USAGE}");
-            return ExitCode::from(2);
         }
         Err(FlagError::Invalid(e)) => {
             eprintln!("{e}");

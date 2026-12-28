@@ -64,11 +64,8 @@ pub enum FlagError {
     /// exits with 1 without the usage, because kingpin fails again while
     /// printing it.
     Syntax(String),
-    /// A flag that takes one value was given twice. Go prints the usage and
-    /// exits with 2.
-    Repeated(String),
-    /// A value that is checked after kingpin, such as the external URL. Go
-    /// prints only the error and exits with 2.
+    /// A repeated flag, or an invalid value such as a bad external URL. Go exits
+    /// with 2. For a repeated flag it also prints the usage.
     Invalid(String),
 }
 
@@ -100,7 +97,6 @@ impl Flags {
         let mut route_prefix = None;
         let mut ignored = Vec::new();
         let mut help = false;
-        let mut version = false;
 
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -115,8 +111,7 @@ impl Flags {
                 continue;
             }
             if name == "--version" && inline.is_none() {
-                version = true;
-                continue;
+                return Ok(Parsed::Version);
             }
             let known = matches!(
                 name,
@@ -151,13 +146,10 @@ impl Flags {
                 }
             };
             if repeated {
-                return Err(FlagError::Repeated(format!(
+                return Err(FlagError::Invalid(format!(
                     "flag '{name}' cannot be repeated"
                 )));
             }
-        }
-        if version {
-            return Ok(Parsed::Version);
         }
         if help {
             return Ok(Parsed::Help);
@@ -296,6 +288,7 @@ mod tests {
         assert_eq!(parse(&["--help"]), Ok(Parsed::Help));
         assert_eq!(parse(&["-h"]), Ok(Parsed::Help));
         assert_eq!(parse(&["--version"]), Ok(Parsed::Version));
+        assert_eq!(parse(&["--version", "--bogus"]), Ok(Parsed::Version));
     }
 
     // Go exits with 1 for these and with 2 for a repeated flag.
@@ -313,6 +306,7 @@ mod tests {
             &["--help=1"],
             &["--help", "--bogus"],
             &["--bogus", "--help"],
+            &["--bogus", "--version"],
         ] {
             assert!(matches!(parse(args), Err(FlagError::Syntax(_))), "{args:?}");
         }
@@ -322,7 +316,7 @@ mod tests {
             &["--web.console.templates=a", "--web.console.templates=b"],
         ] {
             assert!(
-                matches!(parse(args), Err(FlagError::Repeated(_))),
+                matches!(parse(args), Err(FlagError::Invalid(_))),
                 "{args:?}"
             );
         }

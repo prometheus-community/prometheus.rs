@@ -202,11 +202,11 @@ fn unknown_flags_exit_with_1_without_usage() {
 }
 
 #[test]
-fn a_repeated_flag_exits_with_2_and_usage() {
+fn a_repeated_flag_exits_with_2() {
     let (code, stdout, stderr) = run(&["--config.file", CONFIG, LOOPBACK, "--config.file=x"]);
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("cannot be repeated"), "{stderr}");
-    assert!(stdout.starts_with("usage: prometheus-monolith"), "{stdout}");
+    assert_eq!(stdout, "");
 }
 
 #[test]
