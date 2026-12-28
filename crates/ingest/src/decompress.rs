@@ -191,9 +191,9 @@ pub fn decoded_len_hint(encoding: Compression, compressed: &[u8]) -> Option<usiz
 
 /// Sizes the header of the first data frame of a zstd body declares, skipping skippable frames.
 ///
-/// The decoder counts a frame's whole window as decompressed until the frame is finished, so a
-/// limit on decompressed bytes below the window fails even for a frame that decompresses to less.
-/// Estimating from these sizes lets a caller reserve enough at once.
+/// A declared content size lets a caller reserve enough for decompressing the frame at once. The
+/// window does not add to it: the limit on decompressed bytes counts the bytes a frame has
+/// produced, whatever its window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ZstdFrameSizes {
@@ -1047,6 +1047,19 @@ mod tests {
             0x29, 0x00, 0x00, // Last raw block of length 5: (5 << 3) | 1
         ];
         big_win_frame.extend_from_slice(b"hello");
+        // The window does not count against the limit on decompressed bytes.
+        assert_eq!(
+            Decompressor::new()
+                .decompress(
+                    Compression::Zstd,
+                    &big_win_frame,
+                    DEFAULT_MAX_BODY_BYTES,
+                    5,
+                    DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+                )
+                .unwrap(),
+            b"hello"
+        );
         assert_eq!(
             dec.decompress(
                 Compression::Zstd,

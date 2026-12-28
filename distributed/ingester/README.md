@@ -77,7 +77,7 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
      waits never holds up smaller ones.
   3. The body must arrive within 30s, or the request returns 503 and frees its memory.
   4. The request reserves what decoding is expected to use, estimated from the decompressed size
-     its Snappy header declares, or for zstd from its size and the window of its first frame, and
+     its Snappy header declares, or for zstd from its size and what its first frame declares, and
      cut down to what its tenant has left, the estimate of the decoded batch first. A zstd request reserves up front at most half of that for its decompressed bytes, plus
      up to 1MiB of expanded labels, so all of it when the tenant has 2MiB or less left. Then it
      takes a decode slot: there is one per core, but the pooled decoders, 4MiB each, take at most

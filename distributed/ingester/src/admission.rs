@@ -328,8 +328,9 @@ impl DecodeReservation {
     fn estimate_zstd(max: &DecodeLimits, body: &[u8], room: usize) -> Self {
         let labels = least_labels(max, room);
         let expanded = body.len().saturating_mul(ZSTD_EXPANSION);
-        // The decoder counts the window of a frame as decompressed until the frame finishes, so
-        // a limit below the window and the content would fail however small the content.
+        // A content size the first frame declares is what it decompresses to at least. The
+        // window is not added: the decoder checks the bytes a frame has produced against the
+        // limit, whatever its window.
         let floor = match zstd_frame_sizes(body) {
             // The decoder rejects a size over its limit before it allocates.
             Some(ZstdFrameSizes {
@@ -339,9 +340,7 @@ impl DecodeReservation {
                 let labels = apart(labels, max.max_decoded_bytes);
                 return Self::new(DecodeLimits::new(max.max_decoded_bytes, labels), 0, 0, 1);
             }
-            Some(sizes) => sizes
-                .window_bytes
-                .saturating_add(sizes.content_bytes.unwrap_or(expanded)),
+            Some(sizes) => sizes.content_bytes.unwrap_or(0),
             None => 0,
         };
         let decoded = expanded
@@ -898,9 +897,10 @@ mod tests {
     }
 
     #[test]
-    fn zstd_estimates_cover_the_window_of_the_first_frame() {
+    fn zstd_estimates_cover_the_content_size_of_the_first_frame() {
         let config = Rw2Config::default();
-        // A small body whose first frame declares an 8 MiB window and no content size.
+        // A small body whose first frame declares an 8 MiB window and no content size reserves
+        // for its size alone: a frame smaller than its window decodes within its content.
         let mut body = vec![
             0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
             0x00, // FHD: Single_Segment=0, no FCS
@@ -908,7 +908,18 @@ mod tests {
         ];
         body.resize(1000, 0);
         let estimate = DecodeReservation::estimate(&config, Compression::Zstd, &body, usize::MAX);
-        assert_eq!(estimate.limits.max_decoded_bytes, (8 << 20) + 16_000);
+        assert_eq!(estimate.limits.max_decoded_bytes, 16_000);
+
+        // A declared content size beyond the usual expansion is reserved at once.
+        let mut declared = vec![
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0xe0, // FHD: Single_Segment=1, 8-byte FCS
+        ];
+        declared.extend_from_slice(&(2u64 << 20).to_le_bytes());
+        declared.resize(1000, 0);
+        let estimate =
+            DecodeReservation::estimate(&config, Compression::Zstd, &declared, usize::MAX);
+        assert_eq!(estimate.limits.max_decoded_bytes, 2 << 20);
 
         // A declared content size over the limit is rejected at once, not widened.
         let mut over = vec![
