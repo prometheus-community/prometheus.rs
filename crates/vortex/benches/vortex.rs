@@ -33,7 +33,7 @@ use prometheus_vortex::{CompressionPreset, default_session, merge_disjoint, writ
 static ALLOC: ProcessAlloc = ProcessAlloc::new();
 
 const WINDOW_5M_SERIES: usize = 60_000;
-const WINDOW_5M_LABEL_NAMES: usize = 391;
+const WINDOW_5M_LABEL_NAMES: usize = 400;
 
 fn build_fixture(num_series: usize, samples_per_series: usize, shard_id: usize) -> PromBatch {
     let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
@@ -92,7 +92,7 @@ fn build_window_5m() -> PromBatch {
         let extra: Vec<(String, String)> = (0..4)
             .map(|k| {
                 (
-                    format!("label_{:03}", (m * 4 + k) % WINDOW_5M_LABEL_NAMES),
+                    format!("label_{:03}", (m + k) % WINDOW_5M_LABEL_NAMES),
                     format!("value-{}", (s * (k + 1)) % 37),
                 )
             })

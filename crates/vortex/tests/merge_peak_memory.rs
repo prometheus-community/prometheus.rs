@@ -39,7 +39,7 @@ const SAMPLES_PER_FILE: usize = 120;
 
 /// The merge holds the decoded inputs and the merged batch, 63 MB of samples each, plus the row
 /// blocks being compressed. On macOS it peaked at about 180 MB with 2,048-row blocks and 275 MB
-/// with one 8,192-row block. The limit has not been checked on Linux yet.
+/// with one 8,192-row block.
 const MAX_PEAK_BYTES: u64 = 235_000_000;
 
 struct TempDir(PathBuf);
