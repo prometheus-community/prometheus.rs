@@ -76,8 +76,11 @@ pub struct FileMeta {
     pub layout: String,
     /// Shredded hot label names stored in the file's `labels` Variant column (in sort-key order).
     pub hot_labels: Vec<String>,
-    /// Direct input file identifiers replaced when creating this file via merge or compaction
-    /// (analogous to Go TSDB's `BlockMetaCompaction.Parents`). Empty for freshly written files.
+    /// Identifiers of every file this file replaces: the direct inputs of the merge or compaction
+    /// that created it, then the parents of those inputs. Empty for freshly written files.
+    ///
+    /// Including earlier generations (like Go TSDB's `BlockMetaCompaction.Sources`) lets a catalog
+    /// still recognize an input whose deletion failed before a later compaction.
     pub parents: Vec<String>,
 }
 

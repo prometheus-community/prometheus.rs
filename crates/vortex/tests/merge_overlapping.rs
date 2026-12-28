@@ -14,7 +14,7 @@
 //! Tests for K-way overlapping chunk merge and timestamp deduplication.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,7 +34,7 @@ use prometheus_schema::{
     is_stale_nan, sample_struct_fields, validate_schema,
 };
 use prometheus_vortex::{
-    BufferInput, ByteBuffer, CompressionPreset, Error, FileInput, default_session,
+    BufferInput, ByteBuffer, CompressionPreset, Error, FileInput, default_session, merge_disjoint,
     merge_overlapping_batches, merge_overlapping_buffers, merge_overlapping_files,
     merge_overlapping_files_to_bytes, open_vortex_buffer, open_vortex_file, read_all_batches,
     read_file_meta, read_file_meta_from_buffer, read_file_meta_from_path, write_vortex_bytes,
@@ -1773,11 +1773,11 @@ fn merge_overlapping_batches_validation_schema_layout_and_slices() {
 }
 
 #[tokio::test]
-async fn merge_overlapping_files_records_direct_parents_only() {
+async fn merges_record_direct_and_inherited_parents() {
     let session = default_session();
     let cfg = SchemaConfig::default();
     let schema = (*hot_variant_schema(&cfg)).clone();
-    let dir = TempDir::new("direct_parents");
+    let dir = TempDir::new("inherited_parents");
 
     let l0_a_path = dir.path().join("01J_l0_a.vortex");
     let l0_b_path = dir.path().join("01J_l0_b.vortex");
@@ -1817,7 +1817,8 @@ async fn merge_overlapping_files_records_direct_parents_only() {
         l1_meta
     );
 
-    // L2 merge replaces L1_ab and L0_c; `parents` must list only direct inputs, not L0_a/L0_b.
+    // L2 merge replaces L1_ab and L0_c. It must still list L0_a and L0_b: if deleting them failed,
+    // no other file identifies them as replaced once L1_ab is gone.
     let l2_all_path = dir.path().join("01J_l2_all.vortex");
     let l2_meta = merge_overlapping_files(
         &session,
@@ -1829,7 +1830,13 @@ async fn merge_overlapping_files_records_direct_parents_only() {
     )
     .await
     .unwrap();
-    assert_eq!(l2_meta.parents, vec!["01J_l1_ab.vortex", "01J_l0_c.vortex"]);
+    let expected_parents = vec![
+        "01J_l1_ab.vortex",
+        "01J_l0_c.vortex",
+        "01J_l0_a.vortex",
+        "01J_l0_b.vortex",
+    ];
+    assert_eq!(l2_meta.parents, expected_parents);
     assert_eq!(l2_meta.row_count, 3);
     assert_eq!(l2_meta.sample_count, 3);
     assert_eq!(l2_meta.min_ts, 1_000);
@@ -1842,4 +1849,115 @@ async fn merge_overlapping_files_records_direct_parents_only() {
             .unwrap(),
         l2_meta
     );
+
+    // Buffer merges inherit the same way.
+    let input = |id: &str, path: &Path| {
+        BufferInput::new(
+            id,
+            ByteBuffer::copy_from(std::fs::read(path).unwrap()),
+            l0_a.batch.schema(),
+        )
+    };
+    let inputs = [
+        input("01J_l1_ab.vortex", &l1_ab_path),
+        input("01J_l0_c.vortex", &l0_c_path),
+    ];
+    let (_, buffers_meta) =
+        merge_overlapping_buffers(&session, &inputs, None, CompressionPreset::Compact)
+            .await
+            .unwrap();
+    assert_eq!(buffers_meta.parents, expected_parents);
+    let (disjoint, _) = merge_disjoint(&session, &inputs, CompressionPreset::Compact)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_file_meta_from_buffer(&session, disjoint)
+            .unwrap()
+            .parents,
+        expected_parents
+    );
+
+    // An input that is also an ancestor of another input is listed once.
+    let (_, retried_meta) = merge_overlapping_files_to_bytes(
+        &session,
+        &[&l1_ab_path, &l0_a_path],
+        &schema,
+        None,
+        CompressionPreset::Compact,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        retried_meta.parents,
+        vec!["01J_l1_ab.vortex", "01J_l0_a.vortex", "01J_l0_b.vortex"]
+    );
+}
+
+#[tokio::test]
+async fn merge_overlapping_files_rejects_output_that_is_a_parent() {
+    let session = default_session();
+    let cfg = SchemaConfig::default();
+    let schema = (*hot_variant_schema(&cfg)).clone();
+    let dir = TempDir::new("output_is_parent");
+    let other_dir = dir.path().join("other");
+    std::fs::create_dir(&other_dir).unwrap();
+    let preset = CompressionPreset::Compact;
+
+    let a = dir.path().join("a.vortex");
+    let b = dir.path().join("b.vortex");
+    let l1 = dir.path().join("l1.vortex");
+    for (path, job, ts) in [(&a, "a", 1_000), (&b, "b", 2_000)] {
+        let batch = build_batch(&cfg, &[("up", &[("job", job)], &[(ts, 1.0)])]);
+        write_vortex_file(&session, path, &batch, preset)
+            .await
+            .unwrap();
+    }
+    let before = std::fs::read(&a).unwrap();
+
+    // Same name as a direct input, in the same or another directory.
+    for output in [a.clone(), other_dir.join("a.vortex")] {
+        assert_invalid_merge(
+            merge_overlapping_files(&session, &[&a, &b], &schema, &output, None, preset).await,
+            "output file name `a.vortex` matches one of its parents",
+        );
+    }
+
+    // Explicit identifiers hide the name, but the output would still replace the input.
+    let named = [FileInput::new("id-a", &a), FileInput::new("id-b", &b)];
+    assert_invalid_merge(
+        merge_overlapping_files(
+            &session,
+            &named,
+            &schema,
+            other_dir.join("../a.vortex"),
+            None,
+            preset,
+        )
+        .await,
+        "would replace input",
+    );
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.vortex");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let named = [FileInput::new("id-a", &link), FileInput::new("id-b", &b)];
+        for output in [&a, &link] {
+            assert_invalid_merge(
+                merge_overlapping_files(&session, &named, &schema, output, None, preset).await,
+                "would replace input",
+            );
+        }
+    }
+
+    // Same name as an inherited parent.
+    merge_overlapping_files(&session, &[&a, &b], &schema, &l1, None, preset)
+        .await
+        .unwrap();
+    assert_invalid_merge(
+        merge_overlapping_files(&session, &[&l1], &schema, &a, None, preset).await,
+        "output file name `a.vortex` matches one of its parents",
+    );
+
+    assert_eq!(std::fs::read(&a).unwrap(), before);
+    assert!(!other_dir.join("a.vortex").exists());
 }

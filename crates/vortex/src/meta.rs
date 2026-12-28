@@ -24,6 +24,9 @@ use prometheus_schema::{
     META_SCHEMA_VERSION, SCHEMA_VERSION, validate_schema,
 };
 use serde::{Deserialize, Serialize};
+use vortex::array::dtype::FieldPath;
+use vortex::array::scalar::{PValue, ScalarValue};
+use vortex::array::stats::{Precision, Stat};
 use vortex::buffer::ByteBuffer;
 use vortex::file::VortexFile;
 
@@ -44,19 +47,18 @@ struct FooterColumnBounds {
     max: String,
 }
 
+/// [`FileMeta`] fields that the rest of the Vortex footer cannot provide.
+///
+/// `row_count` comes from the Vortex footer, `min_ts` / `max_ts` from its exact file statistics, and
+/// `schema_version` / `layout` / `hot_labels` from their own metadata segments. `hot_label_bounds`
+/// stays here because Vortex records no file statistics for the Variant `labels` column.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FooterFileMeta {
     version: u32,
-    min_ts: i64,
-    max_ts: i64,
-    row_count: u64,
     sample_count: u64,
     metric_names: Vec<String>,
     hot_label_bounds: BTreeMap<String, FooterColumnBounds>,
-    schema_version: String,
-    layout: String,
-    hot_labels: Vec<String>,
     parents: Vec<String>,
 }
 
@@ -82,6 +84,13 @@ pub(crate) fn validate_file_meta_invariants(meta: &FileMeta) -> Result<()> {
             ))
             .into());
         }
+        // `prom.hot_labels` is comma-separated, so such a name would read back as several labels.
+        if label.contains(',') {
+            return Err(SchemaError::InvalidSchema(format!(
+                "hot label `{label}` must not contain a comma"
+            ))
+            .into());
+        }
         if !seen_hot.insert(label.as_str()) {
             return Err(SchemaError::InvalidSchema(format!(
                 "FileMeta contains duplicate hot label `{label}`"
@@ -90,21 +99,7 @@ pub(crate) fn validate_file_meta_invariants(meta: &FileMeta) -> Result<()> {
         }
     }
 
-    let mut seen_parents = HashSet::with_capacity(meta.parents.len());
-    for parent in &meta.parents {
-        if parent.is_empty() {
-            return Err(SchemaError::InvalidSchema(
-                "FileMeta `parents` entries must not be empty".to_owned(),
-            )
-            .into());
-        }
-        if !seen_parents.insert(parent.as_str()) {
-            return Err(SchemaError::InvalidSchema(format!(
-                "FileMeta `parents` contains duplicate entry `{parent}`"
-            ))
-            .into());
-        }
-    }
+    validate_parents(&meta.parents)?;
 
     if meta.row_count == 0 {
         if meta.sample_count != 0
@@ -175,9 +170,28 @@ pub(crate) fn validate_file_meta_invariants(meta: &FileMeta) -> Result<()> {
     Ok(())
 }
 
+fn validate_parents(parents: &[String]) -> Result<()> {
+    let mut seen_parents = HashSet::with_capacity(parents.len());
+    for parent in parents {
+        if parent.is_empty() {
+            return Err(SchemaError::InvalidSchema(
+                "FileMeta `parents` entries must not be empty".to_owned(),
+            )
+            .into());
+        }
+        if !seen_parents.insert(parent.as_str()) {
+            return Err(SchemaError::InvalidSchema(format!(
+                "FileMeta `parents` contains duplicate entry `{parent}`"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Validates `meta` against every batch-derived field of `batch` (including `min_ts`, `max_ts`,
 /// `row_count`, `sample_count`, `metric_names`, `hot_label_bounds`, `schema_version`, `layout`,
-/// and `hot_labels`), then encodes it as a JSON footer segment omitting `size_bytes`.
+/// and `hot_labels`), then encodes the fields stored in the [`META_FILE_META`] footer segment.
 pub(crate) fn encode_file_meta(meta: &FileMeta, batch: &RecordBatch) -> Result<ByteBuffer> {
     validate_file_meta_invariants(meta)?;
     let derived = file_meta_from_batch(batch)?;
@@ -185,16 +199,13 @@ pub(crate) fn encode_file_meta(meta: &FileMeta, batch: &RecordBatch) -> Result<B
     encode_validated_file_meta(meta)
 }
 
-/// Validates structural invariants of `meta` (already freshly derived from a batch) and encodes it
-/// as a JSON footer segment omitting `size_bytes`.
+/// Validates structural invariants of `meta` (already freshly derived from a batch) and encodes the
+/// fields stored in the [`META_FILE_META`] footer segment.
 pub(crate) fn encode_validated_file_meta(meta: &FileMeta) -> Result<ByteBuffer> {
     validate_file_meta_invariants(meta)?;
 
     let dto = FooterFileMeta {
         version: FILE_META_FORMAT_VERSION,
-        min_ts: meta.min_ts,
-        max_ts: meta.max_ts,
-        row_count: meta.row_count,
         sample_count: meta.sample_count,
         metric_names: meta.metric_names.clone(),
         hot_label_bounds: meta
@@ -210,9 +221,6 @@ pub(crate) fn encode_validated_file_meta(meta: &FileMeta) -> Result<ByteBuffer> 
                 )
             })
             .collect(),
-        schema_version: meta.schema_version.clone(),
-        layout: meta.layout.clone(),
-        hot_labels: meta.hot_labels.clone(),
         parents: meta.parents.clone(),
     };
 
@@ -280,50 +288,32 @@ fn check_matches_derived(meta: &FileMeta, derived: &FileMeta) -> Result<()> {
     Ok(())
 }
 
-/// Decodes and validates [`FileMeta`] from the [`META_FILE_META`] footer segment of `file` without
-/// scanning data blocks, setting `size_bytes` from the caller-provided file length.
+/// Reads and validates [`FileMeta`] from the footer of `file` without scanning data blocks, setting
+/// `size_bytes` from the caller-provided file length.
 pub(crate) fn decode_file_meta(file: &VortexFile, size_bytes: u64) -> Result<FileMeta> {
-    let raw = file.metadata_segment(META_FILE_META).ok_or_else(|| {
-        SchemaError::InvalidSchema(format!(
-            "vortex file missing required `{META_FILE_META}` footer metadata"
-        ))
-    })?;
+    let dto = decode_footer_payload(file)?.ok_or_else(|| missing_segment(META_FILE_META))?;
 
-    // Check format version before strict `deny_unknown_fields` deserialization so future format
-    // versions report a clear unsupported-version error even if they add or remove fields.
-    let header: FooterFileMetaVersion = serde_json::from_slice(raw.as_slice()).map_err(|err| {
-        SchemaError::InvalidSchema(format!("invalid `{META_FILE_META}` footer metadata: {err}"))
-    })?;
-    if header.version != FILE_META_FORMAT_VERSION {
-        return Err(SchemaError::InvalidSchema(format!(
-            "unsupported `{META_FILE_META}` format version {}, expected {FILE_META_FORMAT_VERSION}",
-            header.version
-        ))
-        .into());
-    }
-
-    let dto: FooterFileMeta = serde_json::from_slice(raw.as_slice()).map_err(|err| {
-        SchemaError::InvalidSchema(format!("invalid `{META_FILE_META}` footer metadata: {err}"))
-    })?;
-
-    if dto.row_count != file.row_count() {
-        return Err(SchemaError::InvalidSchema(format!(
-            "`{META_FILE_META}` row_count ({}) does not match vortex footer row_count ({})",
-            dto.row_count,
-            file.row_count()
-        ))
-        .into());
-    }
-
-    check_sibling_segment(file, META_SCHEMA_VERSION, &dto.schema_version)?;
-    check_sibling_segment(file, META_LAYOUT, &dto.layout)?;
-    let hot_labels_csv = dto.hot_labels.join(",");
-    check_sibling_segment(file, META_HOT_LABELS, &hot_labels_csv)?;
+    let row_count = file.row_count();
+    // Vortex records no min/max for a file without rows; `FileMeta` uses 0 for both.
+    let (min_ts, max_ts) = if row_count == 0 {
+        (0, 0)
+    } else {
+        (
+            exact_ts_stat(file, COL_MIN_TS, Stat::Min)?,
+            exact_ts_stat(file, COL_MAX_TS, Stat::Max)?,
+        )
+    };
+    let hot_labels_csv = text_segment(file, META_HOT_LABELS)?;
+    let hot_labels = if hot_labels_csv.is_empty() {
+        Vec::new()
+    } else {
+        hot_labels_csv.split(',').map(str::to_owned).collect()
+    };
 
     let meta = FileMeta {
-        min_ts: dto.min_ts,
-        max_ts: dto.max_ts,
-        row_count: dto.row_count,
+        min_ts,
+        max_ts,
+        row_count,
         sample_count: dto.sample_count,
         size_bytes,
         metric_names: dto.metric_names,
@@ -340,9 +330,9 @@ pub(crate) fn decode_file_meta(file: &VortexFile, size_bytes: u64) -> Result<Fil
                 )
             })
             .collect(),
-        schema_version: dto.schema_version,
-        layout: dto.layout,
-        hot_labels: dto.hot_labels,
+        schema_version: text_segment(file, META_SCHEMA_VERSION)?.to_owned(),
+        layout: text_segment(file, META_LAYOUT)?.to_owned(),
+        hot_labels,
         parents: dto.parents,
     };
 
@@ -350,19 +340,72 @@ pub(crate) fn decode_file_meta(file: &VortexFile, size_bytes: u64) -> Result<Fil
     Ok(meta)
 }
 
-fn check_sibling_segment(file: &VortexFile, key: &str, expected: &str) -> Result<()> {
-    if let Some(raw) = file.metadata_segment(key) {
-        let actual = std::str::from_utf8(raw.as_slice()).map_err(|err| {
-            SchemaError::InvalidSchema(format!("vortex metadata `{key}` is not valid UTF-8: {err}"))
-        })?;
-        if actual != expected {
-            return Err(SchemaError::InvalidSchema(format!(
-                "`{META_FILE_META}` disagrees with footer `{key}` (`{expected}` vs `{actual}`)"
-            ))
-            .into());
-        }
+/// Reads the `parents` recorded in the footer of a merge input.
+///
+/// Returns an empty list when `file` has no [`META_FILE_META`] segment: such a file recorded no
+/// lineage to inherit.
+pub(crate) fn decode_parents(file: &VortexFile) -> Result<Vec<String>> {
+    let Some(dto) = decode_footer_payload(file)? else {
+        return Ok(Vec::new());
+    };
+    validate_parents(&dto.parents)?;
+    Ok(dto.parents)
+}
+
+fn decode_footer_payload(file: &VortexFile) -> Result<Option<FooterFileMeta>> {
+    let Some(raw) = file.metadata_segment(META_FILE_META) else {
+        return Ok(None);
+    };
+
+    // Check format version before strict `deny_unknown_fields` deserialization so future format
+    // versions report a clear unsupported-version error even if they add or remove fields.
+    let header: FooterFileMetaVersion = serde_json::from_slice(raw.as_slice()).map_err(|err| {
+        SchemaError::InvalidSchema(format!("invalid `{META_FILE_META}` footer metadata: {err}"))
+    })?;
+    if header.version != FILE_META_FORMAT_VERSION {
+        return Err(SchemaError::InvalidSchema(format!(
+            "unsupported `{META_FILE_META}` format version {}, expected {FILE_META_FORMAT_VERSION}",
+            header.version
+        ))
+        .into());
     }
-    Ok(())
+
+    let dto = serde_json::from_slice(raw.as_slice()).map_err(|err| {
+        SchemaError::InvalidSchema(format!("invalid `{META_FILE_META}` footer metadata: {err}"))
+    })?;
+    Ok(Some(dto))
+}
+
+fn missing_segment(key: &str) -> SchemaError {
+    SchemaError::InvalidSchema(format!(
+        "vortex file missing required `{key}` footer metadata"
+    ))
+}
+
+fn text_segment<'a>(file: &'a VortexFile, key: &str) -> Result<&'a str> {
+    let raw = file
+        .metadata_segment(key)
+        .ok_or_else(|| missing_segment(key))?;
+    let text = std::str::from_utf8(raw.as_slice()).map_err(|err| {
+        SchemaError::InvalidSchema(format!("vortex metadata `{key}` is not valid UTF-8: {err}"))
+    })?;
+    Ok(text)
+}
+
+/// Returns the file-level `stat` of a millisecond timestamp column, rejecting missing or inexact
+/// values because catalogs prune on them.
+fn exact_ts_stat(file: &VortexFile, column: &str, stat: Stat) -> Result<i64> {
+    let value = file
+        .file_stats()
+        .and_then(|stats| stats.get_by_path(&FieldPath::from_name(column)))
+        .map(|(aggregates, _)| aggregates.to_stats_set().get(stat));
+    match value {
+        Some(Precision::Exact(ScalarValue::Primitive(PValue::I64(ts)))) => Ok(ts),
+        _ => Err(SchemaError::InvalidSchema(format!(
+            "vortex footer has no exact {stat} statistic for `{column}`"
+        ))
+        .into()),
+    }
 }
 
 /// Derives [`FileMeta`] directly from a validated `chunk_hot_variant_v1` [`RecordBatch`] (used by
@@ -871,121 +914,154 @@ mod tests {
         );
     }
 
+    /// Asserts that decoding fails with an `InvalidSchema` error mentioning `expected`, so a case
+    /// cannot pass because of an unrelated footer problem.
+    #[track_caller]
+    fn assert_decode_error(file: &VortexFile, expected: &str) {
+        let err = decode_file_meta(file, 100).unwrap_err();
+        assert!(
+            matches!(err, Error::Schema(SchemaError::InvalidSchema(ref m)) if m.contains(expected)),
+            "expected error containing `{expected}`, got {err:?}"
+        );
+    }
+
+    fn valid_segments(file_meta: &[u8]) -> [(&str, &[u8]); 4] {
+        [
+            (META_FILE_META, file_meta),
+            (META_SCHEMA_VERSION, SCHEMA_VERSION.as_bytes()),
+            (META_LAYOUT, LAYOUT_CHUNK_HOT_VARIANT_V1.as_bytes()),
+            (META_HOT_LABELS, b"cluster,job"),
+        ]
+    }
+
+    #[test]
+    fn footer_payload_stores_only_fields_vortex_lacks() {
+        let built = sample_built();
+        let json = encode_file_meta(&built.meta, &built.batch).unwrap();
+        assert_eq!(
+            std::str::from_utf8(json.as_slice()).unwrap(),
+            concat!(
+                r#"{"version":1,"sample_count":2,"metric_names":["up"],"#,
+                r#""hot_label_bounds":{"cluster":{"min":"eu","max":"eu"},"#,
+                r#""job":{"min":"api","max":"api"}},"parents":[]}"#
+            )
+        );
+    }
+
+    #[test]
+    fn encode_rejects_hot_label_with_comma() {
+        let mut b = ChunkBatchBuilder::new(SchemaConfig::new(["a,b"]).unwrap());
+        b.push_series("up", [("a,b", "x")], [Sample::new(1_000, 1.0)])
+            .unwrap();
+        let built = b.finish().unwrap();
+        let err = encode_file_meta(&built.meta, &built.batch).unwrap_err();
+        assert!(
+            matches!(err, Error::Schema(SchemaError::InvalidSchema(ref m)) if m.contains("comma")),
+            "got {err:?}"
+        );
+    }
+
     #[tokio::test]
     async fn decode_rejects_missing_corrupt_or_inconsistent_footer_metadata() {
         let built = sample_built();
         let valid_json = encode_file_meta(&built.meta, &built.batch).unwrap();
         let valid_str = std::str::from_utf8(valid_json.as_slice()).unwrap();
 
-        // 1. Missing prom.file_meta segment.
-        let file = write_raw_with_segments(&built.batch, &[]).await;
-        assert!(matches!(
-            decode_file_meta(&file, 100),
-            Err(Error::Schema(_))
-        ));
-
-        // 2. Malformed JSON.
-        let file = write_raw_with_segments(&built.batch, &[(META_FILE_META, b"{not json")]).await;
-        assert!(matches!(
-            decode_file_meta(&file, 100),
-            Err(Error::Schema(_))
-        ));
-
-        // 3. Unsupported format version (including a future payload with different fields)
-        //    must report unsupported version rather than unknown/missing field.
-        let future_v2 = br#"{"version":2,"future_field":true}"#;
-        let file = write_raw_with_segments(&built.batch, &[(META_FILE_META, future_v2)]).await;
-        let err = decode_file_meta(&file, 100).unwrap_err();
-        assert!(
-            matches!(err, Error::Schema(SchemaError::InvalidSchema(ref m)) if m.contains("unsupported") && m.contains("version 2")),
-            "expected unsupported format version 2 error, got {err:?}"
-        );
-
-        // 4. Unknown field (`deny_unknown_fields`).
-        let unknown = valid_str.replacen("\"version\":1", "\"version\":1,\"extra\":true", 1);
+        // Baseline: the hand-assembled segments decode to the batch's metadata.
         let file =
-            write_raw_with_segments(&built.batch, &[(META_FILE_META, unknown.as_bytes())]).await;
-        assert!(matches!(
-            decode_file_meta(&file, 100),
-            Err(Error::Schema(_))
-        ));
+            write_raw_with_segments(&built.batch, &valid_segments(valid_json.as_slice())).await;
+        let mut expected = built.meta.clone();
+        expected.size_bytes = 100;
+        assert_eq!(decode_file_meta(&file, 100).unwrap(), expected);
 
-        // 5. Missing required `parents` field.
-        let no_parents = valid_str.replacen(",\"parents\":[]", "", 1);
-        let file =
-            write_raw_with_segments(&built.batch, &[(META_FILE_META, no_parents.as_bytes())]).await;
-        assert!(matches!(
-            decode_file_meta(&file, 100),
-            Err(Error::Schema(_))
-        ));
-
-        // 5b. Duplicate `parents` entries rejected on decode.
-        let dup_parents = valid_str.replacen(
-            "\"parents\":[]",
-            "\"parents\":[\"a.vortex\",\"a.vortex\"]",
-            1,
-        );
-        let file =
-            write_raw_with_segments(&built.batch, &[(META_FILE_META, dup_parents.as_bytes())])
-                .await;
-        assert!(matches!(
-            decode_file_meta(&file, 100),
-            Err(Error::Schema(_))
-        ));
-
-        // 6. row_count disagrees with Vortex footer row_count.
-        let bad_rows = valid_str.replacen("\"row_count\":1", "\"row_count\":2", 1);
-        let file =
-            write_raw_with_segments(&built.batch, &[(META_FILE_META, bad_rows.as_bytes())]).await;
-        assert!(matches!(
-            decode_file_meta(&file, 100),
-            Err(Error::Schema(_))
-        ));
-
-        // 7. Sibling segment disagreement (hot_labels, schema_version, layout).
-        for (key, bad_val) in [
-            (META_SCHEMA_VERSION, "99"),
-            (META_LAYOUT, "wrong_layout"),
-            (META_HOT_LABELS, "job,cluster"),
+        // 1. Each segment is required.
+        for missing in [
+            META_FILE_META,
+            META_SCHEMA_VERSION,
+            META_LAYOUT,
+            META_HOT_LABELS,
         ] {
-            let file = write_raw_with_segments(
-                &built.batch,
-                &[
-                    (META_FILE_META, valid_json.as_slice()),
-                    (key, bad_val.as_bytes()),
-                ],
-            )
-            .await;
-            assert!(
-                matches!(decode_file_meta(&file, 100), Err(Error::Schema(_))),
-                "expected Schema error for mismatched sibling segment {key}"
-            );
+            let segments: Vec<_> = valid_segments(valid_json.as_slice())
+                .into_iter()
+                .filter(|(key, _)| *key != missing)
+                .collect();
+            let file = write_raw_with_segments(&built.batch, &segments).await;
+            assert_decode_error(&file, &format!("missing required `{missing}`"));
         }
 
-        // 8. 0-row file with non-zero metadata fields rejected.
-        let empty = ChunkBatchBuilder::new(SchemaConfig::default())
+        // 2. Invalid payloads. A future version reports the version, not its unknown fields.
+        for (payload, expected) in [
+            ("{not json".to_owned(), "invalid `prom.file_meta`"),
+            (
+                r#"{"version":2,"future_field":true}"#.to_owned(),
+                "unsupported `prom.file_meta` format version 2",
+            ),
+            (
+                valid_str.replacen("\"version\":1", "\"version\":1,\"extra\":true", 1),
+                "unknown field `extra`",
+            ),
+            (
+                valid_str.replacen(",\"parents\":[]", "", 1),
+                "missing field `parents`",
+            ),
+            (
+                valid_str.replacen("\"parents\":[]", "\"parents\":[\"a\",\"a\"]", 1),
+                "duplicate entry `a`",
+            ),
+            (
+                valid_str.replacen("\"sample_count\":2", "\"sample_count\":0", 1),
+                "smaller than `row_count`",
+            ),
+        ] {
+            let file =
+                write_raw_with_segments(&built.batch, &valid_segments(payload.as_bytes())).await;
+            assert_decode_error(&file, expected);
+        }
+
+        // 3. Invalid sibling segments.
+        for (key, bad, expected) in [
+            (META_LAYOUT, b"\xff".as_slice(), "not valid UTF-8"),
+            (META_HOT_LABELS, b"cluster", "not in `hot_labels`"),
+            (META_HOT_LABELS, b"cluster,job,", "invalid hot label"),
+        ] {
+            let mut segments = valid_segments(valid_json.as_slice());
+            for segment in &mut segments {
+                if segment.0 == key {
+                    segment.1 = bad;
+                }
+            }
+            let file = write_raw_with_segments(&built.batch, &segments).await;
+            assert_decode_error(&file, expected);
+        }
+
+        // 4. 0-row file with a non-empty payload.
+        let empty = ChunkBatchBuilder::new(SchemaConfig::new(["cluster", "job"]).unwrap())
             .finish()
             .unwrap();
-        let empty_json = encode_file_meta(&empty.meta, &empty.batch).unwrap();
-        let bad_empty = std::str::from_utf8(empty_json.as_slice())
-            .unwrap()
-            .replacen("\"min_ts\":0", "\"min_ts\":10", 1);
         let file =
-            write_raw_with_segments(&empty.batch, &[(META_FILE_META, bad_empty.as_bytes())]).await;
-        assert!(matches!(
-            decode_file_meta(&file, 100),
-            Err(Error::Schema(_))
-        ));
+            write_raw_with_segments(&empty.batch, &valid_segments(valid_json.as_slice())).await;
+        assert_decode_error(&file, "0-row FileMeta");
 
-        // 9. File opened without `include_metadata()` returns `Error::Schema`.
+        // 5. Rows without file statistics must not decode to a made-up time range.
         let session = default_session();
+        let arr = session
+            .arrow()
+            .from_arrow_record_batch(built.batch.clone(), built.batch.schema().as_ref())
+            .unwrap();
+        let mut opts = session.write_options().with_file_statistics(Vec::new());
+        for (key, value) in valid_segments(valid_json.as_slice()) {
+            opts = opts.with_metadata_segment(key, ByteBuffer::copy_from(value));
+        }
+        let mut buf = ByteBufferMut::empty();
+        opts.write(&mut buf, arr.to_array_stream()).await.unwrap();
+        let file = open_vortex_buffer(&session, buf.freeze()).unwrap();
+        assert_decode_error(&file, "no exact min statistic for `min_ts`");
+
+        // 6. File opened without `include_metadata()`.
         let (bytes, _) = write_vortex_bytes(&session, &built, CompressionPreset::Compact)
             .await
             .unwrap();
-        let no_meta_file = session.open_options().open_buffer(bytes.clone()).unwrap();
-        assert!(matches!(
-            decode_file_meta(&no_meta_file, bytes.len() as u64),
-            Err(Error::Schema(_))
-        ));
+        let file = session.open_options().open_buffer(bytes).unwrap();
+        assert_decode_error(&file, "missing required `prom.file_meta`");
     }
 }

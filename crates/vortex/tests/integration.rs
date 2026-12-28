@@ -1024,7 +1024,11 @@ async fn file_meta_footer_round_trip_write_merge_and_zero_row() {
         assert_eq!(disjoint_meta.hot_label_bounds["job"].max, "zeta");
         assert_eq!(
             disjoint_meta.parents,
-            vec!["shard_a.vortex", "shard_b.vortex"]
+            vec![
+                "shard_a.vortex",
+                "shard_b.vortex",
+                "01J00000000000000000000001.vortex"
+            ]
         );
 
         // 4. 0-row files with default hot_labels and empty hot_labels round-trip cleanly.

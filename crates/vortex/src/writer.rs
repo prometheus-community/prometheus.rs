@@ -32,7 +32,7 @@ use vortex::file::{VortexWriteOptions, WriteOptionsSessionExt, WriteStrategyBuil
 use vortex::session::VortexSession;
 use vortex_compressor::scheme::SchemeExt;
 
-use crate::merge::{BufferInput, collect_unique_parent_ids};
+use crate::merge::{BufferInput, ParentIds};
 use crate::meta::{encode_file_meta, encode_validated_file_meta, file_meta_from_batch};
 use crate::{
     CompressionPreset, Error, Result, open_vortex_buffer, read_all_batches,
@@ -272,7 +272,10 @@ async fn create_temp_sibling(path: &Path) -> std::io::Result<(std::fs::File, Tem
 
 /// Concatenates multiple named `.vortex` buffers sharing the exact same fixed `hot_variant` Arrow
 /// schema into one combined `.vortex` buffer without schema unification or Variant re-shredding,
-/// recording each shard's [`BufferInput::id`] in [`FileMeta::parents`].
+/// recording each shard's [`BufferInput::id`] and own parents in [`FileMeta::parents`].
+///
+/// Do not store the output under one of those identifiers: a catalog that deletes parents would
+/// delete the output.
 ///
 /// This function does not sort-merge or deduplicate rows; callers must pass `shards` in
 /// non-overlapping canonical sort-key order `(__name__ ASC, [hot_labels ASC], series_id ASC,
@@ -289,7 +292,7 @@ pub async fn merge_disjoint(
         ));
     }
 
-    let parents = collect_unique_parent_ids(shards.iter().map(|s| s.id.as_str()))?;
+    let mut parents = ParentIds::from_inputs(shards.iter().map(|s| s.id.clone()))?;
     let target_schema = &shards[0].schema;
     let target_hot = validate_schema(target_schema.as_ref())?;
 
@@ -305,13 +308,14 @@ pub async fn merge_disjoint(
             )?;
         }
         let file = open_vortex_buffer(session, shard.bytes.clone())?;
+        parents.inherit(&file)?;
         all_batches.extend(read_all_batches(&file, shard.schema.as_ref()).await?);
     }
 
     let merged = arrow_select::concat::concat_batches(target_schema, &all_batches)?;
     let num_rows = merged.num_rows();
     let mut meta = file_meta_from_batch(&merged)?;
-    meta.parents = parents;
+    meta.parents = parents.into_vec();
     let file_meta_bytes = encode_validated_file_meta(&meta)?;
     let out =
         write_batch_bytes_with_encoded_meta(session, &merged, file_meta_bytes, preset).await?;

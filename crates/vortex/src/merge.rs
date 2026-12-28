@@ -34,8 +34,10 @@ use prometheus_schema::{
     PromBatch, SCHEMA_VERSION, Sample, sample_struct_fields, validate_schema,
 };
 use vortex::buffer::ByteBuffer;
+use vortex::file::VortexFile;
 use vortex::session::VortexSession;
 
+use crate::meta::decode_parents;
 use crate::{
     CompressionPreset, Error, Result, open_vortex_buffer, open_vortex_file, read_all_batches,
     validate_matching_schema, write_vortex_bytes, write_vortex_file,
@@ -814,31 +816,73 @@ impl MergeFileInput for &Path {
     }
 }
 
-/// Validates that all parent identifiers are non-empty and unique, returning them in input order.
-pub(crate) fn collect_unique_parent_ids<'a>(
-    ids: impl IntoIterator<Item = &'a str>,
-) -> Result<Vec<String>> {
-    let mut parents = Vec::new();
-    let mut seen = HashSet::new();
-    for id in ids {
-        if id.is_empty() {
-            return Err(Error::InvalidMerge(
-                "parent identifier must not be empty".to_owned(),
-            ));
+/// Collects the [`FileMeta::parents`] of a merge output: every direct input, followed by the
+/// parents each input inherited from earlier merges.
+pub(crate) struct ParentIds {
+    ids: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl ParentIds {
+    /// Starts from the direct input identifiers, which must be non-empty and unique.
+    pub(crate) fn from_inputs(ids: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut parents = Self {
+            ids: Vec::new(),
+            seen: HashSet::new(),
+        };
+        for id in ids {
+            if id.is_empty() {
+                return Err(Error::InvalidMerge(
+                    "parent identifier must not be empty".to_owned(),
+                ));
+            }
+            if !parents.insert(&id) {
+                return Err(Error::InvalidMerge(format!(
+                    "duplicate parent identifier `{id}`; pass distinct input identifiers"
+                )));
+            }
         }
-        if !seen.insert(id) {
-            return Err(Error::InvalidMerge(format!(
-                "duplicate parent identifier `{id}`; pass distinct input identifiers"
-            )));
-        }
-        parents.push(id.to_owned());
+        Ok(parents)
     }
-    Ok(parents)
+
+    /// Adds the parents recorded in the footer of `input`. Inputs may share ancestors, for example
+    /// when an earlier merge was retried, so known identifiers are skipped.
+    pub(crate) fn inherit(&mut self, input: &VortexFile) -> Result<()> {
+        for id in decode_parents(input)? {
+            self.insert(&id);
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, id: &str) -> bool {
+        let is_new = self.seen.insert(id.to_owned());
+        if is_new {
+            self.ids.push(id.to_owned());
+        }
+        is_new
+    }
+
+    /// Rejects an output that would list itself as a parent.
+    fn reject_output(&self, output_path: &Path) -> Result<()> {
+        match output_path.file_name().and_then(|name| name.to_str()) {
+            Some(name) if self.seen.contains(name) => Err(Error::InvalidMerge(format!(
+                "output file name `{name}` matches one of its parents"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<String> {
+        self.ids
+    }
 }
 
 /// Merges overlapping named `.vortex` buffers into one canonically sorted `.vortex` buffer and
 /// finalized [`FileMeta`] (with `size_bytes` and `parents` populated and written into the output
 /// file footer).
+///
+/// Do not store the output under an identifier listed in its [`FileMeta::parents`]: a catalog that
+/// deletes parents would delete the output.
 ///
 /// Later buffers in `buffers` win when two inputs contain the same
 /// `(__name__, [hot_labels], series_id, timestamp_ms)`. Schema, sort-order, residual-label
@@ -864,7 +908,7 @@ pub async fn merge_overlapping_buffers(
         ));
     }
     validate_max_samples(max_samples_per_chunk)?;
-    let parents = collect_unique_parent_ids(buffers.iter().map(|b| b.id.as_str()))?;
+    let mut parents = ParentIds::from_inputs(buffers.iter().map(|b| b.id.clone()))?;
     let target_schema = &buffers[0].schema;
     let target_hot = validate_schema(target_schema.as_ref())?;
     validate_merge_schema_fields(target_schema.as_ref())?;
@@ -882,6 +926,7 @@ pub async fn merge_overlapping_buffers(
     let mut input_ids = Vec::with_capacity(buffers.len());
     for (input_idx, input) in buffers.iter().enumerate() {
         let file = open_vortex_buffer(session, input.bytes.clone())?;
+        parents.inherit(&file)?;
         let batches = read_all_batches(&file, input.schema.as_ref()).await?;
         if batches.is_empty() {
             all_batches.push(RecordBatch::new_empty(Arc::clone(&input.schema)));
@@ -899,13 +944,16 @@ pub async fn merge_overlapping_buffers(
         Some(&input_ids),
         max_samples_per_chunk,
     )?;
-    built.meta.parents = parents;
+    built.meta.parents = parents.into_vec();
     write_vortex_bytes(session, &built, preset).await
 }
 
 /// Reads and merges overlapping local `.vortex` files into an in-memory `.vortex` [`ByteBuffer`]
 /// and finalized [`FileMeta`] (suitable for uploading directly to object storage), recording the
-/// direct input identifiers in [`FileMeta::parents`].
+/// input identifiers and their own parents in [`FileMeta::parents`].
+///
+/// Do not store the output under an identifier listed in its [`FileMeta::parents`]: a catalog that
+/// deletes parents would delete the output.
 ///
 /// Pass plain path slices when UTF-8 basenames uniquely identify every input, or [`FileInput`]
 /// values when inputs live in different directories or share a basename. Duplicate parent
@@ -930,13 +978,16 @@ pub async fn merge_overlapping_files_to_bytes<I: MergeFileInput>(
     max_samples_per_chunk: Option<usize>,
     preset: CompressionPreset,
 ) -> Result<(ByteBuffer, FileMeta)> {
-    let built = load_and_merge_files(session, inputs, schema, max_samples_per_chunk).await?;
+    let built = load_and_merge_files(session, inputs, schema, None, max_samples_per_chunk).await?;
     write_vortex_bytes(session, &built, preset).await
 }
 
 /// Reads and merges overlapping local `.vortex` files and atomically writes the merged output to
 /// `output_path`, returning the finalized [`FileMeta`] with `size_bytes` and `parents` populated
 /// and written into the output file footer.
+///
+/// Returns [`Error::InvalidMerge`] before writing if the output file name matches one of the
+/// output's parents or if `output_path` would replace an input.
 ///
 /// Pass plain path slices when UTF-8 basenames uniquely identify every input, or [`FileInput`]
 /// values when inputs live in different directories or share a basename. Duplicate parent
@@ -963,7 +1014,15 @@ pub async fn merge_overlapping_files<I: MergeFileInput>(
     max_samples_per_chunk: Option<usize>,
     preset: CompressionPreset,
 ) -> Result<FileMeta> {
-    let built = load_and_merge_files(session, inputs, schema, max_samples_per_chunk).await?;
+    let output_path = output_path.as_ref();
+    let built = load_and_merge_files(
+        session,
+        inputs,
+        schema,
+        Some(output_path),
+        max_samples_per_chunk,
+    )
+    .await?;
     write_vortex_file(session, output_path, &built, preset).await
 }
 
@@ -971,6 +1030,7 @@ async fn load_and_merge_files<I: MergeFileInput>(
     session: &VortexSession,
     inputs: &[I],
     schema: &Schema,
+    output_path: Option<&Path>,
     max_samples_per_chunk: Option<usize>,
 ) -> Result<PromBatch> {
     if inputs.is_empty() {
@@ -981,17 +1041,25 @@ async fn load_and_merge_files<I: MergeFileInput>(
     validate_max_samples(max_samples_per_chunk)?;
     validate_schema(schema)?;
     validate_merge_schema_fields(schema)?;
-    let raw_parents: Vec<String> = inputs
+    let direct_ids: Vec<String> = inputs
         .iter()
         .map(MergeFileInput::parent_id)
         .collect::<Result<_>>()?;
-    let parents = collect_unique_parent_ids(raw_parents.iter().map(String::as_str))?;
+    let mut parents = ParentIds::from_inputs(direct_ids)?;
+    if let Some(output_path) = output_path {
+        parents.reject_output(output_path)?;
+        reject_output_replacing_input(inputs, output_path).await?;
+    }
     let schema_ref = Arc::new(schema.clone());
 
     let mut all_batches = Vec::with_capacity(inputs.len());
     let mut input_ids = Vec::with_capacity(inputs.len());
     for (input_idx, input) in inputs.iter().enumerate() {
         let file = open_vortex_file(session, input.path()).await?;
+        parents.inherit(&file)?;
+        if let Some(output_path) = output_path {
+            parents.reject_output(output_path)?;
+        }
         let batches = read_all_batches(&file, schema).await?;
         if batches.is_empty() {
             all_batches.push(RecordBatch::new_empty(Arc::clone(&schema_ref)));
@@ -1009,8 +1077,43 @@ async fn load_and_merge_files<I: MergeFileInput>(
         Some(&input_ids),
         max_samples_per_chunk,
     )?;
-    built.meta.parents = parents;
+    built.meta.parents = parents.into_vec();
     Ok(built)
+}
+
+/// Rejects an output that would replace one of its inputs on disk, which [`FileInput::id`] can hide
+/// from the name check in [`ParentIds::reject_output`].
+async fn reject_output_replacing_input<I: MergeFileInput>(
+    inputs: &[I],
+    output_path: &Path,
+) -> Result<()> {
+    // Writing renames over the output's directory entry, so resolve only its parent directory. A
+    // path that does not resolve is reported by the read or write that needs it.
+    let Some(output) = resolve_entry(output_path).await else {
+        return Ok(());
+    };
+    for input in inputs {
+        let path = input.path();
+        if resolve_entry(path).await.as_ref() == Some(&output)
+            || tokio::fs::canonicalize(path).await.ok().as_ref() == Some(&output)
+        {
+            return Err(Error::InvalidMerge(format!(
+                "output path `{}` would replace input `{}`",
+                output_path.display(),
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_entry(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Some(tokio::fs::canonicalize(dir).await.ok()?.join(name))
 }
 
 fn parent_name_from_path(path: &Path) -> Result<String> {
