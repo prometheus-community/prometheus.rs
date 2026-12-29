@@ -38,7 +38,7 @@ use prometheus_ingest::{
 use tonic::metadata::MetadataMap;
 use tonic::{Request as TonicRequest, Response as TonicResponse, Status, Streaming};
 
-use crate::metrics::{self, Protocol};
+use crate::metrics;
 use crate::{Router, RouterError};
 
 /// Default deadline for reading a complete compressed Remote Write 2.0 HTTP request body.
@@ -97,7 +97,7 @@ pub fn http_router(state: Arc<HttpState>) -> AxumRouter {
 async fn metrics_handler(State(state): State<Arc<HttpState>>) -> Response {
     (
         [(header::CONTENT_TYPE, metrics::CONTENT_TYPE)],
-        state.router.render_metrics(),
+        state.router.metrics().render(),
     )
         .into_response()
 }
@@ -133,9 +133,10 @@ async fn rw2_write_handler(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let in_flight = state.router.metrics().remote_write.start();
+    let metrics = &state.router.metrics().remote_write;
+    let in_flight = metrics.start();
     let resp = handle_rw2_write(&state, &headers, body).await;
-    in_flight.finish(resp.status().as_str());
+    in_flight.finish(metrics.requests(resp.status().as_str()));
     resp
 }
 
@@ -178,9 +179,11 @@ async fn handle_rw2_write(state: &HttpState, headers: &HeaderMap, body: Body) ->
         }
     };
 
-    let metrics = state.router.metrics();
-    metrics.add_received(Protocol::RemoteWrite, stats.written_samples);
-    let on_written = |samples| metrics.add_written(Protocol::RemoteWrite, samples);
+    let metrics = &state.router.metrics().remote_write;
+    metrics.received.inc_by(stats.written_samples);
+    let on_written = |samples| {
+        metrics.written.inc_by(samples);
+    };
     match state
         .router
         .route_batch_counting(tenant_id, &decoded.batch, on_written)
@@ -370,17 +373,17 @@ impl OtapBatchSink for RouterOtapSink {
         stats: IngestStats,
     ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>> {
         Box::pin(async move {
-            let router_metrics = self.router.metrics();
-            router_metrics.add_received(Protocol::Otap, stats.written_samples);
-            let in_flight = router_metrics.otap.start();
+            let otap = &self.router.metrics().otap;
+            otap.received.inc_by(stats.written_samples);
+            let in_flight = otap.start();
             let result = self
                 .router
                 .route_batch_counting(&self.tenant_id, &batch.batch, |samples| {
-                    router_metrics.add_written(Protocol::Otap, samples);
+                    otap.written.inc_by(samples);
                 })
                 .await;
             match &result {
-                Ok(_) => in_flight.finish(metrics::OTAP_OK),
+                Ok(_) => in_flight.finish(otap.requests(metrics::OTAP_OK)),
                 // `RouterOtapFlightService` counts all errors, because batches that fail to decode
                 // do not get here.
                 Err(_) => in_flight.finish_uncounted(),
@@ -526,7 +529,8 @@ impl FlightService for RouterOtapFlightService {
         // Successful batches are counted by `RouterOtapSink`, because empty flushes are
         // acknowledged as well.
         let count_error = move |status: &Status| {
-            router.metrics().otap.count(format!("{:?}", status.code()));
+            let code = format!("{:?}", status.code());
+            router.metrics().otap.requests(code).inc();
         };
         match self.do_put_for_tenant(request).await {
             Ok(resp) => Ok(resp.map(|acks| -> Self::DoPutStream {

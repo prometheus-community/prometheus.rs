@@ -17,6 +17,7 @@ arrow-select.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 parquet-variant.workspace = true
+prometheus-client.workspace = true
 prometheus-ingest = { workspace = true, features = ["flight"] }
 prometheus-schema.workspace = true
 thiserror.workspace = true

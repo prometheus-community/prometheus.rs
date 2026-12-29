@@ -241,21 +241,16 @@ impl Router {
         shard_by_labels: ShardByLabels,
     ) -> Self {
         Self {
+            metrics: Metrics::new(Arc::clone(&discovery)),
             discovery,
             shard_router,
             forwarder,
             shard_by_labels,
-            metrics: Metrics::default(),
         }
     }
 
     pub(crate) fn metrics(&self) -> &Metrics {
         &self.metrics
-    }
-
-    /// Returns the metrics of this router in the Prometheus text format.
-    pub(crate) fn render_metrics(&self) -> String {
-        self.metrics.render(self.discovery.as_ref())
     }
 
     /// Returns the configured [`ShardByLabels`].
@@ -319,12 +314,16 @@ impl Router {
             let peer = peers[peer_idx].clone();
             let forwarder = Arc::clone(&self.forwarder);
             let tenant = tenant_id.to_owned();
-            let requests = self.metrics.ingester(&peer.id, self.discovery.as_ref());
+            let forwards = self.metrics.ingester(&peer.id);
             let on_written = &on_written;
             async move {
-                let in_flight = requests.start();
+                let in_flight = forwards.start();
                 let res = forwarder.forward(&peer, &tenant, shard_batch).await;
-                in_flight.finish(if res.is_ok() { "success" } else { "error" });
+                in_flight.finish(if res.is_ok() {
+                    forwards.success
+                } else {
+                    forwards.error
+                });
                 on_written(match &res {
                     Ok(written) => *written,
                     Err(err) => err.written_samples,
