@@ -193,7 +193,16 @@ async fn rw2_write_handler(
                 } => *written_samples,
                 _ => 0,
             };
-            let mut resp = (status, err.to_string()).into_response();
+            let mut msg = err.to_string();
+            // Senders do not retry a 4xx (a 429 only if configured to), so this can be the only
+            // chance to report the invalid series.
+            if status.is_client_error()
+                && let Some(decode_err) = &decoded.error
+            {
+                msg.push_str("; ");
+                msg.push_str(&decode_err.to_string());
+            }
+            let mut resp = (status, msg).into_response();
             attach_rw2_headers(
                 resp.headers_mut(),
                 Rw2ResponseHeaders {

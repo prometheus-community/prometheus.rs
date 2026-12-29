@@ -842,6 +842,14 @@ async fn rw2_forwards_valid_series_of_a_partly_invalid_request() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(written, "0");
 
+    // The sender does not retry a 4xx, so the response reports both errors.
+    ing0.set_fail(Some(|| IngestError::PayloadTooLarge { limit: 1 }));
+    let (status, written, body) = write(&app, &[invalid, valid]).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(written, "0");
+    assert!(body.contains("failed forwarding to 1 shard(s)"), "{body}");
+    assert!(body.contains("timeseries[0]"), "{body}");
+
     // Without a valid series there is nothing to retry, even if no ingester is available.
     let no_peers = Arc::new(Router::new(Arc::new(StaticDiscovery::new(Vec::new()))));
     let app = http_router(Arc::new(HttpState::new(no_peers, Rw2Config::default())));
