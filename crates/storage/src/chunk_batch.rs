@@ -25,6 +25,8 @@ use crate::{Error, Result};
 /// One resolved non-empty chunk row ready for staging into [`Appender`](crate::Appender).
 pub(crate) struct ResolvedChunk {
     pub(crate) slot: u32,
+    /// Index of the chunk's first sample in [`ResolvedChunkBatch::timestamps`].
+    pub(crate) offset: usize,
     pub(crate) len: usize,
 }
 
@@ -33,6 +35,10 @@ pub(crate) struct ResolvedChunkBatch<'a> {
     pub(crate) chunks: Vec<ResolvedChunk>,
     pub(crate) timestamps: &'a [i64],
     pub(crate) values: &'a [f64],
+    /// Rows whose series `register` skipped.
+    pub(crate) skipped_series: usize,
+    /// Samples of those rows.
+    pub(crate) skipped_samples: usize,
 }
 
 type HotLabelColumn<'a> = (
@@ -316,10 +322,10 @@ impl<'a> ChunkBatch<'a> {
     }
 
     /// Registers each non-empty row's series once per chunk and returns the resolved slots and
-    /// borrowed sample slices.
+    /// borrowed sample slices. Rows for which `register` returns `None` are skipped.
     pub(crate) fn resolve(
         self,
-        mut register: impl FnMut(&str, &[(&str, &str)]) -> Result<u32>,
+        mut register: impl FnMut(&str, &[(&str, &str)]) -> Result<Option<u32>>,
     ) -> Result<ResolvedChunkBatch<'a>> {
         let mut chunks = Vec::with_capacity(self.non_empty_rows);
         // Reusable scratch buffer; hot, fallback, and residual strings all borrow from `batch`
@@ -339,11 +345,14 @@ impl<'a> ChunkBatch<'a> {
             vm
         };
 
+        let base = self.offsets[0];
+        let (mut skipped_series, mut skipped_samples) = (0, 0);
         for row in 0..self.rows {
             let len = (self.offsets[row + 1] - self.offsets[row]) as usize;
             if len == 0 {
                 continue;
             }
+            let offset = (self.offsets[row] - base) as usize;
 
             pairs.clear();
             if self.typed_struct.is_some_and(|t| !t.is_null(row)) {
@@ -378,14 +387,21 @@ impl<'a> ChunkBatch<'a> {
                 }
             }
 
-            let slot = register(self.names.value(row), &pairs)?;
-            chunks.push(ResolvedChunk { slot, len });
+            match register(self.names.value(row), &pairs)? {
+                Some(slot) => chunks.push(ResolvedChunk { slot, offset, len }),
+                None => {
+                    skipped_series += 1;
+                    skipped_samples += len;
+                }
+            }
         }
 
         Ok(ResolvedChunkBatch {
             chunks,
             timestamps: self.timestamps,
             values: self.values,
+            skipped_series,
+            skipped_samples,
         })
     }
 }

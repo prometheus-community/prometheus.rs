@@ -141,6 +141,8 @@ pub(crate) struct Table {
     id: u64,
     /// Time when the table became active.
     started_ms: u64,
+    /// Time of the first commit to the table, once there was one.
+    first_commit_ms: Option<u64>,
     /// Every segment has samples, and any two neighbors have more than [`SEGMENT_LEN`] together. So
     /// no matter how snapshots and commits overlap, segments are at least half full on average, except
     /// for a single one.
@@ -153,6 +155,7 @@ impl Table {
         Self {
             id,
             started_ms,
+            first_commit_ms: None,
             segments: Vec::new(),
             len: 0,
         }
@@ -300,9 +303,17 @@ impl Log {
         self.oldest_table().map_or(now_ms, |table| table.started_ms)
     }
 
+    /// Returns the time of the first commit to the oldest table with samples, before which all
+    /// commits have been flushed, or `None` if there are no samples.
+    pub(crate) fn unflushed_since_ms(&self) -> Option<u64> {
+        self.oldest_table()
+            .map(|table| table.first_commit_ms.unwrap_or(table.started_ms))
+    }
+
     /// Appends all `segments`, which hold `len` samples, to one table.
     ///
-    /// `len` must not exceed the table size. `now_ms` is only called to seal a table.
+    /// `len` must not exceed the table size. `now_ms` is only called to seal a table or to record
+    /// the first commit to one.
     pub(crate) fn commit(
         &mut self,
         segments: &mut [Segment],
@@ -312,6 +323,9 @@ impl Log {
         debug_assert!(len <= self.max_table_len);
         if self.active.len + len > self.max_table_len {
             self.rotate(now_ms());
+        }
+        if len > 0 && self.active.first_commit_ms.is_none() {
+            self.active.first_commit_ms = Some(now_ms());
         }
         for segment in segments {
             self.active.append(segment);
@@ -520,6 +534,34 @@ mod tests {
         // The active table started when the one before it was sealed, not at its first commit.
         commit(&mut log, &budget, 2..3);
         assert_eq!(log.flushed_until_ms(30), 20);
+    }
+
+    #[test]
+    fn unflushed_samples_count_from_the_first_commit_to_the_oldest_table() {
+        let budget = Arc::new(Budget::new(100 * SEGMENT_BYTES, None));
+        let mut log = Log::new(SEGMENT_LEN, 0);
+        let at = |log: &mut Log, ms: u64, timestamps: std::ops::Range<usize>| {
+            let len = timestamps.len();
+            log.commit(&mut [segment(&budget, timestamps)], len, || ms);
+        };
+        assert_eq!(log.unflushed_since_ms(), None);
+        // A table that stayed empty since it became active counts from its first commit.
+        log.rotate(5);
+        at(&mut log, 10, 0..1);
+        at(&mut log, 15, 1..2);
+        assert_eq!(log.unflushed_since_ms(), Some(10));
+
+        log.rotate(20);
+        at(&mut log, 25, 2..3);
+        assert_eq!(log.unflushed_since_ms(), Some(10));
+        // Flushing the oldest table moves on to the next one, and flushing all of them to none.
+        log.remove(0);
+        assert_eq!(log.unflushed_since_ms(), Some(25));
+        log.rotate(30);
+        log.remove(1);
+        assert_eq!(log.unflushed_since_ms(), None);
+        at(&mut log, 40, 3..4);
+        assert_eq!(log.unflushed_since_ms(), Some(40));
     }
 
     #[test]

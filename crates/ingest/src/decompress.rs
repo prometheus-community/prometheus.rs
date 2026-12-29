@@ -169,6 +169,29 @@ where
     }
 }
 
+/// Returns the decompressed size of `compressed` if its header declares it, without decompressing.
+///
+/// Raw Snappy blocks start with their exact decompressed length, so this returns it for
+/// [`Compression::Snappy`]. Zstandard streams may hold several frames, each with an optional size,
+/// so this returns `None` for [`Compression::Zstd`]. It also returns `None` for an empty body, a
+/// malformed Snappy header, and one that declares more than any Snappy block of this size can
+/// expand to, all of which decoding rejects before it allocates.
+///
+/// The size can still exceed the decoded limit, which decoding rejects as well, so cap it at that
+/// limit before reserving memory for it.
+#[must_use]
+pub fn decoded_len_hint(encoding: Compression, compressed: &[u8]) -> Option<usize> {
+    if compressed.is_empty() {
+        return None;
+    }
+    match encoding {
+        Compression::Snappy => snap::raw::decompress_len(compressed)
+            .ok()
+            .filter(|&len| len <= compressed.len().saturating_mul(MAX_SNAPPY_EXPANSION_RATIO)),
+        Compression::Zstd => None,
+    }
+}
+
 /// Parsed Zstandard frame header fields (RFC 8878 §3.1.1.1) used to enforce limits before
 /// `ruzstd::FrameDecoder::init()` allocates or reserves a RingBuffer.
 #[derive(Clone, Copy, Debug)]
@@ -511,6 +534,11 @@ impl Decompressor {
                     // `Read::read_to_end` zero-filling spare capacity while still bounding memory.
                     let frame_start = self.buf.len();
                     let window_usize = usize::try_from(frame_window_size).unwrap_or(usize::MAX);
+                    // `can_collect()` reports nothing until `ruzstd` buffers more than the window,
+                    // so a window above the budget would let a frame of compressed blocks buffer
+                    // up to the window before the checks below see it. Decode such a frame in one
+                    // go instead, stopping once it is over the budget.
+                    let bounded = window_usize > remaining_bytes;
                     let mut known_decoded_in_frame = 0usize;
                     loop {
                         let avail = self.zstd.can_collect();
@@ -539,6 +567,27 @@ impl Decompressor {
                         }
                         if self.zstd.is_finished() {
                             break;
+                        }
+                        if bounded {
+                            // Stops after the block that takes the frame past `remaining_bytes`,
+                            // so `ruzstd` buffers at most one block more than the budget.
+                            let finished = self
+                                .zstd
+                                .decode_blocks(
+                                    &mut cursor,
+                                    BlockDecodingStrategy::UptoBytes(
+                                        remaining_bytes.saturating_add(1),
+                                    ),
+                                )
+                                .map_err(|e| {
+                                    IngestError::Decompress(format!("zstd decode: {e}"))
+                                })?;
+                            if !finished {
+                                return Err(IngestError::PayloadTooLarge {
+                                    limit: max_decoded_bytes,
+                                });
+                            }
+                            continue;
                         }
                         // Peek the 3-byte Zstd block header (RFC 8878 §3.1.1.2) so Raw/RLE blocks
                         // cannot expand past `max_decoded_bytes` while hidden inside a larger window.
@@ -1005,6 +1054,125 @@ mod tests {
             "got: {err}"
         );
         assert_eq!(dec.buf.capacity(), 0);
+    }
+
+    /// Returns a streaming frame (no FCS) with an 8 MiB window and `blocks` compressed blocks that
+    /// each decode to 64 KiB: RLE literals and no sequences, which the block header peek does not
+    /// count.
+    fn zstd_rle_literals_frame(blocks: usize) -> Vec<u8> {
+        const BLOCK: u32 = 64 * 1024;
+        let mut frame = vec![
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0x00, // FHD: Single_Segment=0, no FCS
+            0x68, // Window_Descriptor: 8 MiB
+        ];
+        for i in 0..blocks {
+            let last = u32::from(i + 1 == blocks);
+            let header = (5 << 3) | (2 << 1) | last; // Compressed block of 5 bytes
+            frame.extend_from_slice(&header.to_le_bytes()[..3]);
+            frame.extend_from_slice(&[
+                (1 | (3 << 2) | ((BLOCK & 0xf) << 4)) as u8, // RLE literals, 20-bit size
+                (BLOCK >> 4) as u8,
+                (BLOCK >> 12) as u8,
+                b'A',
+                0x00, // No sequences
+            ]);
+        }
+        frame
+    }
+
+    #[test]
+    fn zstd_stops_a_frame_at_the_budget_when_its_window_is_larger() {
+        let block = 64 * 1024;
+        let mut dec = Decompressor::new();
+        let decompress = |dec: &mut Decompressor, frame: &[u8], max_decoded_bytes| {
+            dec.decompress_inner(
+                Compression::Zstd,
+                frame,
+                DEFAULT_MAX_BODY_BYTES,
+                max_decoded_bytes,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+        };
+        let frame = zstd_rle_literals_frame(64);
+        decompress(&mut dec, &frame, 64 * block).unwrap();
+        assert_eq!(dec.buf.len(), 64 * block);
+        assert!(dec.buf.iter().all(|&b| b == b'A'));
+
+        let two = zstd_rle_literals_frame(2);
+        decompress(&mut dec, &two, 2 * block).unwrap();
+        assert_eq!(dec.buf.len(), 2 * block);
+        let err = decompress(&mut dec, &two, 2 * block - 1).unwrap_err();
+        assert!(
+            matches!(err, IngestError::PayloadTooLarge { limit } if limit == 2 * block - 1),
+            "got: {err}"
+        );
+
+        // Fails after the block that goes over, instead of decoding all 4 MiB into the window.
+        let mut dec = Decompressor::new();
+        let err = decompress(&mut dec, &frame, block + 1).unwrap_err();
+        assert!(
+            matches!(err, IngestError::PayloadTooLarge { limit } if limit == block + 1),
+            "got: {err}"
+        );
+        assert_eq!(dec.zstd.blocks_decoded(), 2);
+    }
+
+    #[test]
+    fn decoded_len_hint_returns_only_sizes_that_decoding_accepts() {
+        let mut dec = Decompressor::new();
+        let mut decompress = |encoding, body: &[u8]| {
+            dec.decompress(
+                encoding,
+                body,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .map(<[u8]>::len)
+        };
+        // An empty body is invalid, while a single zero is an empty block.
+        assert_eq!(decoded_len_hint(Compression::Snappy, &[]), None);
+        assert!(matches!(
+            decompress(Compression::Snappy, &[]),
+            Err(IngestError::Decompress(_))
+        ));
+        assert_eq!(decoded_len_hint(Compression::Snappy, &[0x00]), Some(0));
+        assert_eq!(decompress(Compression::Snappy, &[0x00]).unwrap(), 0);
+
+        // A header that declares `len`, padded to `body_len` bytes.
+        let header = |mut len: usize, body_len: usize| {
+            let mut body = Vec::new();
+            while len >= 0x80 {
+                body.push((len as u8) | 0x80);
+                len >>= 7;
+            }
+            body.push(len as u8);
+            body.resize(body_len, 0);
+            body
+        };
+        let most = 8 * MAX_SNAPPY_EXPANSION_RATIO;
+        assert_eq!(
+            decoded_len_hint(Compression::Snappy, &header(most, 8)),
+            Some(most)
+        );
+        assert_eq!(
+            decoded_len_hint(Compression::Snappy, &header(most + 1, 8)),
+            None
+        );
+        assert!(matches!(
+            decompress(Compression::Snappy, &header(most + 1, 8)),
+            Err(IngestError::Decompress(_))
+        ));
+
+        // Zstd declares nothing, even for a frame with a content size.
+        let zstd = ruzstd::encoding::compress_to_vec(
+            &b"hello"[..],
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        assert_eq!(decompress(Compression::Zstd, &zstd).unwrap(), 5);
+        assert_eq!(decoded_len_hint(Compression::Zstd, &zstd), None);
+        assert_eq!(decoded_len_hint(Compression::Zstd, &[]), None);
     }
 
     #[test]
