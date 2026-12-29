@@ -1,0 +1,18 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "schedule": ["* * 7,21 * *"],
+  "timezone": "UTC",
+  "prConcurrentLimit": 20,
+  "prHourlyLimit": 5,
+  "semanticCommits": "disabled",
+  "commitMessagePrefix": "deps:",
+  "packageRules": [
+    {
+      "description": "Arrow and Parquet crates share types, so their versions must match",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["/^arrow(-|$)/", "/^parquet(-|$)/"],
+      "groupName": "arrow"
+    }
+  ]
+}
