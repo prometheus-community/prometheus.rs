@@ -3199,6 +3199,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "prometheus-ingester"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "benchfmt",
+ "prometheus-ingest",
+ "prometheus-schema",
+ "prometheus-storage",
+ "prometheus-vortex",
+ "snap",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "prometheus-monolith"
 version = "0.1.0"
 dependencies = [
