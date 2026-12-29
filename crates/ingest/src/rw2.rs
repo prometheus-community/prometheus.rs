@@ -376,18 +376,23 @@ impl Rw2Scratch {
             // Mirror Go storage/remote/write_handler.go: leave out an invalid series and keep the
             // rest of the request, because senders do not retry a 400. An invalid exemplar does
             // not reject the samples of its series.
-            let Ok((name_sym, series_label_bytes)) = valid else {
-                rejected_series += 1;
-                // Validation compares label names, so rejected series count towards the fan-out
-                // limit below too.
-                expanded_label_bytes =
-                    expanded_label_bytes.saturating_add(self.raw_label_name_bytes());
-                if expanded_label_bytes > max_expanded_label_bytes {
-                    return Err(IngestError::PayloadTooLarge {
-                        limit: max_expanded_label_bytes,
-                    });
+            let (name_sym, series_label_bytes) = match valid {
+                Ok(valid) => valid,
+                Err(err) => {
+                    rejected_series += 1;
+                    // Validation compares label names, so series rejected because of their labels
+                    // count towards the fan-out limit below too.
+                    if !matches!(err, SeriesError::NoSamples) {
+                        expanded_label_bytes =
+                            expanded_label_bytes.saturating_add(self.raw_label_name_bytes());
+                    }
+                    if expanded_label_bytes > max_expanded_label_bytes {
+                        return Err(IngestError::PayloadTooLarge {
+                            limit: max_expanded_label_bytes,
+                        });
+                    }
+                    continue;
                 }
-                continue;
             };
             stats.skipped_histograms += parsed.histograms;
             stats.skipped_exemplars += parsed.exemplars;
@@ -1425,8 +1430,19 @@ mod tests {
         let config = Rw2Config::default()
             .with_max_expanded_label_bytes(50 * 1024)
             .unwrap();
-        let err = decode_partial(&mut Rw2Decoder::new(config), &req).unwrap_err();
+        let mut decoder = Rw2Decoder::new(config);
+        let err = decode_partial(&mut decoder, &req).unwrap_err();
         assert_eq!(err.http_status_code(), 413);
+
+        // The labels of series without samples are not looked at.
+        let mut series = vec![up_series(&[1, 2], 1)];
+        series.extend((0..100).map(|_| TestTimeSeries {
+            labels_refs: vec![3, 2],
+            ..Default::default()
+        }));
+        let req = make_req(&["", "__name__", "up", &long_name], series);
+        let out = decode_partial(&mut decoder, &req).unwrap();
+        assert_eq!((out.stats.written_samples, out.rejected_series), (1, 100));
     }
 
     #[test]
