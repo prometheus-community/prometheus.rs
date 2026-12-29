@@ -381,8 +381,12 @@ impl Rw2Scratch {
                 Err(err) => {
                     rejected_series += 1;
                     // Validation compares label names, so series rejected because of their labels
-                    // count towards the fan-out limit below too.
-                    if !matches!(err, SeriesError::NoSamples) {
+                    // count towards the fan-out limit below too, unless they were rejected before
+                    // any label name was looked at.
+                    if !matches!(
+                        err,
+                        SeriesError::NoSamples | SeriesError::OddLabelRefs { .. }
+                    ) {
                         expanded_label_bytes =
                             expanded_label_bytes.saturating_add(self.raw_label_name_bytes());
                     }
@@ -1440,6 +1444,13 @@ mod tests {
             labels_refs: vec![3, 2],
             ..Default::default()
         }));
+        let req = make_req(&["", "__name__", "up", &long_name], series);
+        let out = decode_partial(&mut decoder, &req).unwrap();
+        assert_eq!((out.stats.written_samples, out.rejected_series), (1, 100));
+
+        // Neither are those of series with an odd number of label refs.
+        let mut series = vec![up_series(&[1, 2], 1)];
+        series.extend((0..100).map(|_| up_series(&[3, 2, 3], 1)));
         let req = make_req(&["", "__name__", "up", &long_name], series);
         let out = decode_partial(&mut decoder, &req).unwrap();
         assert_eq!((out.stats.written_samples, out.rejected_series), (1, 100));
