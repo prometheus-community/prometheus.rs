@@ -316,12 +316,12 @@ async fn run(cli: CliConfig) -> Result<(), String> {
     }
 
     let flight_server = flight.map(|(listener, _, svc)| (listener, svc));
+    let shutdown = ShutdownSignals::register();
     let res = serve_servers(
         http_listener,
         http_state,
         flight_server,
-        shutdown_signal(),
-        shutdown_signal(),
+        shutdown,
         Duration::from_secs(cli.shutdown_delay_secs),
         DEFAULT_SHUTDOWN_GRACE_PERIOD,
     )
@@ -332,30 +332,89 @@ async fn run(cli: CliConfig) -> Result<(), String> {
     res
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+trait ShutdownSignal {
+    fn recv(&mut self) -> impl std::future::Future<Output = ()> + Send;
+}
 
+/// Process shutdown signal receivers kept alive across both the initial wait and the shutdown
+/// delay so a second distinct signal (or on Windows, the console handler) is not lost between
+/// waits.
+struct ShutdownSignals {
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                sig.recv().await;
-            }
-            Err(err) => {
-                eprintln!("router failed to install SIGTERM handler: {err}");
-                std::future::pending::<()>().await;
+    terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+    #[cfg(windows)]
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+}
+
+impl ShutdownSignals {
+    fn register() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+
+            let register = |kind: SignalKind, name: &str| match signal(kind) {
+                Ok(sig) => Some(sig),
+                Err(err) => {
+                    eprintln!("router failed to install {name} handler: {err}");
+                    None
+                }
+            };
+            Self {
+                terminate: register(SignalKind::terminate(), "SIGTERM"),
+                interrupt: register(SignalKind::interrupt(), "SIGINT"),
             }
         }
-    };
+        #[cfg(windows)]
+        {
+            let ctrl_c = match tokio::signal::windows::ctrl_c() {
+                Ok(sig) => Some(sig),
+                Err(err) => {
+                    eprintln!("router failed to install Ctrl-C handler: {err}");
+                    None
+                }
+            };
+            Self { ctrl_c }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Self {}
+        }
+    }
+}
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+impl ShutdownSignal for ShutdownSignals {
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            async fn recv_opt(sig: &mut Option<tokio::signal::unix::Signal>) {
+                match sig.as_mut() {
+                    Some(sig) => {
+                        sig.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }
 
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
+            tokio::select! {
+                () = recv_opt(&mut self.terminate) => {}
+                () = recv_opt(&mut self.interrupt) => {}
+            }
+        }
+        #[cfg(windows)]
+        {
+            match self.ctrl_c.as_mut() {
+                Some(sig) => {
+                    sig.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 
@@ -431,20 +490,18 @@ async fn wait_server_exit<H: std::fmt::Display, F: std::fmt::Display>(
     }
 }
 
-/// Returns once the listeners should close: `delay` after `shutdown` completes, or as soon as a
-/// server exits. `skip_delay` is first polled when the delay starts, and ends it on completion.
-/// `/-/ready` returns 503 from the start of the delay. Returns the error of the server that
-/// exited, if any.
+/// Returns once the listeners should close: `delay` after the first signal from `shutdown`, or as
+/// soon as a server exits. A second signal from `shutdown` ends the delay early. `/-/ready`
+/// returns 503 from the start of the delay. Returns the error of the server that exited, if any.
 async fn wait_until_stop<H: std::fmt::Display, F: std::fmt::Display>(
     http_state: &HttpState,
     http: &mut Option<ServerHandle<H>>,
     flight: &mut Option<ServerHandle<F>>,
-    shutdown: impl std::future::Future<Output = ()>,
-    skip_delay: impl std::future::Future<Output = ()>,
+    mut shutdown: impl ShutdownSignal,
     delay: Duration,
 ) -> Option<String> {
     tokio::select! {
-        () = shutdown => {}
+        () = shutdown.recv() => {}
         err = wait_server_exit(http, flight) => {
             http_state.set_stopping();
             return err;
@@ -457,7 +514,7 @@ async fn wait_until_stop<H: std::fmt::Display, F: std::fmt::Display>(
     eprintln!("router is stopping; closing listeners in {delay:?} or on another signal");
     tokio::select! {
         () = tokio::time::sleep(delay) => None,
-        () = skip_delay => None,
+        () = shutdown.recv() => None,
         err = wait_server_exit(http, flight) => err,
     }
 }
@@ -469,8 +526,7 @@ async fn serve_servers(
         tokio::net::TcpListener,
         FlightServiceServer<RouterOtapFlightService>,
     )>,
-    shutdown: impl std::future::Future<Output = ()> + Send,
-    skip_delay: impl std::future::Future<Output = ()> + Send,
+    shutdown: impl ShutdownSignal + Send,
     shutdown_delay: Duration,
     grace_period: Duration,
 ) -> Result<(), String> {
@@ -504,7 +560,6 @@ async fn serve_servers(
         &mut http_handle,
         &mut flight_handle,
         shutdown,
-        skip_delay,
         shutdown_delay,
     )
     .await;
@@ -540,6 +595,31 @@ async fn serve_servers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct PendingSignal;
+
+    impl ShutdownSignal for PendingSignal {
+        async fn recv(&mut self) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    impl ShutdownSignal for tokio::sync::mpsc::UnboundedReceiver<()> {
+        async fn recv(&mut self) {
+            if tokio::sync::mpsc::UnboundedReceiver::recv(self)
+                .await
+                .is_none()
+            {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    fn one_shot_signal() -> tokio::sync::mpsc::UnboundedReceiver<()> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(()).unwrap();
+        rx
+    }
 
     fn parse(args: &[&str]) -> Result<Option<CliConfig>, String> {
         parse_args(args.iter().map(|s| (*s).to_owned()))
@@ -670,15 +750,12 @@ mod tests {
         let flight_svc =
             otap_flight_service(router, OtapConfig::default(), DEFAULT_TENANT_ID).into_server();
 
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let server_task = tokio::spawn(serve_servers(
             http_listener,
             http_state,
             Some((flight_listener, flight_svc)),
-            async move {
-                let _ = shutdown_rx.await;
-            },
-            std::future::pending(),
+            shutdown_rx,
             Duration::ZERO,
             Duration::from_millis(150),
         ));
@@ -750,18 +827,12 @@ mod tests {
         let flight_svc =
             otap_flight_service(router, OtapConfig::default(), DEFAULT_TENANT_ID).into_server();
 
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let (skip_tx, skip_rx) = tokio::sync::oneshot::channel::<()>();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let server_task = tokio::spawn(serve_servers(
             http_listener,
             http_state,
             Some((flight_listener, flight_svc)),
-            async move {
-                let _ = shutdown_rx.await;
-            },
-            async move {
-                let _ = skip_rx.await;
-            },
+            shutdown_rx,
             Duration::from_secs(3600),
             Duration::from_secs(1),
         ));
@@ -790,7 +861,7 @@ mod tests {
         drop((stream, client));
         assert!(!server_task.is_finished());
 
-        skip_tx.send(()).unwrap();
+        shutdown_tx.send(()).unwrap();
         let res = tokio::time::timeout(Duration::from_secs(10), server_task)
             .await
             .expect("servers kept running after the shutdown delay was skipped")
@@ -814,8 +885,7 @@ mod tests {
                 &test_http_state(),
                 &mut http,
                 &mut flight,
-                std::future::ready(()),
-                std::future::pending(),
+                one_shot_signal(),
                 DELAY,
             ),
         )
@@ -825,11 +895,32 @@ mod tests {
         assert!(start.elapsed() >= DELAY);
     }
 
+    #[tokio::test]
+    async fn queued_second_signal_ends_delay_immediately() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+
+        let mut http: Option<ServerHandle<String>> = Some(tokio::spawn(std::future::pending()));
+        let mut flight: Option<ServerHandle<String>> = None;
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_until_stop(
+                &test_http_state(),
+                &mut http,
+                &mut flight,
+                rx,
+                Duration::from_secs(3600),
+            ),
+        )
+        .await
+        .expect("queued second signal did not end the shutdown delay");
+        assert_eq!(err, None);
+    }
+
     /// Runs [`wait_until_stop`] with an HTTP server that never exits, a Flight server that fails,
     /// and a one hour delay.
-    async fn wait_until_stop_with_failing_flight(
-        shutdown: impl std::future::Future<Output = ()>,
-    ) -> Option<String> {
+    async fn wait_until_stop_with_failing_flight(shutdown: impl ShutdownSignal) -> Option<String> {
         let state = test_http_state();
         let mut http: Option<ServerHandle<String>> = Some(tokio::spawn(std::future::pending()));
         let mut flight = Some(tokio::spawn(async { Err::<(), _>("accept failed") }));
@@ -840,7 +931,6 @@ mod tests {
                 &mut http,
                 &mut flight,
                 shutdown,
-                std::future::pending(),
                 Duration::from_secs(3600),
             ),
         )
@@ -853,14 +943,39 @@ mod tests {
 
     #[tokio::test]
     async fn server_error_skips_shutdown_delay() {
-        let err = wait_until_stop_with_failing_flight(std::future::pending()).await;
+        let err = wait_until_stop_with_failing_flight(PendingSignal).await;
         assert_eq!(err.as_deref(), Some("Flight server error: accept failed"));
     }
 
     #[tokio::test]
     async fn server_error_ends_shutdown_delay_early() {
         // Ready on the first poll, before the spawned Flight task has run.
-        let err = wait_until_stop_with_failing_flight(std::future::ready(())).await;
+        let err = wait_until_stop_with_failing_flight(one_shot_signal()).await;
         assert_eq!(err.as_deref(), Some("Flight server error: accept failed"));
+    }
+
+    /// A server that fails makes `/-/ready` return 503 for the grace period of the other one.
+    #[tokio::test]
+    async fn server_error_marks_the_router_as_stopping() {
+        let state = test_http_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = http_router(Arc::clone(&state));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        assert_eq!(http_status(addr, "GET /-/ready").await, 200);
+
+        let mut http: Option<ServerHandle<String>> = Some(tokio::spawn(std::future::pending()));
+        let mut flight = Some(tokio::spawn(async { Err::<(), _>("accept failed") }));
+        let err = wait_until_stop(
+            &state,
+            &mut http,
+            &mut flight,
+            PendingSignal,
+            Duration::from_secs(3600),
+        )
+        .await;
+        assert_eq!(err.as_deref(), Some("Flight server error: accept failed"));
+        assert_eq!(http_status(addr, "GET /-/ready").await, 503);
+        server.abort();
     }
 }
