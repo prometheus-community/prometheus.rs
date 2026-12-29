@@ -36,8 +36,9 @@ use prometheus_ingest::{
     PromBatch, Rw2Config, Rw2Decoder, Rw2ResponseHeaders, TENANT_HEADER,
 };
 use tonic::metadata::MetadataMap;
-use tonic::{Request as TonicRequest, Response as TonicResponse, Status, Streaming};
+use tonic::{Code, Request as TonicRequest, Response as TonicResponse, Status, Streaming};
 
+use crate::metrics::{self, Protocol};
 use crate::{Router, RouterError};
 
 /// Default deadline for reading a complete compressed Remote Write 2.0 HTTP request body.
@@ -82,13 +83,23 @@ impl HttpState {
     }
 }
 
-/// Builds the `axum` HTTP router exposing `/api/v1/write`, `/-/healthy`, and `/-/ready`.
+/// Builds the `axum` HTTP router exposing `/api/v1/write`, `/metrics`, `/-/healthy`, and
+/// `/-/ready`.
 pub fn http_router(state: Arc<HttpState>) -> AxumRouter {
     AxumRouter::new()
         .route("/api/v1/write", post(rw2_write_handler))
+        .route("/metrics", get(metrics_handler))
         .route("/-/healthy", get(healthy_handler))
         .route("/-/ready", get(ready_handler))
         .with_state(state)
+}
+
+async fn metrics_handler(State(state): State<Arc<HttpState>>) -> Response {
+    (
+        [(header::CONTENT_TYPE, metrics::CONTENT_TYPE)],
+        state.router.render_metrics(),
+    )
+        .into_response()
 }
 
 async fn healthy_handler() -> StatusCode {
@@ -122,6 +133,13 @@ async fn rw2_write_handler(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let in_flight = state.router.metrics().remote_write.start();
+    let resp = handle_rw2_write(&state, &headers, body).await;
+    in_flight.finish(resp.status().as_str());
+    resp
+}
+
+async fn handle_rw2_write(state: &HttpState, headers: &HeaderMap, body: Body) -> Response {
     if !state.ready.load(Ordering::Acquire) {
         return (StatusCode::SERVICE_UNAVAILABLE, "router is stopping").into_response();
     }
@@ -135,7 +153,7 @@ async fn rw2_write_handler(
         .iter()
         .filter_map(|v| v.to_str().ok())
         .collect();
-    let tenant_id = match extract_http_tenant(&headers) {
+    let tenant_id = match extract_http_tenant(headers) {
         Ok(id) => id,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
@@ -151,7 +169,7 @@ async fn rw2_write_handler(
     // TODO(bwplotka): #102 Reuse `Rw2Decoder` scratch buffers via a thread-local or bounded pool
     // and offload decompression and decoding off Tokio workers with `benchfmt` benchmarks.
     let mut decoder = Rw2Decoder::new(state.rw2_config.clone());
-    let (decoded, _) = match decoder.decode_http(content_type, encodings, &raw_body) {
+    let (decoded, stats) = match decoder.decode_http(content_type, encodings, &raw_body) {
         Ok(out) => out,
         Err(err) => {
             let status = StatusCode::from_u16(err.http_status_code())
@@ -160,7 +178,11 @@ async fn rw2_write_handler(
         }
     };
 
-    match state.router.route_batch(tenant_id, &decoded.batch).await {
+    let metrics = state.router.metrics();
+    metrics.add_received(Protocol::RemoteWrite, stats.written_samples);
+    let result = state.router.route_batch(tenant_id, &decoded.batch).await;
+    metrics.add_written(Protocol::RemoteWrite, &result);
+    match result {
         Ok(outcome) => {
             let rw2_headers = Rw2ResponseHeaders {
                 written_samples: outcome.written_samples,
@@ -340,17 +362,21 @@ impl OtapBatchSink for RouterOtapSink {
     fn ingest(
         &self,
         batch: PromBatch,
-        _stats: IngestStats,
+        stats: IngestStats,
     ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>> {
         Box::pin(async move {
-            self.router
-                .route_batch(&self.tenant_id, &batch.batch)
-                .await
-                .map(|_| ())
-                .map_err(|err| {
-                    log_router_failure("otap", &self.tenant_id, &err);
-                    err.into_ingest_error()
-                })
+            let metrics = self.router.metrics();
+            metrics.add_received(Protocol::Otap, stats.written_samples);
+            let in_flight = metrics.otap.start();
+            let result = self.router.route_batch(&self.tenant_id, &batch.batch).await;
+            // `RouterOtapFlightService` counts the batch, because batches that fail to decode do
+            // not get here.
+            in_flight.finish_uncounted();
+            metrics.add_written(Protocol::Otap, &result);
+            result.map(|_| ()).map_err(|err| {
+                log_router_failure("otap", &self.tenant_id, &err);
+                err.into_ingest_error()
+            })
         })
     }
 }
@@ -400,6 +426,29 @@ impl RouterOtapFlightService {
     pub fn into_server(self) -> FlightServiceServer<Self> {
         let max_msg_bytes = self.otap_config.max_batch_bytes();
         FlightServiceServer::new(self).max_decoding_message_size(max_msg_bytes)
+    }
+
+    async fn do_put_for_tenant(
+        &self,
+        request: TonicRequest<Streaming<FlightData>>,
+    ) -> Result<TonicResponse<<Self as FlightService>::DoPutStream>, Status> {
+        let override_tenant = {
+            let tenant = extract_grpc_tenant(request.metadata(), &self.default_tenant)?;
+            (tenant != self.default_tenant).then(|| tenant.to_owned())
+        };
+        match override_tenant {
+            None => self.default_inner.do_put(request).await,
+            Some(tenant) => {
+                // `OtapFlightService::do_put` already builds per-stream normalizer state, so
+                // binding the validated tenant on a stream-scoped sink avoids cross-tenant mixing
+                // without changing the core `OtapBatchSink` trait.
+                let inner = OtapFlightService::new(
+                    self.otap_config.clone(),
+                    Arc::new(RouterOtapSink::new(Arc::clone(&self.router), tenant)),
+                );
+                inner.do_put(request).await
+            }
+        }
     }
 }
 
@@ -461,21 +510,21 @@ impl FlightService for RouterOtapFlightService {
     ) -> Result<TonicResponse<Self::DoPutStream>, Status> {
         // TODO(bwplotka): #97 Hold a cross-connection stream permit inside the returned
         // `DoPutStream` so long-lived OTAP streams stay bounded across connections.
-        let override_tenant = {
-            let tenant = extract_grpc_tenant(request.metadata(), &self.default_tenant)?;
-            (tenant != self.default_tenant).then(|| tenant.to_owned())
-        };
-        match override_tenant {
-            None => self.default_inner.do_put(request).await,
-            Some(tenant) => {
-                // `OtapFlightService::do_put` already builds per-stream normalizer state, so
-                // binding the validated tenant on a stream-scoped sink avoids cross-tenant mixing
-                // without changing the core `OtapBatchSink` trait.
-                let inner = OtapFlightService::new(
-                    self.otap_config.clone(),
-                    Arc::new(RouterOtapSink::new(Arc::clone(&self.router), tenant)),
-                );
-                inner.do_put(request).await
+        let result = self.do_put_for_tenant(request).await;
+        match result {
+            Ok(resp) => {
+                let router = Arc::clone(&self.router);
+                Ok(resp.map(|acks| -> Self::DoPutStream {
+                    Box::pin(acks.inspect(move |ack| {
+                        let code = ack.as_ref().map_or_else(Status::code, |_| Code::Ok);
+                        router.metrics().otap.count(format!("{code:?}"));
+                    }))
+                }))
+            }
+            Err(status) => {
+                let code = status.code();
+                self.router.metrics().otap.count(format!("{code:?}"));
+                Err(status)
             }
         }
     }

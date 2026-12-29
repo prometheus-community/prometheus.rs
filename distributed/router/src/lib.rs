@@ -20,10 +20,11 @@
 
 mod discovery;
 mod forward;
+mod metrics;
 mod server;
 mod shard;
 
-pub use discovery::{DnsDiscovery, PeerDiscovery, StaticDiscovery};
+pub use discovery::{DiscoveryLookups, DnsDiscovery, PeerDiscovery, StaticDiscovery};
 pub use forward::{
     DEFAULT_FORWARD_TIMEOUT, FlightForwarder, ForwardError, ShardForwarder,
     validate_ingester_endpoint,
@@ -43,6 +44,8 @@ use arrow_array::RecordBatch;
 use futures_util::future::join_all;
 use prometheus_ingest::IngestError;
 use thiserror::Error;
+
+use crate::metrics::Metrics;
 
 /// Failure details for one target `prom-ingester` shard during fan-out.
 #[derive(Debug)]
@@ -204,6 +207,7 @@ pub struct Router {
     shard_router: Arc<dyn ShardRouter>,
     forwarder: Arc<dyn ShardForwarder>,
     shard_by_labels: ShardByLabels,
+    metrics: Metrics,
 }
 
 impl Router {
@@ -241,7 +245,17 @@ impl Router {
             shard_router,
             forwarder,
             shard_by_labels,
+            metrics: Metrics::default(),
         }
+    }
+
+    pub(crate) fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
+    /// Returns the metrics of this router in the Prometheus text format.
+    pub(crate) fn render_metrics(&self) -> String {
+        self.metrics.render(self.discovery.as_ref())
     }
 
     /// Returns the configured [`ShardByLabels`].
@@ -293,8 +307,11 @@ impl Router {
             let peer = peers[peer_idx].clone();
             let forwarder = Arc::clone(&self.forwarder);
             let tenant = tenant_id.to_owned();
+            let requests = self.metrics.ingester(&peer, &peers);
             async move {
+                let in_flight = requests.start();
                 let res = forwarder.forward(&peer, &tenant, shard_batch).await;
+                in_flight.finish(if res.is_ok() { "success" } else { "error" });
                 (peer, res)
             }
         });

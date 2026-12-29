@@ -797,6 +797,99 @@ async fn target_sharding_with_stateless_sub_shard_splits_whale_target_across_ing
     h2.abort();
 }
 
+async fn scrape(app: &axum::Router) -> String {
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[track_caller]
+fn assert_metrics(text: &str, expected: &[&str]) {
+    for line in expected {
+        assert!(
+            text.lines().any(|l| l == *line),
+            "missing {line} in\n{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn metrics_cover_remote_write_requests_and_ingesters() {
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    let discovery = Arc::new(StaticDiscovery::new(vec![p0]));
+    let router = Arc::new(Router::new(
+        Arc::clone(&discovery) as Arc<dyn prometheus_router::PeerDiscovery>
+    ));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+    let write = |body: Vec<u8>| {
+        app.clone().oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    let valid = encode_rw2_snappy(&[("up", "api", "pod-1", &[(1_000, 1.0), (2_000, 1.0)])]);
+
+    assert_metrics(
+        &scrape(&app).await,
+        &[
+            "prometheus_router_ingesters 1",
+            "prometheus_router_ingester_requests_total{ingester=\"ingester-0\",result=\"error\"} 0",
+            "prometheus_router_received_samples_total{protocol=\"remote_write\"} 0",
+        ],
+    );
+
+    assert_eq!(write(valid.clone()).await.unwrap().status(), 204);
+    assert_eq!(write(b"garbage".to_vec()).await.unwrap().status(), 400);
+    ing0.set_fail(Some(|| IngestError::Unavailable("restarting".to_owned())));
+    assert_eq!(write(valid.clone()).await.unwrap().status(), 503);
+    ing0.set_fail(None);
+    // The client goes away while the ingester hangs.
+    ing0.set_hang(true);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), write(valid))
+            .await
+            .is_err()
+    );
+
+    let text = scrape(&app).await;
+    assert_metrics(
+        &text,
+        &[
+            "prometheus_router_remote_write_requests_total{code=\"204\"} 1",
+            "prometheus_router_remote_write_requests_total{code=\"400\"} 1",
+            "prometheus_router_remote_write_requests_total{code=\"503\"} 1",
+            "prometheus_router_remote_write_requests_total{code=\"canceled\"} 1",
+            "prometheus_router_remote_write_request_duration_seconds_count 4",
+            "prometheus_router_received_samples_total{protocol=\"remote_write\"} 6",
+            "prometheus_router_written_samples_total{protocol=\"remote_write\"} 2",
+            "prometheus_router_ingester_requests_total{ingester=\"ingester-0\",result=\"success\"} 1",
+            "prometheus_router_ingester_requests_total{ingester=\"ingester-0\",result=\"error\"} 1",
+            "prometheus_router_ingester_requests_total{ingester=\"ingester-0\",result=\"canceled\"} 1",
+            "prometheus_router_ingester_request_duration_seconds_count{ingester=\"ingester-0\"} 3",
+        ],
+    );
+
+    discovery.update(Vec::new());
+    let text = scrape(&app).await;
+    assert_metrics(&text, &["prometheus_router_ingesters 0"]);
+    assert!(!text.contains("ingester-0"), "{text}");
+    h0.abort();
+}
+
 #[tokio::test]
 async fn rw2_rejects_non_ascii_tenant_header_without_falling_back_to_default() {
     let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
@@ -932,6 +1025,31 @@ async fn otap_flight_honors_x_scope_orgid_metadata_and_rejects_invalid_values() 
         .filter(|(t, _)| t == prometheus_ingest::DEFAULT_TENANT_ID)
         .count();
     assert_eq!(default_total, metrics.len());
+
+    // A stream that fails to decode never reaches the sink, but counts as well.
+    let garbage = arrow_flight::FlightData {
+        data_header: vec![1, 2, 3].into(),
+        ..Default::default()
+    };
+    let mut acks = client
+        .do_put(futures_util::stream::iter([garbage]))
+        .await
+        .unwrap()
+        .into_inner();
+    let decode_code = acks.message().await.unwrap_err().code();
+
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+    assert_eq!(decode_code, tonic::Code::InvalidArgument);
+    assert_metrics(
+        &scrape(&app).await,
+        &[
+            "prometheus_router_otap_batches_total{code=\"Ok\"} 2",
+            "prometheus_router_otap_batches_total{code=\"InvalidArgument\"} 2",
+            "prometheus_router_otap_batch_duration_seconds_count 2",
+            "prometheus_router_received_samples_total{protocol=\"otap\"} 10",
+            "prometheus_router_written_samples_total{protocol=\"otap\"} 10",
+        ],
+    );
 
     flight_handle.abort();
     h0.abort();
