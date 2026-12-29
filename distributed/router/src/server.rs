@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::{
-    Action, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo, HandshakeRequest, PollInfo,
-    SchemaResult, Ticket,
+    Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
+    HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
 use axum::Router as AxumRouter;
 use axum::body::{Body, Bytes, HttpBody};
@@ -30,7 +30,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use prometheus_ingest::{
     DEFAULT_TENANT_ID, IngestError, IngestStats, OtapBatchSink, OtapConfig, OtapFlightService,
     PromBatch, Rw2Config, Rw2Decoder, Rw2ResponseHeaders, TENANT_HEADER,
@@ -136,7 +136,11 @@ async fn rw2_write_handler(
     let metrics = &state.router.metrics().remote_write;
     let in_flight = metrics.start();
     let resp = handle_rw2_write(&state, &headers, body).await;
-    in_flight.finish(metrics.requests(resp.status().as_str()));
+    if resp.status() == StatusCode::NO_CONTENT {
+        in_flight.finish_ok();
+    } else {
+        in_flight.finish_code(metrics::http_code(resp.status()));
+    }
     resp
 }
 
@@ -347,18 +351,17 @@ fn attach_rw2_headers(headers: &mut HeaderMap, rw2: Rw2ResponseHeaders) {
     }
 }
 
-/// [`OtapBatchSink`] adapter that forwards normalized OTAP batches through [`Router`].
-///
-/// Counts only successful batches in the metrics. [`RouterOtapFlightService`] counts the failed ones.
-pub struct RouterOtapSink {
+// [`OtapBatchSink`] adapter that forwards normalized OTAP batches through [`Router`].
+// Kept private to this module because `RouterOtapFlightService` owns both tenant extraction and
+// error counting (including decode errors that never reach the sink).
+struct RouterOtapSink {
     router: Arc<Router>,
     tenant_id: String,
 }
 
 impl RouterOtapSink {
-    /// Creates an OTAP sink routing incoming batches under `tenant_id`.
     #[must_use]
-    pub fn new(router: Arc<Router>, tenant_id: impl Into<String>) -> Self {
+    fn new(router: Arc<Router>, tenant_id: impl Into<String>) -> Self {
         Self {
             router,
             tenant_id: tenant_id.into(),
@@ -383,7 +386,7 @@ impl OtapBatchSink for RouterOtapSink {
                 })
                 .await;
             match &result {
-                Ok(_) => in_flight.finish(otap.requests(metrics::OTAP_OK)),
+                Ok(_) => in_flight.finish_ok(),
                 // `RouterOtapFlightService` counts all errors, because batches that fail to decode
                 // do not get here.
                 Err(_) => in_flight.finish_uncounted(),
@@ -467,15 +470,17 @@ impl RouterOtapFlightService {
     }
 }
 
+type BoxedStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+
 #[tonic::async_trait]
 impl FlightService for RouterOtapFlightService {
-    type HandshakeStream = <InnerFlight as FlightService>::HandshakeStream;
-    type ListFlightsStream = <InnerFlight as FlightService>::ListFlightsStream;
-    type DoGetStream = <InnerFlight as FlightService>::DoGetStream;
-    type DoPutStream = <InnerFlight as FlightService>::DoPutStream;
-    type DoActionStream = <InnerFlight as FlightService>::DoActionStream;
-    type ListActionsStream = <InnerFlight as FlightService>::ListActionsStream;
-    type DoExchangeStream = <InnerFlight as FlightService>::DoExchangeStream;
+    type HandshakeStream = BoxedStream<HandshakeResponse>;
+    type ListFlightsStream = BoxedStream<FlightInfo>;
+    type DoGetStream = BoxedStream<FlightData>;
+    type DoPutStream = BoxedStream<PutResult>;
+    type DoActionStream = BoxedStream<arrow_flight::Result>;
+    type ListActionsStream = BoxedStream<ActionType>;
+    type DoExchangeStream = BoxedStream<FlightData>;
 
     async fn handshake(
         &self,
@@ -529,8 +534,10 @@ impl FlightService for RouterOtapFlightService {
         // Successful batches are counted by `RouterOtapSink`, because empty flushes are
         // acknowledged as well.
         let count_error = move |status: &Status| {
-            let code = format!("{:?}", status.code());
-            router.metrics().otap.requests(code).inc();
+            router
+                .metrics()
+                .otap
+                .inc_code(metrics::grpc_code(status.code()));
         };
         match self.do_put_for_tenant(request).await {
             Ok(resp) => Ok(resp.map(|acks| -> Self::DoPutStream {

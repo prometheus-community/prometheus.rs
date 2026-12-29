@@ -13,11 +13,13 @@
 
 //! Metrics of the router, served on `/metrics` in the Prometheus text format.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
+use axum::http::StatusCode;
 use prometheus_client::collector::Collector;
 pub(crate) use prometheus_client::encoding::prometheus_text::CONTENT_TYPE;
 use prometheus_client::encoding::{
@@ -42,8 +44,14 @@ const BUCKETS: [f64; 12] = [
 /// Outcome of a request that was dropped before it completed, usually because the client went away.
 const CANCELED: &str = "canceled";
 
+/// HTTP status code of a successful Remote Write 2.0 request.
+const HTTP_OK: &str = "204";
+
 /// HTTP status codes of the Remote Write handler.
-const HTTP_CODES: [&str; 8] = ["204", "400", "408", "413", "415", "429", "500", "503"];
+const HTTP_CODES: [&str; 8] = [HTTP_OK, "400", "408", "413", "415", "429", "500", "503"];
+
+/// Outcome of an OTAP batch that was written.
+const OTAP_OK: &str = "OK";
 
 /// gRPC status codes of `IngestError::grpc_status`, and `OutOfRange`, which tonic returns for frames
 /// that are too large.
@@ -56,8 +64,37 @@ const GRPC_CODES: [&str; 6] = [
     "OutOfRange",
 ];
 
-/// Outcome of an OTAP batch that was written.
-pub(crate) const OTAP_OK: &str = "OK";
+/// Maps an HTTP status code to its `code` label without allocating for known codes.
+pub(crate) fn http_code(status: StatusCode) -> Cow<'static, str> {
+    match status.as_u16() {
+        204 => Cow::Borrowed(HTTP_OK),
+        400 => Cow::Borrowed("400"),
+        408 => Cow::Borrowed("408"),
+        413 => Cow::Borrowed("413"),
+        415 => Cow::Borrowed("415"),
+        429 => Cow::Borrowed("429"),
+        500 => Cow::Borrowed("500"),
+        503 => Cow::Borrowed("503"),
+        _ => Cow::Owned(status.as_str().to_owned()),
+    }
+}
+
+/// Maps a gRPC status code to its `code` label.
+///
+/// [`tonic::Code::Cancelled`] maps to [`CANCELED`] so stream resets and dropped futures share one
+/// series.
+pub(crate) fn grpc_code(code: tonic::Code) -> Cow<'static, str> {
+    match code {
+        tonic::Code::Ok => Cow::Borrowed(OTAP_OK),
+        tonic::Code::Cancelled => Cow::Borrowed(CANCELED),
+        tonic::Code::InvalidArgument => Cow::Borrowed("InvalidArgument"),
+        tonic::Code::ResourceExhausted => Cow::Borrowed("ResourceExhausted"),
+        tonic::Code::Unavailable => Cow::Borrowed("Unavailable"),
+        tonic::Code::Internal => Cow::Borrowed("Internal"),
+        tonic::Code::OutOfRange => Cow::Borrowed("OutOfRange"),
+        other => Cow::Owned(format!("{other:?}")),
+    }
+}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct VersionLabel {
@@ -66,7 +103,7 @@ struct VersionLabel {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct CodeLabel {
-    code: String,
+    code: Cow<'static, str>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -97,16 +134,17 @@ impl Metrics {
 
         let received = Family::<ProtocolLabel, Counter>::default();
         let written = Family::<ProtocolLabel, Counter>::default();
-        let ingress = |protocol, codes| {
+        let ingress = |protocol, ok_code, codes| {
             let protocol = ProtocolLabel { protocol };
             Ingress::new(
+                ok_code,
                 codes,
                 received.get_or_create_owned(&protocol),
                 written.get_or_create_owned(&protocol),
             )
         };
-        let remote_write = ingress("remote_write", &HTTP_CODES[..]);
-        let otap = ingress("otap", &GRPC_CODES[..]);
+        let remote_write = ingress("remote_write", HTTP_OK, &HTTP_CODES[..]);
+        let otap = ingress("otap", OTAP_OK, &GRPC_CODES[..]);
 
         registry.register(
             "remote_write_requests",
@@ -137,7 +175,7 @@ impl Metrics {
 
         let ingesters = Arc::new(Ingesters {
             discovery,
-            known: Mutex::default(),
+            known: RwLock::default(),
         });
         registry.register_collector(Box::new(Arc::clone(&ingesters)));
 
@@ -149,17 +187,51 @@ impl Metrics {
         }
     }
 
-    /// Returns the metrics of the ingester `id`.
+    /// Returns the metrics for each peer referenced by `peer_indices`, taking one shared read lock
+    /// in the common case.
     ///
-    /// The caller can hold an older list of peers than discovery. If `id` is gone in the meantime,
-    /// the result is not part of the output, so that it neither brings its series back nor resets
-    /// those of the current ingesters.
-    pub(crate) fn ingester(&self, id: &str) -> Forwards {
-        let mut known = lock(&self.ingesters.known);
-        if !known.contains_key(id) {
-            sync_ingesters(&mut known, &self.ingesters.discovery.peers());
+    /// The caller can hold an older list of peers than discovery. Any peer that is gone in the
+    /// meantime gets `None`, so that it neither brings its series back nor allocates throwaway
+    /// metrics.
+    pub(crate) fn ingesters_for(
+        &self,
+        peers: &[Peer],
+        peer_indices: impl ExactSizeIterator<Item = usize> + Clone,
+    ) -> Vec<Option<Arc<Forwards>>> {
+        let mut out = Vec::with_capacity(peer_indices.len());
+        let mut missing = false;
+        {
+            let known = read_lock(&self.ingesters.known);
+            for idx in peer_indices.clone() {
+                let entry = known.get(&peers[idx].id).cloned();
+                missing |= entry.is_none();
+                out.push(entry);
+            }
         }
-        known.get(id).cloned().unwrap_or_else(Forwards::new)
+        if !missing {
+            return out;
+        }
+
+        // Fetch current discovery outside the `known` lock to check if any missing id is live.
+        // Stale snapshots during DNS churn take no write lock and allocate no throwaway metrics.
+        let current = self.ingesters.discovery.peers();
+        let has_new_peer = peer_indices
+            .clone()
+            .zip(&out)
+            .any(|(idx, entry)| entry.is_none() && current.iter().any(|p| p.id == peers[idx].id));
+        if !has_new_peer {
+            return out;
+        }
+
+        let mut known = write_lock(&self.ingesters.known);
+        // Re-read discovery under the write lock so an older snapshot cannot evict a peer that
+        // was added after `current` was fetched.
+        let current = self.ingesters.discovery.peers();
+        sync_ingesters(&mut known, &current);
+        for (idx, entry) in peer_indices.zip(&mut out) {
+            *entry = known.get(&peers[idx].id).cloned();
+        }
+        out
     }
 
     /// Writes all metrics in the Prometheus text format.
@@ -174,6 +246,8 @@ impl Metrics {
 /// Metrics of one ingress protocol.
 pub(crate) struct Ingress {
     requests: Family<CodeLabel, Counter>,
+    canceled: Counter,
+    ok: Counter,
     duration: Histogram,
     /// Samples of decoded batches, before they are routed.
     pub(crate) received: Counter,
@@ -184,28 +258,100 @@ pub(crate) struct Ingress {
 impl Ingress {
     /// Starts `codes` and [`CANCELED`] at zero, because `rate()` cannot see the first event of a
     /// series that starts at one.
-    fn new(codes: &[&str], received: Counter, written: Counter) -> Self {
-        let ingress = Self {
-            requests: Family::default(),
+    fn new(
+        ok_code: &'static str,
+        codes: &[&'static str],
+        received: Counter,
+        written: Counter,
+    ) -> Self {
+        let requests = Family::<CodeLabel, Counter>::default();
+        for &code in codes.iter().chain([&CANCELED]) {
+            let label = CodeLabel {
+                code: Cow::Borrowed(code),
+            };
+            let _ = requests.get_or_create(&label);
+        }
+        let canceled = requests.get_or_create_owned(&CodeLabel {
+            code: Cow::Borrowed(CANCELED),
+        });
+        let ok = requests.get_or_create_owned(&CodeLabel {
+            code: Cow::Borrowed(ok_code),
+        });
+        Self {
+            requests,
+            canceled,
+            ok,
             duration: Histogram::new(BUCKETS),
             received,
             written,
-        };
-        for code in codes.iter().chain([&CANCELED]) {
-            ingress.requests(*code);
         }
-        ingress
     }
 
-    /// Returns the counter of the requests that ended with `code`.
-    pub(crate) fn requests(&self, code: impl Into<String>) -> Counter {
-        let label = CodeLabel { code: code.into() };
-        self.requests.get_or_create_owned(&label)
+    /// Increments the counter of the requests that ended with `code`.
+    pub(crate) fn inc_code(&self, code: Cow<'static, str>) {
+        let label = CodeLabel { code };
+        self.requests.get_or_create(&label).inc();
     }
 
     /// Starts measuring a request. Dropping the result counts the request as canceled.
-    pub(crate) fn start(&self) -> InFlight {
-        InFlight::new(self.duration.clone(), self.requests(CANCELED))
+    pub(crate) fn start(&self) -> IngressInFlight<'_> {
+        IngressInFlight {
+            start: Instant::now(),
+            ingress: self,
+            outcome: IngressOutcome::Canceled,
+        }
+    }
+}
+
+enum IngressOutcome {
+    Canceled,
+    Ok,
+    Code(Cow<'static, str>),
+    Uncounted,
+}
+
+/// An ingress request being measured.
+#[must_use]
+pub(crate) struct IngressInFlight<'a> {
+    start: Instant,
+    ingress: &'a Ingress,
+    outcome: IngressOutcome,
+}
+
+impl IngressInFlight<'_> {
+    /// Measures the request and increments the success counter without looking up the family map.
+    pub(crate) fn finish_ok(mut self) {
+        self.outcome = IngressOutcome::Ok;
+    }
+
+    /// Measures the request and increments the counter for `code`.
+    pub(crate) fn finish_code(mut self, code: Cow<'static, str>) {
+        self.outcome = IngressOutcome::Code(code);
+    }
+
+    /// Measures the request only, because the caller counts it.
+    pub(crate) fn finish_uncounted(mut self) {
+        self.outcome = IngressOutcome::Uncounted;
+    }
+}
+
+impl Drop for IngressInFlight<'_> {
+    fn drop(&mut self) {
+        self.ingress
+            .duration
+            .observe(self.start.elapsed().as_secs_f64());
+        match &self.outcome {
+            IngressOutcome::Canceled => {
+                self.ingress.canceled.inc();
+            }
+            IngressOutcome::Ok => {
+                self.ingress.ok.inc();
+            }
+            IngressOutcome::Code(code) => {
+                self.ingress.inc_code(code.clone());
+            }
+            IngressOutcome::Uncounted => {}
+        }
     }
 }
 
@@ -213,7 +359,7 @@ impl Ingress {
 struct Ingesters {
     discovery: Arc<dyn PeerDiscovery>,
     /// Metrics by [`Peer::id`].
-    known: Mutex<BTreeMap<String, Forwards>>,
+    known: RwLock<BTreeMap<String, Arc<Forwards>>>,
 }
 
 impl fmt::Debug for Ingesters {
@@ -224,15 +370,27 @@ impl fmt::Debug for Ingesters {
 
 impl Collector for Ingesters {
     fn encode(&self, mut encoder: DescriptorEncoder) -> fmt::Result {
-        // One snapshot for all metrics, because the peers can change at any time.
-        let (peers, ingesters) = {
-            let mut known = lock(&self.known);
+        // One snapshot for all metrics, because the peers can change at any time. Reading
+        // discovery under the write lock ensures a concurrent scrape cannot prune a newly added
+        // peer using an older snapshot.
+        let ingesters: Vec<(String, Arc<Forwards>)> = {
+            let mut known = write_lock(&self.known);
             let peers = self.discovery.peers();
-            sync_ingesters(&mut known, &peers);
-            (peers.len() as u64, known.clone())
+            if peers.is_empty() {
+                // Skip pruning on an empty snapshot so a brief empty discovery result does not
+                // reset counters, matching `Router::route_batch`. Still expose zero ingester
+                // series so they agree with `prometheus_router_ingesters 0`.
+                Vec::new()
+            } else {
+                sync_ingesters(&mut known, &peers);
+                known
+                    .iter()
+                    .map(|(id, forwards)| (id.clone(), Arc::clone(forwards)))
+                    .collect()
+            }
         };
 
-        ConstGauge::new(peers).encode(encoder.encode_descriptor(
+        ConstGauge::new(ingesters.len() as u64).encode(encoder.encode_descriptor(
             "ingesters",
             "Ingesters currently known from discovery.",
             None,
@@ -286,21 +444,26 @@ impl Collector for Ingesters {
 }
 
 /// Removes ingesters that are gone and adds new ones.
-fn sync_ingesters(known: &mut BTreeMap<String, Forwards>, peers: &[Peer]) {
+///
+/// Skips pruning when `peers` is empty so a transient empty discovery snapshot does not reset
+/// existing counters.
+fn sync_ingesters(known: &mut BTreeMap<String, Arc<Forwards>>, peers: &[Peer]) {
+    if peers.is_empty() {
+        return;
+    }
     let ids: HashSet<&str> = peers.iter().map(|p| p.id.as_str()).collect();
     known.retain(|id, _| ids.contains(id.as_str()));
     for id in ids {
         if !known.contains_key(id) {
-            known.insert(id.to_owned(), Forwards::new());
+            known.insert(id.to_owned(), Arc::new(Forwards::new()));
         }
     }
 }
 
 /// Metrics of the batches forwarded to one ingester.
-#[derive(Clone)]
 pub(crate) struct Forwards {
-    pub(crate) success: Counter,
-    pub(crate) error: Counter,
+    success: Counter,
+    error: Counter,
     canceled: Counter,
     duration: Histogram,
 }
@@ -314,53 +477,63 @@ impl Forwards {
             duration: Histogram::new(BUCKETS),
         }
     }
-
-    /// Starts measuring a forward. Dropping the result counts the forward as canceled.
-    pub(crate) fn start(&self) -> InFlight {
-        InFlight::new(self.duration.clone(), self.canceled.clone())
-    }
 }
 
-/// A request being measured.
+enum ForwardOutcome {
+    Canceled,
+    Success,
+    Error,
+}
+
+/// A shard forward being measured. Dropping before [`Self::finish`] counts it as canceled.
 #[must_use]
-pub(crate) struct InFlight {
-    start: Instant,
-    duration: Histogram,
-    /// Incremented on drop.
-    outcome: Option<Counter>,
+pub(crate) struct ForwardInFlight {
+    inner: Option<(Instant, Arc<Forwards>)>,
+    outcome: ForwardOutcome,
 }
 
-impl InFlight {
-    fn new(duration: Histogram, canceled: Counter) -> Self {
+impl ForwardInFlight {
+    pub(crate) fn start(forwards: Option<Arc<Forwards>>) -> Self {
         Self {
-            start: Instant::now(),
-            duration,
-            outcome: Some(canceled),
+            inner: forwards.map(|f| (Instant::now(), f)),
+            outcome: ForwardOutcome::Canceled,
         }
     }
 
-    /// Measures the request and increments `outcome`.
-    pub(crate) fn finish(mut self, outcome: Counter) {
-        self.outcome = Some(outcome);
-    }
-
-    /// Measures the request only, because the caller counts it.
-    pub(crate) fn finish_uncounted(mut self) {
-        self.outcome = None;
+    pub(crate) fn finish(mut self, ok: bool) {
+        self.outcome = if ok {
+            ForwardOutcome::Success
+        } else {
+            ForwardOutcome::Error
+        };
     }
 }
 
-impl Drop for InFlight {
+impl Drop for ForwardInFlight {
     fn drop(&mut self) {
-        self.duration.observe(self.start.elapsed().as_secs_f64());
-        if let Some(outcome) = &self.outcome {
-            outcome.inc();
+        if let Some((start, forwards)) = &self.inner {
+            forwards.duration.observe(start.elapsed().as_secs_f64());
+            match self.outcome {
+                ForwardOutcome::Success => {
+                    forwards.success.inc();
+                }
+                ForwardOutcome::Error => {
+                    forwards.error.inc();
+                }
+                ForwardOutcome::Canceled => {
+                    forwards.canceled.inc();
+                }
+            }
         }
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -375,17 +548,19 @@ mod tests {
         let metrics = Metrics::new(Arc::new(StaticDiscovery::default()));
         let otap = &metrics.otap;
         drop(otap.start());
-        otap.start().finish(otap.requests(OTAP_OK));
+        otap.start().finish_ok();
         otap.start().finish_uncounted();
+        otap.inc_code(grpc_code(tonic::Code::Cancelled));
         let text = metrics.render();
         for line in [
             "prometheus_router_otap_batches_total{code=\"OK\"} 1\n",
             "prometheus_router_otap_batches_total{code=\"Internal\"} 0\n",
-            "prometheus_router_otap_batches_total{code=\"canceled\"} 1\n",
+            "prometheus_router_otap_batches_total{code=\"canceled\"} 2\n",
             "prometheus_router_otap_batch_duration_seconds_count 3\n",
         ] {
             assert!(text.contains(line), "missing {line} in\n{text}");
         }
+        assert!(!text.contains("code=\"Cancelled\""), "{text}");
     }
 
     /// Loses its only peer after the first call.
@@ -415,34 +590,145 @@ mod tests {
     }
 
     #[test]
+    fn empty_discovery_hides_series_without_resetting_counters() {
+        let a = Peer::new("a", "http://a:1");
+        let discovery = Arc::new(StaticDiscovery::new(vec![a.clone()]));
+        let metrics = Metrics::new(Arc::clone(&discovery) as Arc<dyn PeerDiscovery>);
+        let forwards = metrics.ingesters_for(std::slice::from_ref(&a), std::iter::once(0));
+        ForwardInFlight::start(forwards[0].clone()).finish(true);
+        assert!(
+            metrics
+                .render()
+                .contains("forwards_total{ingester=\"a\",result=\"success\"} 1\n")
+        );
+
+        // Transient empty discovery snapshot: scrape exposes 0 ingesters and no series,
+        // without pruning `known`.
+        discovery.update(Vec::new());
+        let empty = metrics.render();
+        assert!(empty.contains("prometheus_router_ingesters 0\n"), "{empty}");
+        assert!(!empty.contains("ingester=\"a\""), "{empty}");
+
+        // Once the same ingester returns, its counter continues from 1 instead of resetting.
+        discovery.update(vec![a]);
+        let restored = metrics.render();
+        assert!(
+            restored.contains("prometheus_router_ingesters 1\n"),
+            "{restored}"
+        );
+        assert!(
+            restored.contains("forwards_total{ingester=\"a\",result=\"success\"} 1\n"),
+            "{restored}"
+        );
+    }
+
+    #[test]
+    fn stale_slow_path_does_not_evict_newly_discovered_peer() {
+        use std::sync::{Barrier, Mutex};
+
+        struct RacingDiscovery {
+            first: Mutex<Option<Vec<Peer>>>,
+            paused_in_first: Barrier,
+            resume_first: Barrier,
+            current: Peer,
+        }
+
+        impl PeerDiscovery for RacingDiscovery {
+            fn peers(&self) -> Vec<Peer> {
+                let first = self.first.lock().unwrap().take();
+                if let Some(first) = first {
+                    self.paused_in_first.wait();
+                    self.resume_first.wait();
+                    return first;
+                }
+                vec![self.current.clone()]
+            }
+        }
+
+        let a = Peer::new("a", "http://a:1");
+        let b = Peer::new("b", "http://b:1");
+        let discovery = Arc::new(RacingDiscovery {
+            first: Mutex::new(Some(vec![a.clone()])),
+            paused_in_first: Barrier::new(2),
+            resume_first: Barrier::new(2),
+            current: b.clone(),
+        });
+        let metrics = Arc::new(Metrics::new(
+            Arc::clone(&discovery) as Arc<dyn PeerDiscovery>
+        ));
+
+        // Thread 1 misses `a` in `known`, drops the read lock, and pauses inside its pre-lock
+        // `discovery.peers()` call with stale snapshot `[a]`.
+        let m_bg = Arc::clone(&metrics);
+        let a_bg = a.clone();
+        let stale_route = std::thread::spawn(move || {
+            m_bg.ingesters_for(std::slice::from_ref(&a_bg), std::iter::once(0))
+        });
+
+        discovery.paused_in_first.wait();
+
+        // Meanwhile discovery has moved to `[b]` and `b` records a successful forward.
+        let forwards_b = metrics.ingesters_for(std::slice::from_ref(&b), std::iter::once(0));
+        ForwardInFlight::start(forwards_b[0].clone()).finish(true);
+        assert!(
+            metrics
+                .render()
+                .contains("forwards_total{ingester=\"b\",result=\"success\"} 1\n")
+        );
+
+        // Resume Thread 1 with its stale `[a]` snapshot; re-reading discovery under the write lock
+        // must keep `b` intact and return `None` for stale `a`.
+        discovery.resume_first.wait();
+        let stale_result = stale_route.join().unwrap();
+        assert!(stale_result[0].is_none());
+
+        let text = metrics.render();
+        assert!(
+            text.contains("forwards_total{ingester=\"b\",result=\"success\"} 1\n"),
+            "{text}"
+        );
+        assert!(!text.contains("ingester=\"a\""), "{text}");
+    }
+
+    #[test]
     fn series_of_removed_ingesters_go_away() {
         let (a, b, c) = (
             Peer::new("a", "http://a:1"),
             Peer::new("b", "http://b:1"),
             Peer::new("c", "http://c:1"),
         );
-        let discovery = Arc::new(StaticDiscovery::new(vec![a.clone(), b]));
+        let discovery = Arc::new(StaticDiscovery::new(vec![a.clone(), b.clone()]));
         let metrics = Metrics::new(Arc::clone(&discovery) as Arc<dyn PeerDiscovery>);
-        let forward = |id: &str| {
-            let forwards = metrics.ingester(id);
-            forwards.start().finish(forwards.success.clone());
+        let forward = |peer: &Peer| {
+            let forwards = metrics.ingesters_for(std::slice::from_ref(peer), std::iter::once(0));
+            let had = forwards[0].is_some();
+            ForwardInFlight::start(forwards.into_iter().next().unwrap()).finish(true);
+            had
         };
-        let b_forwards = metrics.ingester("b");
-        let on_b = b_forwards.start();
-        forward("a");
+        let b_forwards = metrics
+            .ingesters_for(std::slice::from_ref(&b), std::iter::once(0))
+            .into_iter()
+            .next()
+            .unwrap();
+        let on_b = ForwardInFlight::start(b_forwards);
+        assert!(forward(&a));
         let text = metrics.render();
         assert!(text.contains("forwards_total{ingester=\"a\",result=\"success\"} 1\n"));
         assert!(text.contains("forwards_total{ingester=\"b\",result=\"error\"} 0\n"));
 
         // A new ingester also removes the old ones, so that they do not pile up without scrapes.
-        discovery.update(vec![a, c]);
-        forward("c");
-        let ids: Vec<String> = lock(&metrics.ingesters.known).keys().cloned().collect();
+        discovery.update(vec![a, c.clone()]);
+        assert!(forward(&c));
+        let ids: Vec<String> = read_lock(&metrics.ingesters.known)
+            .keys()
+            .cloned()
+            .collect();
         assert_eq!(ids, ["a", "c"]);
 
-        // Requests that still use the old list of peers neither bring `b` back nor reset `c`.
-        on_b.finish(b_forwards.error.clone());
-        forward("b");
+        // Requests that still use the old list of peers get `None` and neither bring `b` back
+        // nor reset `c`.
+        on_b.finish(false);
+        assert!(!forward(&b));
         let text = metrics.render();
         assert!(!text.contains("ingester=\"b\""), "{text}");
         assert!(text.contains("forwards_total{ingester=\"a\",result=\"success\"} 1\n"));

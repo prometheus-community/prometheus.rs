@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,6 +58,8 @@ struct MockIngester {
     fail_mode: Mutex<Option<FailFn>>,
     fail_after: Mutex<Option<(usize, FailFn)>>,
     hang: AtomicBool,
+    hung_count: AtomicUsize,
+    hung_notify: tokio::sync::Notify,
 }
 
 impl MockIngester {
@@ -67,11 +69,23 @@ impl MockIngester {
             fail_mode: Mutex::new(None),
             fail_after: Mutex::new(None),
             hang: AtomicBool::new(false),
+            hung_count: AtomicUsize::new(0),
+            hung_notify: tokio::sync::Notify::new(),
         }
     }
 
     fn set_hang(&self, hang: bool) {
         self.hang.store(hang, Ordering::Release);
+    }
+
+    async fn wait_hung(&self, expected: usize) {
+        loop {
+            let notified = self.hung_notify.notified();
+            if self.hung_count.load(Ordering::Acquire) >= expected {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn set_fail(&self, f: Option<FailFn>) {
@@ -137,6 +151,8 @@ impl IngestSink for MockIngester {
     ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>> {
         Box::pin(async move {
             if self.hang.load(Ordering::Acquire) {
+                self.hung_count.fetch_add(1, Ordering::Release);
+                self.hung_notify.notify_waiters();
                 std::future::pending::<()>().await;
             }
             if let Some(f) = *self.fail_mode.lock().unwrap() {
@@ -859,11 +875,18 @@ async fn metrics_cover_remote_write_requests_and_ingesters() {
     ing0.set_fail(None);
     // The client goes away while the ingester hangs.
     ing0.set_hang(true);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), write(valid))
-            .await
-            .is_err()
-    );
+    {
+        let mut write_fut = Box::pin(write(valid));
+        tokio::select! {
+            resp = &mut write_fut => panic!("write finished while ingester-0 hangs: {resp:?}"),
+            () = async {
+                tokio::time::timeout(Duration::from_secs(5), ing0.wait_hung(1))
+                    .await
+                    .expect("timed out waiting for ingester-0 to receive hanging forward");
+            } => {}
+        }
+        drop(write_fut);
+    }
 
     let text = scrape(&app).await;
     assert_metrics(
@@ -891,27 +914,64 @@ async fn metrics_cover_remote_write_requests_and_ingesters() {
         .iter()
         .map(|n| (n.as_str(), "api", "pod-1", &[(1_000, 1.0)][..]))
         .collect();
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            write(encode_rw2_snappy(&series))
-        )
-        .await
-        .is_err()
-    );
-    let on_ing1 = ing1.total_samples();
+    let on_ing1 = {
+        let mut write_fut = Box::pin(write(encode_rw2_snappy(&series)));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let on_ing1 = loop {
+            let on_ing1 = ing1.total_samples();
+            if on_ing1 > 0 && ing0.hung_count.load(Ordering::Acquire) >= 2 {
+                let written = format!(
+                    "prometheus_router_written_samples_total{{protocol=\"remote_write\"}} {}",
+                    2 + on_ing1
+                );
+                if scrape(&app).await.lines().any(|l| l == written) {
+                    break on_ing1;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for ingester-1 ack and ingester-0 hang (on_ing1={on_ing1}, metrics=\n{})",
+                scrape(&app).await
+            );
+            tokio::select! {
+                resp = &mut write_fut => panic!("write finished while ingester-0 hangs: {resp:?}"),
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        };
+        drop(write_fut);
+        on_ing1
+    };
     assert!(on_ing1 > 0 && on_ing1 < 50, "{on_ing1}");
     let written = format!(
         "prometheus_router_written_samples_total{{protocol=\"remote_write\"}} {}",
         2 + on_ing1
     );
-    assert_metrics(&scrape(&app).await, &[&written]);
+    assert_metrics(
+        &scrape(&app).await,
+        &[
+            &written,
+            "prometheus_router_remote_write_requests_total{code=\"canceled\"} 2",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-1\",result=\"success\"} 1",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"canceled\"} 2",
+        ],
+    );
     h1.abort();
 
     discovery.update(Vec::new());
     let text = scrape(&app).await;
     assert_metrics(&text, &["prometheus_router_ingesters 0"]);
     assert!(!text.contains("ingester-0"), "{text}");
+
+    // When discovery recovers from a transient empty snapshot, existing counters are preserved.
+    discovery.update(vec![p0]);
+    let text = scrape(&app).await;
+    assert_metrics(
+        &text,
+        &[
+            "prometheus_router_ingesters 1",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"success\"} 1",
+        ],
+    );
     h0.abort();
 }
 

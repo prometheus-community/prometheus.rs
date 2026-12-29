@@ -30,8 +30,7 @@ pub use forward::{
     validate_ingester_endpoint,
 };
 pub use server::{
-    DEFAULT_BODY_READ_TIMEOUT, HttpState, RouterOtapFlightService, RouterOtapSink, http_router,
-    otap_flight_service,
+    DEFAULT_BODY_READ_TIMEOUT, HttpState, RouterOtapFlightService, http_router, otap_flight_service,
 };
 pub use shard::{
     Peer, RendezvousRouter, ShardByLabels, ShardKey, ShardRouter, SubShardRule,
@@ -45,7 +44,7 @@ use futures_util::future::join_all;
 use prometheus_ingest::IngestError;
 use thiserror::Error;
 
-use crate::metrics::Metrics;
+use crate::metrics::{ForwardInFlight, Metrics};
 
 /// Failure details for one target `prom-ingester` shard during fan-out.
 #[derive(Debug)]
@@ -310,27 +309,29 @@ impl Router {
         }
 
         let shards_sent = partitions.len();
-        let futs = partitions.into_iter().map(|(peer_idx, shard_batch)| {
-            let peer = peers[peer_idx].clone();
-            let forwarder = Arc::clone(&self.forwarder);
-            let tenant = tenant_id.to_owned();
-            let forwards = self.metrics.ingester(&peer.id);
-            let on_written = &on_written;
-            async move {
-                let in_flight = forwards.start();
-                let res = forwarder.forward(&peer, &tenant, shard_batch).await;
-                in_flight.finish(if res.is_ok() {
-                    forwards.success
-                } else {
-                    forwards.error
+        let shard_metrics = self
+            .metrics
+            .ingesters_for(&peers, partitions.iter().map(|(peer_idx, _)| *peer_idx));
+        let futs =
+            partitions
+                .into_iter()
+                .zip(shard_metrics)
+                .map(|((peer_idx, shard_batch), forwards)| {
+                    let peer = peers[peer_idx].clone();
+                    let forwarder = Arc::clone(&self.forwarder);
+                    let tenant = tenant_id.to_owned();
+                    let on_written = &on_written;
+                    async move {
+                        let in_flight = ForwardInFlight::start(forwards);
+                        let res = forwarder.forward(&peer, &tenant, shard_batch).await;
+                        in_flight.finish(res.is_ok());
+                        on_written(match &res {
+                            Ok(written) => *written,
+                            Err(err) => err.written_samples,
+                        });
+                        (peer, res)
+                    }
                 });
-                on_written(match &res {
-                    Ok(written) => *written,
-                    Err(err) => err.written_samples,
-                });
-                (peer, res)
-            }
-        });
 
         let results = join_all(futs).await;
         let mut written_samples = 0u64;

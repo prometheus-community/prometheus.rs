@@ -29,9 +29,14 @@ xxhash-rust.workspace = true
 
 [dev-dependencies]
 arrow-schema.workspace = true
+benchfmt.workspace = true
 snap.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tower.workspace = true
+
+[[bench]]
+name = "route"
+harness = false
 
 [lints]
 workspace = true
