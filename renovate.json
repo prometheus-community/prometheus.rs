@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
+  "extends": ["config:recommended", ":gitSignOff"],
   "schedule": ["* * 7,21 * *"],
   "timezone": "UTC",
   "prConcurrentLimit": 20,
@@ -11,8 +11,25 @@
     {
       "description": "Arrow and Parquet crates share types, so their versions must match",
       "matchManagers": ["cargo"],
-      "matchPackageNames": ["/^arrow(-|$)/", "/^parquet(-|$)/"],
+      "matchDepNames": ["/^arrow(-|$)/", "/^parquet(-|$)/"],
       "groupName": "arrow"
+    },
+    {
+      "description": "The promql-rs crates must come from one revision, and DataFusion must match the version they use",
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["/^promql-/", "datafusion"],
+      "groupName": "promql"
+    },
+    {
+      "description": "The Vortex crates must come from one revision",
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["/^vortex(-|$)/"],
+      "groupName": "vortex"
+    },
+    {
+      "description": "Changing these versions requires running `mise lock`",
+      "matchManagers": ["mise", "rust-toolchain"],
+      "enabled": false
     }
   ]
 }
