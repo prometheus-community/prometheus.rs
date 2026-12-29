@@ -12,7 +12,7 @@ The binary validates a Prometheus configuration file and serves:
 | :--- | :--- |
 | `GET\|POST /api/v1/query` | The Prometheus instant query API, over fake data. [promql-rs](https://github.com/prometheus-community/promql-rs) evaluates the PromQL. 503 while the server is not ready. |
 | `GET /-/healthy` | 200 while the process serves. |
-| `GET /-/ready` | 200 when ready. 503 while starting or stopping, with `X-Prometheus-Stopping: false` or `true`. |
+| `GET /-/ready` | 200 when ready. 503 while starting, with `X-Prometheus-Stopping: false`. New connections are refused once the shutdown starts. |
 
 There is no ingestion and no storage yet. The configuration is checked at startup and then not used: nothing is scraped, and rule files are not read.
 

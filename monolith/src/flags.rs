@@ -97,6 +97,7 @@ impl Flags {
         let mut route_prefix = None;
         let mut ignored = Vec::new();
         let mut help = false;
+        let mut repeated_flag = None;
 
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -104,8 +105,8 @@ impl Flags {
                 Some((name, value)) => (name, Some(value.to_owned())),
                 None => (arg.as_str(), None),
             };
-            // Go reports an error anywhere on the command line before it shows
-            // the help, so keep going.
+            // Go reports a syntax error anywhere on the command line before it
+            // shows the help, so keep going.
             if matches!(name, "-h" | "--help") && inline.is_none() {
                 help = true;
                 continue;
@@ -146,13 +147,17 @@ impl Flags {
                 }
             };
             if repeated {
-                return Err(FlagError::Invalid(format!(
-                    "flag '{name}' cannot be repeated"
-                )));
+                repeated_flag = Some(name.to_owned());
             }
         }
         if help {
             return Ok(Parsed::Help);
+        }
+        // Go checks this last, so the help, the version and syntax errors win.
+        if let Some(name) = repeated_flag {
+            return Err(FlagError::Invalid(format!(
+                "flag '{name}' cannot be repeated"
+            )));
         }
 
         if listen_addresses.is_empty() {
@@ -230,7 +235,14 @@ fn external_url_path(url: &str) -> Result<String, String> {
     if !(is_path || url.starts_with("http://") || url.starts_with("https://")) {
         return Err("must start with http://, https:// or a single /".to_owned());
     }
+    if url.ends_with(['"', '\'']) {
+        return Err("must not end with a quote".to_owned());
+    }
     let uri: Uri = url.parse().map_err(|e| format!("{e}"))?;
+    let is_escape = |s: &str| s.len() >= 2 && s.bytes().take(2).all(|b| b.is_ascii_hexdigit());
+    if !uri.path().split('%').skip(1).all(is_escape) {
+        return Err("invalid % escape in the path".to_owned());
+    }
     Ok(uri.path().to_owned())
 }
 
@@ -289,6 +301,15 @@ mod tests {
         assert_eq!(parse(&["-h"]), Ok(Parsed::Help));
         assert_eq!(parse(&["--version"]), Ok(Parsed::Version));
         assert_eq!(parse(&["--version", "--bogus"]), Ok(Parsed::Version));
+        let repeated = ["--config.file=a", "--config.file=b"];
+        assert_eq!(
+            parse(&[repeated[0], repeated[1], "--help"]),
+            Ok(Parsed::Help)
+        );
+        assert_eq!(
+            parse(&[repeated[0], repeated[1], "--version"]),
+            Ok(Parsed::Version)
+        );
     }
 
     // Go exits with 1 for these and with 2 for a repeated flag.
@@ -307,6 +328,8 @@ mod tests {
             &["--help", "--bogus"],
             &["--bogus", "--help"],
             &["--bogus", "--version"],
+            &["--config.file=a", "--config.file=b", "--bogus"],
+            &["--config.file=a", "--config.file=b", "--web.route-prefix"],
         ] {
             assert!(matches!(parse(args), Err(FlagError::Syntax(_))), "{args:?}");
         }
@@ -378,6 +401,7 @@ mod tests {
             ("http://proxy.com/prometheus/", "/prometheus"),
             ("http://p//a//b//", "/a//b"),
             ("http://h/x?y=/z#/f", "/x"),
+            ("http://h/x?y=%zz", "/x"),
             ("http://h?x=/y", "/"),
             ("http://u:p@h:80/x", "/x"),
             ("http://[::1]:9090/x", "/x"),
@@ -399,6 +423,11 @@ mod tests {
             "http://h:80:80/x",
             "ht!tp://h/x",
             "ftp://h/x",
+            "http://h/%zz",
+            "http://h/%2z",
+            "http://h/x%",
+            "http://h/?a='",
+            "http://h/x\"",
             // `Uri` accepts these, but does not see a path in the first two
             // and reads the host as part of the path in the last two.
             "prometheus",
@@ -407,7 +436,9 @@ mod tests {
             "//h/x",
             "//h",
         ] {
-            let err = invalid(&[&format!("--web.external-url={url}")]);
+            // With a route prefix, only the check of the URL itself can fail.
+            let url_flag = format!("--web.external-url={url}");
+            let err = invalid(&[&url_flag, "--web.route-prefix=/"]);
             assert!(err.starts_with("parse external URL "), "{url}: {err}");
         }
     }
