@@ -345,6 +345,8 @@ fn attach_rw2_headers(headers: &mut HeaderMap, rw2: Rw2ResponseHeaders) {
 }
 
 /// [`OtapBatchSink`] adapter that forwards normalized OTAP batches through [`Router`].
+///
+/// Counts only successful batches in the metrics. [`RouterOtapFlightService`] counts the failed ones.
 pub struct RouterOtapSink {
     router: Arc<Router>,
     tenant_id: String,

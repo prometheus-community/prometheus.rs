@@ -43,13 +43,15 @@ pub(crate) enum Protocol {
 /// HTTP status codes of the Remote Write handler.
 const HTTP_CODES: [&str; 8] = ["204", "400", "408", "413", "415", "429", "500", "503"];
 
-/// gRPC status codes of `IngestError::grpc_status`.
-const GRPC_CODES: [&str; 5] = [
+/// gRPC status codes of `IngestError::grpc_status`, and `OutOfRange`, which tonic returns for frames
+/// that are too large.
+const GRPC_CODES: [&str; 6] = [
     OTAP_OK,
     "InvalidArgument",
     "ResourceExhausted",
     "Unavailable",
     "Internal",
+    "OutOfRange",
 ];
 
 /// Outcome of an OTAP batch that was written.
@@ -383,28 +385,33 @@ impl Drop for InFlight {
 }
 
 /// Histogram with the fixed bounds [`BUCKETS`].
+///
+/// Behind one lock, so that a scrape never sees a sum without its count.
 #[derive(Default)]
-struct Histogram {
+struct Histogram(Mutex<HistogramData>);
+
+#[derive(Default, Clone, Copy)]
+struct HistogramData {
     /// Observations by bucket, not cumulative. The last one is `+Inf`.
-    counts: [AtomicU64; BUCKETS.len() + 1],
-    /// Microseconds, because nanoseconds could overflow within months on a busy router.
-    sum_micros: AtomicU64,
+    counts: [u64; BUCKETS.len() + 1],
+    sum: Duration,
 }
 
 impl Histogram {
     fn observe(&self, duration: Duration) {
         let secs = duration.as_secs_f64();
         let idx = BUCKETS.partition_point(|&bound| bound < secs);
-        self.counts[idx].fetch_add(1, Ordering::Relaxed);
-        self.sum_micros
-            .fetch_add(duration.as_micros() as u64, Ordering::Relaxed);
+        let mut data = lock(&self.0);
+        data.counts[idx] += 1;
+        data.sum += duration;
     }
 
     fn render(&self, out: &mut String, name: &str, label: Option<(&str, &str)>) {
+        let data = *lock(&self.0);
         let bucket = format!("{name}_bucket");
         let mut total = 0;
-        for (idx, count) in self.counts.iter().enumerate() {
-            total += count.load(Ordering::Relaxed);
+        for (idx, count) in data.counts.iter().enumerate() {
+            total += count;
             let le = BUCKETS
                 .get(idx)
                 .map_or_else(|| "+Inf".to_owned(), f64::to_string);
@@ -413,9 +420,7 @@ impl Histogram {
             sample(out, &bucket, &labels, total);
         }
         let labels: Vec<(&str, &str)> = label.into_iter().collect();
-        let sum = Duration::from_micros(self.sum_micros.load(Ordering::Relaxed)).as_secs_f64();
-        sample(out, &format!("{name}_sum"), &labels, sum);
-        // From the buckets, because the count must equal the `+Inf` bucket.
+        sample(out, &format!("{name}_sum"), &labels, data.sum.as_secs_f64());
         sample(out, &format!("{name}_count"), &labels, total);
     }
 }

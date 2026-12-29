@@ -13,8 +13,7 @@
 
 //! Peer discovery for `prom-ingester` pods (static lists and headless DNS polling).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
@@ -33,7 +32,7 @@ pub trait PeerDiscovery: Send + Sync {
 }
 
 /// Number of lookups done by a [`PeerDiscovery`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DiscoveryLookups {
     /// All lookups, including the failed ones.
     pub total: u64,
@@ -87,8 +86,7 @@ impl PeerDiscovery for StaticDiscovery {
 pub struct DnsDiscovery {
     target: String,
     peers: Arc<RwLock<Vec<Peer>>>,
-    lookups: AtomicU64,
-    lookup_failures: AtomicU64,
+    lookups: Mutex<DiscoveryLookups>,
 }
 
 impl DnsDiscovery {
@@ -99,17 +97,17 @@ impl DnsDiscovery {
         Self {
             target: host_port.into(),
             peers: Arc::new(RwLock::new(Vec::new())),
-            lookups: AtomicU64::new(0),
-            lookup_failures: AtomicU64::new(0),
+            lookups: Mutex::default(),
         }
     }
 
     /// Resolves DNS once immediately and updates the cached peer list.
     pub async fn resolve_once(&self) -> std::io::Result<Vec<Peer>> {
         let result = resolve_dns_peers(&self.target).await;
-        self.lookups.fetch_add(1, Ordering::Relaxed);
-        if result.is_err() {
-            self.lookup_failures.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut lookups = self.lookups.lock().unwrap_or_else(PoisonError::into_inner);
+            lookups.total += 1;
+            lookups.failures += u64::from(result.is_err());
         }
         let resolved = result?;
         *self.peers.write().unwrap_or_else(PoisonError::into_inner) = resolved.clone();
@@ -142,12 +140,7 @@ impl PeerDiscovery for DnsDiscovery {
     }
 
     fn lookups(&self) -> Option<DiscoveryLookups> {
-        // Failures first, so that they never exceed the total.
-        let failures = self.lookup_failures.load(Ordering::Relaxed);
-        Some(DiscoveryLookups {
-            total: self.lookups.load(Ordering::Relaxed),
-            failures,
-        })
+        Some(*self.lookups.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
