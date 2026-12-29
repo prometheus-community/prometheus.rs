@@ -85,6 +85,78 @@ impl Rw2ResponseHeaders {
     }
 }
 
+/// Errors of invalid series spelled out in the error of one request; the others are only counted.
+const MAX_REPORTED_ERRORS: usize = 10;
+/// Maximum bytes of each reported error, because errors can quote label names of any length.
+const MAX_REPORTED_ERROR_BYTES: usize = 256;
+
+/// Result of [`Rw2Decoder::decode_http_partial`]: the valid series of a request, and what was wrong
+/// with the others.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Rw2PartialBatch {
+    /// Series that passed validation. Has no rows if none did.
+    pub batch: PromBatch,
+    /// Accounting of the request. Only [`IngestStats::series`] includes the rejected series.
+    pub stats: IngestStats,
+    /// Number of series left out of `batch` because they are invalid.
+    pub rejected_series: u64,
+    /// What was invalid, or `None` if the whole request was valid.
+    ///
+    /// Can be set when `rejected_series` is 0: an invalid exemplar does not reject the samples of
+    /// its series.
+    pub error: Option<IngestError>,
+}
+
+impl Rw2PartialBatch {
+    /// Returns the batch only if the whole request was valid.
+    fn into_strict(self) -> Result<(PromBatch, IngestStats), IngestError> {
+        match self.error {
+            None => Ok((self.batch, self.stats)),
+            Some(err) => Err(err),
+        }
+    }
+}
+
+/// Collects the errors of one request in bounded memory.
+#[derive(Default)]
+struct RequestErrors {
+    count: usize,
+    message: String,
+}
+
+impl RequestErrors {
+    /// Records `err` if it is about a single series, and returns it otherwise.
+    fn record(&mut self, err: IngestError) -> Result<(), IngestError> {
+        let IngestError::InvalidRequest(msg) = err else {
+            return Err(err);
+        };
+        self.count += 1;
+        if self.count <= MAX_REPORTED_ERRORS {
+            if !self.message.is_empty() {
+                self.message.push_str("; ");
+            }
+            let end = msg.floor_char_boundary(MAX_REPORTED_ERROR_BYTES);
+            self.message.push_str(&msg[..end]);
+            if end < msg.len() {
+                self.message.push_str("...");
+            }
+        }
+        Ok(())
+    }
+
+    fn into_error(mut self) -> Option<IngestError> {
+        if self.count == 0 {
+            return None;
+        }
+        if self.count > MAX_REPORTED_ERRORS {
+            let more = self.count - MAX_REPORTED_ERRORS;
+            self.message.push_str(&format!("; and {more} more"));
+        }
+        Some(IngestError::InvalidRequest(self.message))
+    }
+}
+
 /// Minimum valid Zstandard window size per RFC 8878 §3.1.1.1.2 (1 KiB).
 const MIN_ZSTD_WINDOW_BYTES: u64 = 1024;
 /// Default upper bound on total expanded label bytes across all materialized chunks in a single
@@ -268,7 +340,7 @@ impl Rw2Scratch {
         ingest: &IngestConfig,
         max_expanded_label_bytes: usize,
         raw: &[u8],
-    ) -> Result<(PromBatch, IngestStats), IngestError> {
+    ) -> Result<Rw2PartialBatch, IngestError> {
         self.symbols.prepare();
         self.ts_spans.clear();
         wire::scan_request(raw, &mut self.symbols, &mut self.ts_spans)?;
@@ -290,6 +362,8 @@ impl Rw2Scratch {
         let mut builder = ChunkBatchBuilder::new(ingest.schema().clone());
         let chunk_cap = ingest.schema().max_samples_per_chunk();
         let mut expanded_label_bytes = 0usize;
+        let mut rejected_series = 0u64;
+        let mut errors = RequestErrors::default();
 
         for ts_idx in 0..self.ts_spans.len() {
             let (start, end) = self.ts_spans[ts_idx];
@@ -301,32 +375,30 @@ impl Rw2Scratch {
                 &mut self.samples,
             )?;
 
-            // Mirror Go storage/remote/write_handler.go: every TimeSeries must carry at least one
-            // float sample or native histogram (exemplar-only series are rejected, while mixed
-            // samples + histograms are allowed).
-            if self.samples.is_empty() && parsed.histograms == 0 {
-                return Err(IngestError::InvalidRequest(format!(
-                    "timeseries[{ts_idx}] must contain at least one sample or histogram"
-                )));
-            }
+            // Mirror Go storage/remote/write_handler.go: leave out an invalid series and keep the
+            // rest of the request, because senders do not retry a 400.
+            let (name_sym, series_label_bytes) = match self.validate_series(ts_idx, ingest, &parsed)
+            {
+                Ok(valid) => valid,
+                Err(err) => {
+                    errors.record(err)?;
+                    rejected_series += 1;
+                    // Validation compares label names, so rejected series count towards the
+                    // fan-out limit below too.
+                    expanded_label_bytes =
+                        expanded_label_bytes.saturating_add(self.raw_label_name_bytes());
+                    if expanded_label_bytes > max_expanded_label_bytes {
+                        return Err(IngestError::PayloadTooLarge {
+                            limit: max_expanded_label_bytes,
+                        });
+                    }
+                    continue;
+                }
+            };
             stats.skipped_histograms += parsed.histograms;
             stats.skipped_exemplars += parsed.exemplars;
-
-            let (name_sym, series_label_bytes) = validate_and_prepare_labels_inner(
-                ts_idx,
-                ingest,
-                &self.raw_label_refs,
-                &self.symbols,
-                &mut self.sym_class,
-                &mut self.label_pairs,
-                &mut self.unsorted_keys,
-            )?;
-
-            if let Some((help_ref, unit_ref)) = parsed.metadata {
-                validate_metadata_refs(ts_idx, help_ref, unit_ref, sym_len)?;
-            }
             if let Some(err) = parsed.exemplar_err {
-                return Err(err);
+                errors.record(err)?;
             }
 
             if self.samples.is_empty() {
@@ -361,7 +433,53 @@ impl Rw2Scratch {
         // Derive written_samples from the finalized batch because ChunkBatchBuilder deduplicates
         // identical timestamps within each pushed TimeSeries entry.
         stats.written_samples = built.meta.sample_count;
-        Ok((built, stats))
+        Ok(Rw2PartialBatch {
+            batch: built,
+            stats,
+            rejected_series,
+            error: errors.into_error(),
+        })
+    }
+
+    /// Validates the series last parsed into the scratch buffers and returns its
+    /// `(name_sym, expanded_label_bytes)`.
+    fn validate_series(
+        &mut self,
+        ts_idx: usize,
+        ingest: &IngestConfig,
+        parsed: &wire::ParsedTimeSeries,
+    ) -> Result<(u32, usize), IngestError> {
+        // Exemplar-only series are rejected, while mixed samples + histograms are allowed.
+        if self.samples.is_empty() && parsed.histograms == 0 {
+            return Err(IngestError::InvalidRequest(format!(
+                "timeseries[{ts_idx}] must contain at least one sample or histogram"
+            )));
+        }
+        let valid = validate_and_prepare_labels_inner(
+            ts_idx,
+            ingest,
+            &self.raw_label_refs,
+            &self.symbols,
+            &mut self.sym_class,
+            &mut self.label_pairs,
+            &mut self.unsorted_keys,
+        )?;
+        if let Some((help_ref, unit_ref)) = parsed.metadata {
+            validate_metadata_refs(ts_idx, help_ref, unit_ref, self.symbols.len())?;
+        }
+        Ok(valid)
+    }
+
+    /// Returns the total length of the label names the last parsed series refers to.
+    fn raw_label_name_bytes(&self) -> usize {
+        self.raw_label_refs
+            .iter()
+            .step_by(2)
+            .map(|&sym| sym as usize)
+            .filter(|&sym| sym < self.symbols.len())
+            .fold(0, |sum, sym| {
+                sum.saturating_add(self.symbols.get(sym).len())
+            })
     }
 }
 
@@ -543,6 +661,9 @@ impl Rw2Decoder {
 
     /// Validates HTTP framing headers, decompresses `body` with size limits, decodes the
     /// RW 2.0 protobuf message, and emits a canonical [`PromBatch`] with [`IngestStats`].
+    ///
+    /// Fails if any series is invalid. HTTP receivers should use [`Self::decode_http_partial`]
+    /// instead, so that one invalid series does not lose the others.
     pub fn decode_http<'a, I>(
         &mut self,
         content_type: &str,
@@ -552,19 +673,48 @@ impl Rw2Decoder {
     where
         I: IntoIterator<Item = &'a str>,
     {
+        self.decode_http_partial(content_type, content_encodings, body)?
+            .into_strict()
+    }
+
+    /// Like [`Self::decode_http`], but leaves out invalid series instead of failing.
+    ///
+    /// As Go Prometheus does, write [`Rw2PartialBatch::batch`] first, then answer with the status
+    /// of [`Rw2PartialBatch::error`] if it is set. Framing, decompression and protobuf errors, and
+    /// exceeded limits, still fail the whole request.
+    pub fn decode_http_partial<'a, I>(
+        &mut self,
+        content_type: &str,
+        content_encodings: I,
+        body: &[u8],
+    ) -> Result<Rw2PartialBatch, IngestError>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
         // Validate Content-Type before Content-Encoding and before decompressing so unsupported
         // media types fail fast with 415 per RW 2.0.
         parse_rw2_content_type(content_type)?;
         let encoding = parse_content_encoding(content_encodings)?;
-        self.decode_compressed(encoding, body)
+        self.decode_compressed_partial(encoding, body)
     }
 
     /// Decompresses a Snappy- or Zstd-encoded RW 2.0 protobuf body and converts it into Arrow.
+    ///
+    /// Fails if any series is invalid.
     pub fn decode_compressed(
         &mut self,
         encoding: Compression,
         compressed: &[u8],
     ) -> Result<(PromBatch, IngestStats), IngestError> {
+        self.decode_compressed_partial(encoding, compressed)?
+            .into_strict()
+    }
+
+    fn decode_compressed_partial(
+        &mut self,
+        encoding: Compression,
+        compressed: &[u8],
+    ) -> Result<Rw2PartialBatch, IngestError> {
         let raw = self.decompressor.decompress(
             encoding,
             compressed,
@@ -584,6 +734,8 @@ impl Rw2Decoder {
     }
 
     /// Decodes an uncompressed protobuf `io.prometheus.write.v2.Request` byte slice.
+    ///
+    /// Fails if any series is invalid.
     pub fn decode_protobuf(
         &mut self,
         protobuf: &[u8],
@@ -599,7 +751,7 @@ impl Rw2Decoder {
             protobuf,
         );
         self.scratch.reset();
-        result
+        result?.into_strict()
     }
 }
 
@@ -1150,6 +1302,163 @@ mod tests {
         push_len_field(&mut bad_ex_wt_wire, 5, &bad_ex_wt_ts);
         let err = decoder.decode_protobuf(&bad_ex_wt_wire).unwrap_err();
         assert!(matches!(err, IngestError::ProtoDecode(_)), "got: {err:?}");
+    }
+
+    fn up_series(labels_refs: &[u32], timestamp: i64) -> TestTimeSeries {
+        TestTimeSeries {
+            labels_refs: labels_refs.to_vec(),
+            samples: vec![TestSample {
+                value: 1.0,
+                timestamp,
+                start_timestamp: 0,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn decode_partial(
+        decoder: &mut Rw2Decoder,
+        req: &TestRequest,
+    ) -> Result<Rw2PartialBatch, IngestError> {
+        let body = snap::raw::Encoder::new()
+            .compress_vec(&req.encode_to_vec())
+            .unwrap();
+        decoder.decode_http_partial(RW2_CONTENT_TYPE, ["snappy"], &body)
+    }
+
+    #[test]
+    fn partial_decode_leaves_out_only_the_invalid_series() {
+        let symbols = ["", "__name__", "up", "job", "a", "b"];
+        let invalid: [(&str, TestTimeSeries); 7] = [
+            ("odd labels_refs", up_series(&[1, 2, 3], 1)),
+            ("out of bounds", up_series(&[1, 2, 3, 99], 1)),
+            ("empty label name", up_series(&[0, 4, 1, 2], 1)),
+            ("duplicate label name", up_series(&[3, 4, 1, 2, 3, 5], 1)),
+            ("missing required __name__", up_series(&[3, 4], 1)),
+            (
+                "at least one sample or histogram",
+                TestTimeSeries {
+                    labels_refs: vec![1, 2],
+                    ..Default::default()
+                },
+            ),
+            (
+                "metadata help_ref",
+                TestTimeSeries {
+                    metadata: Some(TestMetadata {
+                        help_ref: 99,
+                        ..Default::default()
+                    }),
+                    // Not counted as skipped, because the series is rejected.
+                    histograms: vec![TestHistogram::default()],
+                    exemplars: vec![TestExemplar::default()],
+                    ..up_series(&[1, 2], 1)
+                },
+            ),
+        ];
+        let mut decoder = Rw2Decoder::default();
+        for (needle, bad) in invalid {
+            let req = make_req(
+                &symbols,
+                vec![
+                    up_series(&[1, 2, 3, 4], 10),
+                    bad,
+                    up_series(&[1, 2, 3, 5], 20),
+                ],
+            );
+            let out = decode_partial(&mut decoder, &req).unwrap();
+            let err = out.error.unwrap_or_else(|| panic!("no error for {needle}"));
+            assert_eq!(err.http_status_code(), 400);
+            assert!(err.to_string().contains(needle), "{needle}: {err}");
+            assert!(err.to_string().contains("timeseries[1]"), "{needle}: {err}");
+            assert_eq!(out.rejected_series, 1, "{needle}");
+            assert_eq!(out.batch.batch.num_rows(), 2, "{needle}");
+            assert_eq!((out.batch.meta.min_ts, out.batch.meta.max_ts), (10, 20));
+            assert_eq!(
+                out.stats,
+                IngestStats {
+                    written_samples: 2,
+                    series: 3,
+                    ..Default::default()
+                },
+                "{needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_decode_keeps_samples_of_a_series_with_an_invalid_exemplar() {
+        let req = make_req(
+            &["", "__name__", "up"],
+            vec![TestTimeSeries {
+                exemplars: vec![TestExemplar {
+                    labels_refs: vec![1],
+                    ..Default::default()
+                }],
+                ..up_series(&[1, 2], 1)
+            }],
+        );
+        let out = decode_partial(&mut Rw2Decoder::default(), &req).unwrap();
+        assert!(out.error.unwrap().to_string().contains("exemplar[0]"));
+        assert_eq!(out.rejected_series, 0);
+        assert_eq!(out.stats.written_samples, 1);
+    }
+
+    #[test]
+    fn partial_decode_reports_a_bounded_error() {
+        // Two-byte characters, so that the cut has to move to a character boundary.
+        let long_name = "\u{e9}".repeat(MAX_REPORTED_ERROR_BYTES * 2);
+        let bad = MAX_REPORTED_ERRORS + 5;
+        let req = make_req(
+            &["", "__name__", "up", &long_name],
+            (0..bad)
+                .map(|_| up_series(&[1, 2, 3, 2, 3, 2], 1))
+                .collect(),
+        );
+        let out = decode_partial(&mut Rw2Decoder::default(), &req).unwrap();
+        assert_eq!(out.rejected_series, bad as u64);
+        assert_eq!(out.batch.batch.num_rows(), 0);
+        let msg = out.error.unwrap().to_string();
+        assert!(msg.ends_with("; and 5 more"), "{msg}");
+        assert_eq!(msg.matches("timeseries[").count(), MAX_REPORTED_ERRORS);
+        assert!(
+            msg.len() < (MAX_REPORTED_ERRORS + 1) * (MAX_REPORTED_ERROR_BYTES + 5),
+            "{} bytes",
+            msg.len()
+        );
+    }
+
+    #[test]
+    fn partial_decode_counts_rejected_series_towards_the_label_limit() {
+        let long_name = "x".repeat(1024);
+        let req = make_req(
+            &["", "__name__", "up", &long_name],
+            // No `__name__`.
+            (0..100).map(|_| up_series(&[3, 2], 1)).collect(),
+        );
+        let config = Rw2Config::default()
+            .with_max_expanded_label_bytes(50 * 1024)
+            .unwrap();
+        let err = decode_partial(&mut Rw2Decoder::new(config), &req).unwrap_err();
+        assert_eq!(err.http_status_code(), 413);
+    }
+
+    #[test]
+    fn partial_decode_still_fails_on_malformed_requests() {
+        let mut decoder = Rw2Decoder::default();
+        let bad_symbols = make_req(&["not_empty"], vec![]);
+        let err = decode_partial(&mut decoder, &bad_symbols).unwrap_err();
+        assert!(err.to_string().contains("symbols[0]"), "{err}");
+
+        // A valid series, then one whose length runs past the end of the message.
+        let mut raw =
+            make_req(&["", "__name__", "up"], vec![up_series(&[1, 2], 1)]).encode_to_vec();
+        raw.extend_from_slice(&[0x2a, 0x7f]);
+        let body = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
+        let err = decoder
+            .decode_http_partial(RW2_CONTENT_TYPE, ["snappy"], &body)
+            .unwrap_err();
+        assert!(matches!(err, IngestError::ProtoDecode(_)), "{err:?}");
     }
 
     #[test]

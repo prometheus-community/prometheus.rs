@@ -798,6 +798,61 @@ async fn target_sharding_with_stateless_sub_shard_splits_whale_target_across_ing
 }
 
 #[tokio::test]
+async fn rw2_forwards_valid_series_of_a_partly_invalid_request() {
+    async fn write(app: &axum::Router, series: &[Rw2Series<'_>]) -> (StatusCode, String, String) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/write")
+                    .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                    .header(header::CONTENT_ENCODING, "snappy")
+                    .body(Body::from(encode_rw2_snappy(series)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let written = resp.headers()["x-prometheus-remote-write-samples-written"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, written, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    let router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![p0]))));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+
+    let valid: Rw2Series<'_> = ("up", "api", "pod-1", &[(1_000, 1.0)]);
+    // An empty metric name is invalid.
+    let invalid: Rw2Series<'_> = ("", "api", "pod-2", &[(1_000, 1.0)]);
+
+    let (status, written, body) = write(&app, &[invalid, valid]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(written, "1");
+    assert!(body.contains("timeseries[0]"), "{body}");
+    assert_eq!(ing0.total_samples(), 1);
+
+    // An ingester failure wins, so that the sender retries the valid series.
+    ing0.set_fail(Some(|| IngestError::Unavailable("restarting".to_owned())));
+    let (status, written, _) = write(&app, &[invalid, valid]).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(written, "0");
+
+    // Without a valid series there is nothing to retry, even if no ingester is available.
+    let no_peers = Arc::new(Router::new(Arc::new(StaticDiscovery::new(Vec::new()))));
+    let app = http_router(Arc::new(HttpState::new(no_peers, Rw2Config::default())));
+    let (status, written, _) = write(&app, &[invalid]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(written, "0");
+
+    h0.abort();
+}
+
+#[tokio::test]
 async fn rw2_rejects_non_ascii_tenant_header_without_falling_back_to_default() {
     let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
     let router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![p0]))));

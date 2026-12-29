@@ -15,6 +15,7 @@ Decodes wire metric payloads (Remote Write `2.0-rc.7` and OTAP) directly into ca
 - Protobuf schema: [`io.prometheus.write.v2.Request`](https://buf.build/prometheus/prometheus/docs/main:io.prometheus.write.v2), marked `Version: v2.0-rc.5` in upstream [`types.proto`](https://github.com/prometheus/prometheus/blob/f7088f164c024ac947f507fdd0e8a76dc49681da/prompb/io/prometheus/write/v2/types.proto) (unchanged in `rc.6` and `rc.7`).
 - Go reference: `prometheus/prometheus` [`f7088f16`](https://github.com/prometheus/prometheus/commit/f7088f164c024ac947f507fdd0e8a76dc49681da) for HTTP framing (includes `rc.7` `zstd` receiver support from [`prometheus/prometheus#20819`](https://github.com/prometheus/prometheus/pull/20819)). `types.proto` is identical in Prometheus `v3.17.0` (Go module `v0.317.0`, pinned by `tools/rw2-fixtures`).
 - Supported framing: `io.prometheus.write.v2.Request` only (no RW 1.0 `prometheus.WriteRequest`), optional `;mode=none`, `;mode=stateless`, or `;mode=stateless-st` accepted without restricting payloads to a stricter mode, and `Content-Encoding` `snappy` (raw block) or `zstd` (without dictionaries). Optional `gzip` is not supported and returns HTTP 415 with `Accept-Encoding: snappy, zstd`.
+- Invalid series: `decode_http_partial` leaves them out and returns their errors next to the batch, so that receivers can write the valid series and answer 400, as Go Prometheus does. `decode_http` fails if any series is invalid.
 
 ## Verification
 
