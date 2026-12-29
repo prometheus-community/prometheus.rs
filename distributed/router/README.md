@@ -20,13 +20,13 @@ Sharding follows Prometheus `queue_config.shard_by_labels` ([prometheus/promethe
 | `prometheus_router_build_info` | `version` | Version of the router. |
 | `prometheus_router_remote_write_requests_total` | `code` | Remote Write requests by HTTP status code. |
 | `prometheus_router_remote_write_request_duration_seconds` | | Histogram of the time to handle them, including reading the body. |
-| `prometheus_router_otap_batches_total` | `code` | OTAP batches and failed streams by gRPC status code. |
+| `prometheus_router_otap_batches_total` | `code` | OTAP batches and failed streams by gRPC status code. Empty flushes are not counted. |
 | `prometheus_router_otap_batch_duration_seconds` | | Histogram of the time to route a decoded batch. |
 | `prometheus_router_received_samples_total` | `protocol` | Valid samples received. |
 | `prometheus_router_written_samples_total` | `protocol` | Samples acknowledged by ingesters. |
 | `prometheus_router_ingesters` | | Ingesters currently known from discovery. |
-| `prometheus_router_ingester_requests_total` | `ingester`, `result` | Requests to each ingester. |
-| `prometheus_router_ingester_request_duration_seconds` | `ingester` | Histogram of their duration. |
+| `prometheus_router_ingester_forwards_total` | `ingester`, `result` | Batches forwarded to each ingester. Splits and retries are not counted separately. |
+| `prometheus_router_ingester_forward_duration_seconds` | `ingester` | Histogram of the time to forward them, including splits and retries. |
 | `prometheus_router_discovery_lookups_total` | | DNS lookups. Only with `--ingester.dns-name`. |
 | `prometheus_router_discovery_lookup_failures_total` | | Failed DNS lookups. Only with `--ingester.dns-name`. |
 

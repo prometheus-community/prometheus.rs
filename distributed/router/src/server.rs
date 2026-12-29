@@ -36,7 +36,7 @@ use prometheus_ingest::{
     PromBatch, Rw2Config, Rw2Decoder, Rw2ResponseHeaders, TENANT_HEADER,
 };
 use tonic::metadata::MetadataMap;
-use tonic::{Code, Request as TonicRequest, Response as TonicResponse, Status, Streaming};
+use tonic::{Request as TonicRequest, Response as TonicResponse, Status, Streaming};
 
 use crate::metrics::{self, Protocol};
 use crate::{Router, RouterError};
@@ -180,9 +180,12 @@ async fn handle_rw2_write(state: &HttpState, headers: &HeaderMap, body: Body) ->
 
     let metrics = state.router.metrics();
     metrics.add_received(Protocol::RemoteWrite, stats.written_samples);
-    let result = state.router.route_batch(tenant_id, &decoded.batch).await;
-    metrics.add_written(Protocol::RemoteWrite, &result);
-    match result {
+    let on_written = |samples| metrics.add_written(Protocol::RemoteWrite, samples);
+    match state
+        .router
+        .route_batch_counting(tenant_id, &decoded.batch, on_written)
+        .await
+    {
         Ok(outcome) => {
             let rw2_headers = Rw2ResponseHeaders {
                 written_samples: outcome.written_samples,
@@ -365,14 +368,21 @@ impl OtapBatchSink for RouterOtapSink {
         stats: IngestStats,
     ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>> {
         Box::pin(async move {
-            let metrics = self.router.metrics();
-            metrics.add_received(Protocol::Otap, stats.written_samples);
-            let in_flight = metrics.otap.start();
-            let result = self.router.route_batch(&self.tenant_id, &batch.batch).await;
-            // `RouterOtapFlightService` counts the batch, because batches that fail to decode do
-            // not get here.
-            in_flight.finish_uncounted();
-            metrics.add_written(Protocol::Otap, &result);
+            let router_metrics = self.router.metrics();
+            router_metrics.add_received(Protocol::Otap, stats.written_samples);
+            let in_flight = router_metrics.otap.start();
+            let result = self
+                .router
+                .route_batch_counting(&self.tenant_id, &batch.batch, |samples| {
+                    router_metrics.add_written(Protocol::Otap, samples);
+                })
+                .await;
+            match &result {
+                Ok(_) => in_flight.finish(metrics::OTAP_OK),
+                // `RouterOtapFlightService` counts all errors, because batches that fail to decode
+                // do not get here.
+                Err(_) => in_flight.finish_uncounted(),
+            }
             result.map(|_| ()).map_err(|err| {
                 log_router_failure("otap", &self.tenant_id, &err);
                 err.into_ingest_error()
@@ -510,20 +520,22 @@ impl FlightService for RouterOtapFlightService {
     ) -> Result<TonicResponse<Self::DoPutStream>, Status> {
         // TODO(bwplotka): #97 Hold a cross-connection stream permit inside the returned
         // `DoPutStream` so long-lived OTAP streams stay bounded across connections.
-        let result = self.do_put_for_tenant(request).await;
-        match result {
-            Ok(resp) => {
-                let router = Arc::clone(&self.router);
-                Ok(resp.map(|acks| -> Self::DoPutStream {
-                    Box::pin(acks.inspect(move |ack| {
-                        let code = ack.as_ref().map_or_else(Status::code, |_| Code::Ok);
-                        router.metrics().otap.count(format!("{code:?}"));
-                    }))
+        let router = Arc::clone(&self.router);
+        // Successful batches are counted by `RouterOtapSink`, because empty flushes are
+        // acknowledged as well.
+        let count_error = move |status: &Status| {
+            router.metrics().otap.count(format!("{:?}", status.code()));
+        };
+        match self.do_put_for_tenant(request).await {
+            Ok(resp) => Ok(resp.map(|acks| -> Self::DoPutStream {
+                Box::pin(acks.inspect(move |ack| {
+                    if let Err(status) = ack {
+                        count_error(status);
+                    }
                 }))
-            }
+            })),
             Err(status) => {
-                let code = status.code();
-                self.router.metrics().otap.count(format!("{code:?}"));
+                count_error(&status);
                 Err(status)
             }
         }

@@ -827,7 +827,7 @@ fn assert_metrics(text: &str, expected: &[&str]) {
 #[tokio::test]
 async fn metrics_cover_remote_write_requests_and_ingesters() {
     let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
-    let discovery = Arc::new(StaticDiscovery::new(vec![p0]));
+    let discovery = Arc::new(StaticDiscovery::new(vec![p0.clone()]));
     let router = Arc::new(Router::new(
         Arc::clone(&discovery) as Arc<dyn prometheus_router::PeerDiscovery>
     ));
@@ -847,7 +847,7 @@ async fn metrics_cover_remote_write_requests_and_ingesters() {
         &scrape(&app).await,
         &[
             "prometheus_router_ingesters 1",
-            "prometheus_router_ingester_requests_total{ingester=\"ingester-0\",result=\"error\"} 0",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"error\"} 0",
             "prometheus_router_received_samples_total{protocol=\"remote_write\"} 0",
         ],
     );
@@ -876,12 +876,37 @@ async fn metrics_cover_remote_write_requests_and_ingesters() {
             "prometheus_router_remote_write_request_duration_seconds_count 4",
             "prometheus_router_received_samples_total{protocol=\"remote_write\"} 6",
             "prometheus_router_written_samples_total{protocol=\"remote_write\"} 2",
-            "prometheus_router_ingester_requests_total{ingester=\"ingester-0\",result=\"success\"} 1",
-            "prometheus_router_ingester_requests_total{ingester=\"ingester-0\",result=\"error\"} 1",
-            "prometheus_router_ingester_requests_total{ingester=\"ingester-0\",result=\"canceled\"} 1",
-            "prometheus_router_ingester_request_duration_seconds_count{ingester=\"ingester-0\"} 3",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"success\"} 1",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"error\"} 1",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"canceled\"} 1",
+            "prometheus_router_ingester_forward_duration_seconds_count{ingester=\"ingester-0\"} 3",
         ],
     );
+
+    // One ingester acknowledges its shard while the other one hangs until the client goes away.
+    let (p1, ing1, h1) = spawn_mock_ingester("ingester-1").await;
+    discovery.update(vec![p0.clone(), p1]);
+    let names: Vec<String> = (0..50).map(|i| format!("m{i}")).collect();
+    let series: Vec<Rw2Series<'_>> = names
+        .iter()
+        .map(|n| (n.as_str(), "api", "pod-1", &[(1_000, 1.0)][..]))
+        .collect();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            write(encode_rw2_snappy(&series))
+        )
+        .await
+        .is_err()
+    );
+    let on_ing1 = ing1.total_samples();
+    assert!(on_ing1 > 0 && on_ing1 < 50, "{on_ing1}");
+    let written = format!(
+        "prometheus_router_written_samples_total{{protocol=\"remote_write\"}} {}",
+        2 + on_ing1
+    );
+    assert_metrics(&scrape(&app).await, &[&written]);
+    h1.abort();
 
     discovery.update(Vec::new());
     let text = scrape(&app).await;
@@ -1026,6 +1051,18 @@ async fn otap_flight_honors_x_scope_orgid_metadata_and_rejects_invalid_values() 
         .count();
     assert_eq!(default_total, metrics.len());
 
+    // An empty flush is acknowledged, but it is not a batch.
+    let flush = arrow_flight::FlightData {
+        app_metadata: prometheus_ingest::OTAP_FLUSH_APP_METADATA.to_vec().into(),
+        ..Default::default()
+    };
+    let mut acks = client
+        .do_put(futures_util::stream::iter([flush]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(acks.message().await.unwrap().is_some());
+
     // A stream that fails to decode never reaches the sink, but counts as well.
     let garbage = arrow_flight::FlightData {
         data_header: vec![1, 2, 3].into(),
@@ -1043,7 +1080,7 @@ async fn otap_flight_honors_x_scope_orgid_metadata_and_rejects_invalid_values() 
     assert_metrics(
         &scrape(&app).await,
         &[
-            "prometheus_router_otap_batches_total{code=\"Ok\"} 2",
+            "prometheus_router_otap_batches_total{code=\"OK\"} 2",
             "prometheus_router_otap_batches_total{code=\"InvalidArgument\"} 2",
             "prometheus_router_otap_batch_duration_seconds_count 2",
             "prometheus_router_received_samples_total{protocol=\"otap\"} 10",

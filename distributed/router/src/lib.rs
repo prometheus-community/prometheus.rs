@@ -278,6 +278,18 @@ impl Router {
         tenant_id: &str,
         batch: &RecordBatch,
     ) -> Result<RouteOutcome, RouterError> {
+        self.route_batch_counting(tenant_id, batch, |_| ()).await
+    }
+
+    /// Like [`Self::route_batch`], and calls `on_written` with the acknowledged samples of each
+    /// shard as soon as it is done. The caller would otherwise miss them if it is dropped while
+    /// another shard is pending.
+    pub(crate) async fn route_batch_counting(
+        &self,
+        tenant_id: &str,
+        batch: &RecordBatch,
+        on_written: impl Fn(u64),
+    ) -> Result<RouteOutcome, RouterError> {
         let peers = self.discovery.peers();
         if peers.is_empty() {
             return Err(RouterError::NoPeers);
@@ -307,11 +319,16 @@ impl Router {
             let peer = peers[peer_idx].clone();
             let forwarder = Arc::clone(&self.forwarder);
             let tenant = tenant_id.to_owned();
-            let requests = self.metrics.ingester(&peer, &peers);
+            let requests = self.metrics.ingester(&peer.id, self.discovery.as_ref());
+            let on_written = &on_written;
             async move {
                 let in_flight = requests.start();
                 let res = forwarder.forward(&peer, &tenant, shard_batch).await;
                 in_flight.finish(if res.is_ok() { "success" } else { "error" });
+                on_written(match &res {
+                    Ok(written) => *written,
+                    Err(err) => err.written_samples,
+                });
                 (peer, res)
             }
         });
