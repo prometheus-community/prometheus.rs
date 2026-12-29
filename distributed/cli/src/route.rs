@@ -31,6 +31,9 @@ use tonic::transport::Server as TonicServer;
 const DEFAULT_WEB_LISTEN: &str = "0.0.0.0:9090";
 const DEFAULT_FLIGHT_LISTEN: &str = "0.0.0.0:9095";
 const DEFAULT_DNS_POLL_SECS: u64 = 10;
+/// Together with [`DEFAULT_SHUTDOWN_GRACE_PERIOD`], stays below the 30s that Kubernetes waits by
+/// default before it kills a pod.
+const DEFAULT_SHUTDOWN_DELAY_SECS: u64 = 5;
 const DEFAULT_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(15);
 
 const USAGE: &str = "\
@@ -53,6 +56,9 @@ flags:
   --shard.sub-shard=<k=v:n,...>         Stateless sub-sharding rules for heavy groups (e.g. job=kube-state-metrics:8)
   --replica-labels=<l1,l2,...>          HA replica labels to strip before hashing series_id
   --hot-labels=<l1,l2,...>              Shredded hot labels (overrides SchemaConfig defaults)
+  --shutdown.delay-secs=<n>             On SIGTERM or SIGINT, seconds to keep serving with /-/ready at 503
+                                        before closing the listeners, 0 to disable (default 5).
+                                        A second signal ends the delay
   -h, --help                            Show this help
 ";
 
@@ -68,6 +74,7 @@ struct CliConfig {
     sub_shards: Vec<(String, String, u32)>,
     replica_labels: Vec<String>,
     hot_labels: Option<Vec<String>>,
+    shutdown_delay_secs: u64,
 }
 
 impl Default for CliConfig {
@@ -83,6 +90,7 @@ impl Default for CliConfig {
             sub_shards: Vec::new(),
             replica_labels: Vec::new(),
             hot_labels: None,
+            shutdown_delay_secs: DEFAULT_SHUTDOWN_DELAY_SECS,
         }
     }
 }
@@ -217,6 +225,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliConfig
             }
             "--replica-labels" => cfg.replica_labels.extend(split_csv(&val)),
             "--hot-labels" => cfg.hot_labels = Some(split_csv(&val)),
+            "--shutdown.delay-secs" => {
+                cfg.shutdown_delay_secs = val
+                    .parse()
+                    .map_err(|_| format!("invalid --shutdown.delay-secs {val:?}"))?;
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -308,6 +321,8 @@ async fn run(cli: CliConfig) -> Result<(), String> {
         http_state,
         flight_server,
         shutdown_signal(),
+        shutdown_signal(),
+        Duration::from_secs(cli.shutdown_delay_secs),
         DEFAULT_SHUTDOWN_GRACE_PERIOD,
     )
     .await;
@@ -388,6 +403,65 @@ async fn drain_task<E: std::fmt::Display>(
     }
 }
 
+type ServerHandle<E> = tokio::task::JoinHandle<Result<(), E>>;
+
+/// Waits until one of the servers exits, clears its handle, and returns its error, if any.
+async fn wait_server_exit<H: std::fmt::Display, F: std::fmt::Display>(
+    http: &mut Option<ServerHandle<H>>,
+    flight: &mut Option<ServerHandle<F>>,
+) -> Option<String> {
+    async fn join<E>(
+        handle: &mut Option<ServerHandle<E>>,
+    ) -> Result<Result<(), E>, tokio::task::JoinError> {
+        match handle.as_mut() {
+            Some(h) => h.await,
+            None => std::future::pending().await,
+        }
+    }
+
+    tokio::select! {
+        res = join(http) => {
+            *http = None;
+            format_join_result("HTTP server", res)
+        }
+        res = join(flight) => {
+            *flight = None;
+            format_join_result("Flight server", res)
+        }
+    }
+}
+
+/// Returns once the listeners should close: `delay` after `shutdown` completes, or as soon as a
+/// server exits. `skip_delay` is first polled when the delay starts, and ends it on completion.
+/// `/-/ready` returns 503 from the start of the delay. Returns the error of the server that
+/// exited, if any.
+async fn wait_until_stop<H: std::fmt::Display, F: std::fmt::Display>(
+    http_state: &HttpState,
+    http: &mut Option<ServerHandle<H>>,
+    flight: &mut Option<ServerHandle<F>>,
+    shutdown: impl std::future::Future<Output = ()>,
+    skip_delay: impl std::future::Future<Output = ()>,
+    delay: Duration,
+) -> Option<String> {
+    tokio::select! {
+        () = shutdown => {}
+        err = wait_server_exit(http, flight) => {
+            http_state.set_stopping();
+            return err;
+        }
+    }
+    http_state.set_stopping();
+    if delay.is_zero() {
+        return None;
+    }
+    eprintln!("router is stopping; closing listeners in {delay:?} or on another signal");
+    tokio::select! {
+        () = tokio::time::sleep(delay) => None,
+        () = skip_delay => None,
+        err = wait_server_exit(http, flight) => err,
+    }
+}
+
 async fn serve_servers(
     http_listener: tokio::net::TcpListener,
     http_state: Arc<HttpState>,
@@ -396,6 +470,8 @@ async fn serve_servers(
         FlightServiceServer<RouterOtapFlightService>,
     )>,
     shutdown: impl std::future::Future<Output = ()> + Send,
+    skip_delay: impl std::future::Future<Output = ()> + Send,
+    shutdown_delay: Duration,
     grace_period: Duration,
 ) -> Result<(), String> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -423,27 +499,15 @@ async fn serve_servers(
         })
     });
 
-    let mut first_error: Option<String> = None;
-    tokio::select! {
-        () = shutdown => {}
-        res = async { http_handle.as_mut().expect("http task active").await } => {
-            http_handle = None;
-            first_error = format_join_result("HTTP server", res);
-        }
-        res = async {
-            match flight_handle.as_mut() {
-                Some(h) => h.await,
-                None => std::future::pending().await,
-            }
-        } => {
-            flight_handle = None;
-            first_error = format_join_result("Flight server", res);
-        }
-    }
-
-    // TODO(bwplotka): #100 Wait a configurable shutdown drain delay between marking `/-/ready`
-    // unhealthy and signaling `shutdown_tx` on a shutdown signal, skipping it on a server error.
-    http_state.set_stopping();
+    let mut first_error = wait_until_stop(
+        &http_state,
+        &mut http_handle,
+        &mut flight_handle,
+        shutdown,
+        skip_delay,
+        shutdown_delay,
+    )
+    .await;
     let _ = shutdown_tx.send(true);
     let deadline = tokio::time::Instant::now() + grace_period;
     let (http_err, flight_err) = tokio::join!(
@@ -494,6 +558,7 @@ mod tests {
             "--shard.buckets=2",
             "--shard.sub-shard=job=kube-state-metrics:8,instance=10.0.0.1:8080:4",
             "--replica-labels=replica,prometheus_replica",
+            "--shutdown.delay-secs=0",
         ])
         .unwrap()
         .unwrap();
@@ -513,6 +578,7 @@ mod tests {
             ]
         );
         assert_eq!(cfg.replica_labels, vec!["replica", "prometheus_replica"]);
+        assert_eq!(cfg.shutdown_delay_secs, 0);
 
         let dns_cfg = parse(&[
             "--ingester.dns-name",
@@ -524,6 +590,7 @@ mod tests {
         assert_eq!(dns_cfg.dns_name.as_deref(), Some("prom-ingester:9095"));
         assert_eq!(dns_cfg.dns_poll_secs, 5);
         assert_eq!(dns_cfg.shard_buckets, 1);
+        assert_eq!(dns_cfg.shutdown_delay_secs, DEFAULT_SHUTDOWN_DELAY_SECS);
         assert!(dns_cfg.sub_shards.is_empty());
 
         assert!(
@@ -560,6 +627,16 @@ mod tests {
         assert!(parse(&["--ingester.endpoints=127.0.0.1:9095"]).is_err());
         assert!(parse(&["--ingester.endpoints=https://127.0.0.1:9095"]).is_err());
         assert!(parse(&["--ingester.endpoints=not a url"]).is_err());
+        for bad in ["", "-1", "5s"] {
+            assert!(
+                parse(&[
+                    "--ingester.endpoints=http://a:9095",
+                    &format!("--shutdown.delay-secs={bad}"),
+                ])
+                .is_err(),
+                "--shutdown.delay-secs={bad} should be rejected"
+            );
+        }
         assert!(parse(&["--ingester.endpoints=http://127.0.0.1:9095,127.0.0.1:9096"]).is_err());
     }
 
@@ -601,6 +678,8 @@ mod tests {
             async move {
                 let _ = shutdown_rx.await;
             },
+            std::future::pending(),
+            Duration::ZERO,
             Duration::from_millis(150),
         ));
 
@@ -622,5 +701,166 @@ mod tests {
             .expect("shutdown hung with an idle OTAP stream open")
             .unwrap();
         assert_eq!(res, Ok(()));
+    }
+    fn test_http_state() -> Arc<HttpState> {
+        let discovery = Arc::new(StaticDiscovery::new(vec![Peer::from_endpoint(
+            "http://127.0.0.1:19999",
+        )]));
+        Arc::new(HttpState::new(
+            Arc::new(Router::new(discovery)),
+            Rw2Config::default(),
+        ))
+    }
+
+    /// Sends one request on a new connection and returns the response status code.
+    async fn http_status(addr: std::net::SocketAddr, request_line: &'static str) -> u16 {
+        use std::io::{Read, Write};
+
+        // Blocking I/O avoids a dev-dependency on tokio's `io-util` feature.
+        tokio::task::spawn_blocking(move || {
+            let mut conn = std::net::TcpStream::connect(addr).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let request = format!(
+                "{request_line} HTTP/1.1\r\nHost: router\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            );
+            conn.write_all(request.as_bytes()).unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).unwrap();
+            response
+                .split(' ')
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or_else(|| panic!("no status code in {response:?}"))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn serve_servers_keeps_serving_until_shutdown_delay_ends() {
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let flight_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let flight_addr = flight_listener.local_addr().unwrap();
+        let router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![
+            Peer::from_endpoint("http://127.0.0.1:19999"),
+        ]))));
+        let http_state = Arc::new(HttpState::new(Arc::clone(&router), Rw2Config::default()));
+        let flight_svc =
+            otap_flight_service(router, OtapConfig::default(), DEFAULT_TENANT_ID).into_server();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (skip_tx, skip_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_servers(
+            http_listener,
+            http_state,
+            Some((flight_listener, flight_svc)),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            async move {
+                let _ = skip_rx.await;
+            },
+            Duration::from_secs(3600),
+            Duration::from_secs(1),
+        ));
+        assert_eq!(http_status(http_addr, "GET /-/ready").await, 200);
+
+        shutdown_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while http_status(http_addr, "GET /-/ready").await != 503 {}
+        })
+        .await
+        .expect("/-/ready did not turn 503 after the shutdown signal");
+
+        // 415 means the write handler looked at the request: it has no Content-Type.
+        assert_eq!(http_status(http_addr, "POST /api/v1/write").await, 415);
+        // A new Flight connection can still open a stream.
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{flight_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = arrow_flight::flight_service_client::FlightServiceClient::new(channel);
+        let stream = client
+            .do_put(futures_util::stream::pending::<arrow_flight::FlightData>())
+            .await
+            .unwrap();
+        drop((stream, client));
+        assert!(!server_task.is_finished());
+
+        skip_tx.send(()).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .expect("servers kept running after the shutdown delay was skipped")
+            .unwrap();
+        assert_eq!(res, Ok(()));
+        for addr in [http_addr, flight_addr] {
+            assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_delay_elapses() {
+        const DELAY: Duration = Duration::from_millis(100);
+
+        let mut http: Option<ServerHandle<String>> = Some(tokio::spawn(std::future::pending()));
+        let mut flight: Option<ServerHandle<String>> = None;
+        let start = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_until_stop(
+                &test_http_state(),
+                &mut http,
+                &mut flight,
+                std::future::ready(()),
+                std::future::pending(),
+                DELAY,
+            ),
+        )
+        .await
+        .expect("the shutdown delay did not end");
+        assert_eq!(err, None);
+        assert!(start.elapsed() >= DELAY);
+    }
+
+    /// Runs [`wait_until_stop`] with an HTTP server that never exits, a Flight server that fails,
+    /// and a one hour delay.
+    async fn wait_until_stop_with_failing_flight(
+        shutdown: impl std::future::Future<Output = ()>,
+    ) -> Option<String> {
+        let state = test_http_state();
+        let mut http: Option<ServerHandle<String>> = Some(tokio::spawn(std::future::pending()));
+        let mut flight = Some(tokio::spawn(async { Err::<(), _>("accept failed") }));
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_until_stop(
+                &state,
+                &mut http,
+                &mut flight,
+                shutdown,
+                std::future::pending(),
+                Duration::from_secs(3600),
+            ),
+        )
+        .await
+        .expect("a server error did not end the wait");
+        assert!(http.is_some());
+        assert!(flight.is_none());
+        err
+    }
+
+    #[tokio::test]
+    async fn server_error_skips_shutdown_delay() {
+        let err = wait_until_stop_with_failing_flight(std::future::pending()).await;
+        assert_eq!(err.as_deref(), Some("Flight server error: accept failed"));
+    }
+
+    #[tokio::test]
+    async fn server_error_ends_shutdown_delay_early() {
+        // Ready on the first poll, before the spawned Flight task has run.
+        let err = wait_until_stop_with_failing_flight(std::future::ready(())).await;
+        assert_eq!(err.as_deref(), Some("Flight server error: accept failed"));
     }
 }
