@@ -55,6 +55,11 @@ pub const INGEST_API_PATH: &str = "prometheus.ingest.v1";
 /// HTTP and gRPC metadata header name carrying the tenant identifier.
 pub const TENANT_HEADER: &str = "x-scope-orgid";
 
+/// gRPC metadata key of an error status that ends an `IngestAPI` `do_put` stream after part of
+/// a batch was written, such as when some of its series were over a limit: the number of samples
+/// of that batch that were written, in decimal. Batches acknowledged before it are not included.
+pub const WRITTEN_SAMPLES_HEADER: &str = "x-prometheus-written-samples";
+
 /// Fallback tenant identifier used when neither descriptor path nor request metadata supplies one.
 pub const DEFAULT_TENANT_ID: &str = "anonymous";
 
@@ -232,7 +237,7 @@ pub fn decode_ingest_flight_data(
     messages: &[FlightData],
     max_batch_bytes: usize,
 ) -> Result<Vec<IngestRequest>, IngestError> {
-    let mut decoder = IngestStreamDecoder::new(max_batch_bytes, None, None);
+    let mut decoder = IngestStreamDecoder::with_schema(max_batch_bytes, None, None);
     let mut out = Vec::new();
     for msg in messages {
         if let Some(req) = decoder.push_frame(msg)? {
@@ -375,18 +380,72 @@ fn ingest_error_from_status(status: Status) -> IngestError {
     }
 }
 
-/// Stateful incremental Arrow IPC decoder for a single `IngestAPI` Flight `do_put` stream.
-struct IngestStreamDecoder {
+/// Stateful, bounded Arrow IPC decoder for the frames of one `IngestAPI` Flight `do_put` stream.
+///
+/// [`IngestFlightService`] drives one decoder per stream. Receivers that must admit each frame
+/// before reading it, for example to reserve memory for it, can drive one themselves: read a frame
+/// from the stream, pass it to [`push_frame`](Self::push_frame), and hand each returned
+/// [`IngestRequest`] to their sink. The decoder keeps no frame and no batch between calls.
+pub struct IngestStreamDecoder {
     max_batch_bytes: usize,
     expected_schema: Option<SchemaRef>,
     header_tenant: Option<String>,
+    /// Tenant of a stream that names none, [`DEFAULT_TENANT_ID`] if `None`.
+    default_tenant: Option<String>,
     active_tenant: Option<String>,
     active_schema: Option<SchemaRef>,
     buffered_bytes: usize,
 }
 
 impl IngestStreamDecoder {
-    fn new(
+    /// Creates a decoder that rejects a batch of more than `max_batch_bytes` of IPC payload with
+    /// [`IngestError::PayloadTooLarge`].
+    ///
+    /// With `expected`, a stream's schema must match the schema of that [`SchemaConfig`];
+    /// without it, any canonical `chunk_hot_variant_v1` schema is accepted. `header_tenant` is the
+    /// stream's validated [`TENANT_HEADER`], see [`parse_tenant_header`]. A tenant in the
+    /// `FlightDescriptor` path must match it, and without either the tenant is
+    /// [`DEFAULT_TENANT_ID`], or the one set with
+    /// [`with_default_tenant`](Self::with_default_tenant).
+    pub fn new(
+        max_batch_bytes: usize,
+        expected: Option<&SchemaConfig>,
+        header_tenant: Option<String>,
+    ) -> Result<Self, IngestError> {
+        if max_batch_bytes == 0 {
+            return Err(IngestError::InvalidConfig(
+                "max_batch_bytes must be greater than 0".to_owned(),
+            ));
+        }
+        Ok(Self::with_schema(
+            max_batch_bytes,
+            expected.map(hot_variant_schema),
+            header_tenant,
+        ))
+    }
+
+    /// Sets the tenant of a stream that names none, in its [`TENANT_HEADER`] or its
+    /// `FlightDescriptor` path, instead of [`DEFAULT_TENANT_ID`].
+    #[must_use]
+    pub fn with_default_tenant(mut self, tenant_id: impl Into<String>) -> Self {
+        self.default_tenant = Some(tenant_id.into());
+        self
+    }
+
+    /// Returns the most IPC payload bytes accepted per batch.
+    #[must_use]
+    pub const fn max_batch_bytes(&self) -> usize {
+        self.max_batch_bytes
+    }
+
+    /// Returns the tenant of the stream once its first schema frame was decoded, and `None`
+    /// before. All batches of the stream belong to it.
+    #[must_use]
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.active_tenant.as_deref()
+    }
+
+    fn with_schema(
         max_batch_bytes: usize,
         expected_schema: Option<SchemaRef>,
         header_tenant: Option<String>,
@@ -395,13 +454,18 @@ impl IngestStreamDecoder {
             max_batch_bytes,
             expected_schema,
             header_tenant,
+            default_tenant: None,
             active_tenant: None,
             active_schema: None,
             buffered_bytes: 0,
         }
     }
 
-    fn push_frame(&mut self, msg: &FlightData) -> Result<Option<IngestRequest>, IngestError> {
+    /// Feeds one `FlightData` frame of the stream to the decoder.
+    ///
+    /// Returns the decoded [`IngestRequest`] for a record batch frame, and `None` for a schema
+    /// frame. After an error, the stream must be aborted.
+    pub fn push_frame(&mut self, msg: &FlightData) -> Result<Option<IngestRequest>, IngestError> {
         let frame_bytes = msg.data_header.len().saturating_add(msg.data_body.len());
         self.buffered_bytes = self.buffered_bytes.saturating_add(frame_bytes);
         if self.buffered_bytes > self.max_batch_bytes {
@@ -455,6 +519,7 @@ impl IngestStreamDecoder {
                 let tenant = resolve_tenant(
                     msg.flight_descriptor.as_ref(),
                     self.header_tenant.as_deref(),
+                    self.default_tenant.as_deref().unwrap_or(DEFAULT_TENANT_ID),
                 )?;
                 // Lock the stream's tenant on the first Schema frame so a later Schema frame cannot
                 // silently switch tenants or fall back to `anonymous` mid-stream.
@@ -504,6 +569,7 @@ impl IngestStreamDecoder {
                     .active_tenant
                     .clone()
                     .or_else(|| self.header_tenant.clone())
+                    .or_else(|| self.default_tenant.clone())
                     .unwrap_or_else(|| DEFAULT_TENANT_ID.to_owned());
                 // Reset per-batch byte accounting once the batch is materialized and handed off.
                 self.buffered_bytes = 0;
@@ -581,6 +647,7 @@ fn validate_tenant_id(tenant_id: &str, source: &str) -> Result<(), IngestError> 
 fn resolve_tenant(
     descriptor: Option<&FlightDescriptor>,
     header_tenant: Option<&str>,
+    default_tenant: &str,
 ) -> Result<String, IngestError> {
     let desc = descriptor.ok_or_else(|| {
         IngestError::InvalidRequest(format!(
@@ -617,7 +684,7 @@ fn resolve_tenant(
         }
         return Ok(tenant.clone());
     }
-    Ok(header_tenant.unwrap_or(DEFAULT_TENANT_ID).to_owned())
+    Ok(header_tenant.unwrap_or(default_tenant).to_owned())
 }
 
 /// Tonic [`FlightService`] implementation of Prometheus `IngestAPI`, accepting
@@ -675,7 +742,9 @@ type BoxedStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'sta
 ///
 /// Rejects empty, non-ASCII, and repeated headers so malformed tenant headers never fall back to
 /// [`DEFAULT_TENANT_ID`].
-fn parse_tenant_header(metadata: &tonic::metadata::MetadataMap) -> Result<Option<String>, Status> {
+pub fn parse_tenant_header(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<Option<String>, Status> {
     let mut values = metadata.get_all(TENANT_HEADER).iter();
     let Some(value) = values.next() else {
         return Ok(None);
@@ -762,7 +831,7 @@ impl<S: IngestSink> FlightService for IngestFlightService<S> {
 
         let state = DoPutState {
             stream: request.into_inner(),
-            decoder: IngestStreamDecoder::new(
+            decoder: IngestStreamDecoder::with_schema(
                 self.max_batch_bytes,
                 self.expected_schema.clone(),
                 header_tenant,
@@ -1250,27 +1319,40 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_tenant(Some(&path_only), None).unwrap(),
+            resolve_tenant(Some(&path_only), None, DEFAULT_TENANT_ID).unwrap(),
             DEFAULT_TENANT_ID
         );
+        // A stream that names no tenant gets the default the receiver set, and only it.
         assert_eq!(
-            resolve_tenant(Some(&path_only), Some("tenant-a")).unwrap(),
-            "tenant-a"
+            resolve_tenant(Some(&path_only), None, "team-z").unwrap(),
+            "team-z"
         );
         assert_eq!(
-            resolve_tenant(Some(&desc("tenant-b")), None).unwrap(),
+            resolve_tenant(Some(&desc("tenant-b")), None, "team-z").unwrap(),
             "tenant-b"
         );
         assert_eq!(
-            resolve_tenant(Some(&desc("tenant-a")), Some("tenant-a")).unwrap(),
+            resolve_tenant(Some(&path_only), Some("tenant-a"), "team-z").unwrap(),
+            "tenant-a"
+        );
+        assert_eq!(
+            resolve_tenant(Some(&path_only), Some("tenant-a"), DEFAULT_TENANT_ID).unwrap(),
+            "tenant-a"
+        );
+        assert_eq!(
+            resolve_tenant(Some(&desc("tenant-b")), None, DEFAULT_TENANT_ID).unwrap(),
+            "tenant-b"
+        );
+        assert_eq!(
+            resolve_tenant(Some(&desc("tenant-a")), Some("tenant-a"), DEFAULT_TENANT_ID).unwrap(),
             "tenant-a"
         );
         assert!(matches!(
-            resolve_tenant(None, None),
+            resolve_tenant(None, None, DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         assert!(matches!(
-            resolve_tenant(None, Some("tenant-a")),
+            resolve_tenant(None, Some("tenant-a"), DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         let cmd_desc = FlightDescriptor {
@@ -1279,7 +1361,7 @@ mod tests {
             path: Vec::new(),
         };
         assert!(matches!(
-            resolve_tenant(Some(&cmd_desc), None),
+            resolve_tenant(Some(&cmd_desc), None, DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         let empty_path = FlightDescriptor {
@@ -1288,7 +1370,7 @@ mod tests {
             path: Vec::new(),
         };
         assert!(matches!(
-            resolve_tenant(Some(&empty_path), None),
+            resolve_tenant(Some(&empty_path), None, DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         let extra_segments = FlightDescriptor {
@@ -1301,15 +1383,19 @@ mod tests {
             ],
         };
         assert!(matches!(
-            resolve_tenant(Some(&extra_segments), None),
+            resolve_tenant(Some(&extra_segments), None, DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         assert!(matches!(
-            resolve_tenant(Some(&desc("tenant-b")), Some("tenant-a")),
+            resolve_tenant(Some(&desc("tenant-b")), Some("tenant-a"), DEFAULT_TENANT_ID),
             Err(IngestError::InvalidRequest(_))
         ));
         assert!(matches!(
-            resolve_tenant(Some(&desc("tenant-b")), Some(DEFAULT_TENANT_ID)),
+            resolve_tenant(
+                Some(&desc("tenant-b")),
+                Some(DEFAULT_TENANT_ID),
+                DEFAULT_TENANT_ID
+            ),
             Err(IngestError::InvalidRequest(_))
         ));
         for bad in [
@@ -1317,14 +1403,14 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    resolve_tenant(Some(&desc(bad)), None),
+                    resolve_tenant(Some(&desc(bad)), None, DEFAULT_TENANT_ID),
                     Err(IngestError::InvalidRequest(_))
                 ),
                 "expected InvalidRequest for descriptor tenant {bad:?}"
             );
         }
         assert_eq!(
-            resolve_tenant(Some(&desc("team.prod_1:a")), None).unwrap(),
+            resolve_tenant(Some(&desc("team.prod_1:a")), None, DEFAULT_TENANT_ID).unwrap(),
             "team.prod_1:a"
         );
     }

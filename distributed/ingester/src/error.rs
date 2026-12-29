@@ -209,6 +209,38 @@ impl Error {
         }
     }
 
+    /// Maps the error to the gRPC status of an Arrow Flight write, see [`flight`](crate::flight).
+    ///
+    /// It follows [`http_status_code`](Self::http_status_code) the way `prom-router` maps gRPC
+    /// statuses back to HTTP: 429 becomes `RESOURCE_EXHAUSTED`, 503 `UNAVAILABLE`, other 4xx
+    /// `INVALID_ARGUMENT`, and 5xx `INTERNAL`. Only an [`IngestError::PayloadTooLarge`] carries
+    /// the limit that makes `prom-router` split its batches, so other 413s, such as one batch with
+    /// more samples than a table holds, become `INVALID_ARGUMENT` instead of a retry.
+    ///
+    /// An error that says what was written despite it, such as [`Error::SeriesLimit`], carries
+    /// the written samples in the
+    /// [`WRITTEN_SAMPLES_HEADER`](prometheus_ingest::WRITTEN_SAMPLES_HEADER) metadata.
+    #[must_use]
+    pub fn grpc_status(&self) -> tonic::Status {
+        if let Self::Ingest(e) = self {
+            return e.grpc_status();
+        }
+        let message = self.to_string();
+        let mut status = match self.http_status_code() {
+            429 => tonic::Status::resource_exhausted(message),
+            503 => tonic::Status::unavailable(message),
+            400..=499 => tonic::Status::invalid_argument(message),
+            _ => tonic::Status::internal(message),
+        };
+        if let Some(written) = self.written() {
+            status.metadata_mut().insert(
+                prometheus_ingest::WRITTEN_SAMPLES_HEADER,
+                tonic::metadata::MetadataValue::from(written.written_samples),
+            );
+        }
+        status
+    }
+
     /// Returns what was written despite the error, for the Remote Write 2.0 response headers.
     #[must_use]
     pub fn written(&self) -> Option<Rw2ResponseHeaders> {
@@ -292,5 +324,33 @@ mod tests {
         for (error, code) in cases {
             assert_eq!(error.http_status_code(), code, "{error}");
         }
+    }
+
+    #[test]
+    fn grpc_status_says_what_was_written() {
+        let status = Error::SeriesLimit {
+            tenant_id: "a".into(),
+            rejected_series: 1,
+            rejected_samples: 2,
+            written: Rw2ResponseHeaders {
+                written_samples: 7,
+                ..Rw2ResponseHeaders::default()
+            },
+        }
+        .grpc_status();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let written = status
+            .metadata()
+            .get(prometheus_ingest::WRITTEN_SAMPLES_HEADER)
+            .expect("written samples");
+        assert_eq!(written.to_str().unwrap(), "7");
+
+        let status = Error::DecodersBusy.grpc_status();
+        assert!(
+            status
+                .metadata()
+                .get(prometheus_ingest::WRITTEN_SAMPLES_HEADER)
+                .is_none()
+        );
     }
 }

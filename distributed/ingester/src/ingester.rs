@@ -305,6 +305,40 @@ impl Ingester {
         Ok(written)
     }
 
+    /// Commits the samples of a `chunk_hot_variant_v1` batch for `tenant_id`, such as one that
+    /// `prom-router` sent over Arrow Flight, and returns how many were written.
+    ///
+    /// The batch is written as it is: unlike [`push_rw2`](Self::push_rw2), no labels are dropped,
+    /// so HA replica labels must already be removed by whoever built it. Its rows are checked as
+    /// they are committed, and an invalid batch fails with a storage error that
+    /// [`Error::http_status_code`] maps to 400.
+    ///
+    /// Like [`push_rw2`](Self::push_rw2), it commits all samples of the batch or none, with one
+    /// exception: new series that do not fit in the tenant's series memory are left out, the
+    /// samples of the other series are committed, and it fails with [`Error::SeriesLimit`], whose
+    /// [`written`](Error::written) count says how many were. It also fails before committing in
+    /// the same cases as [`push_rw2`](Self::push_rw2), and takes no request memory and no decode
+    /// slot either. It copies the samples on the calling thread, so async callers should run it
+    /// with [`tokio::task::spawn_blocking`].
+    pub fn push_chunk_batch(&self, tenant_id: &str, batch: &RecordBatch) -> Result<u64> {
+        validate_tenant_id(tenant_id)?;
+        self.room(tenant_id, true)?;
+        let staged = self.commit_chunk_batch(tenant_id, batch)?;
+        let written = staged.samples as u64;
+        if staged.rejected_series > 0 {
+            return Err(Error::SeriesLimit {
+                tenant_id: tenant_id.to_owned(),
+                rejected_series: staged.rejected_series,
+                rejected_samples: staged.rejected_samples,
+                written: Rw2ResponseHeaders {
+                    written_samples: written,
+                    ..Rw2ResponseHeaders::default()
+                },
+            });
+        }
+        Ok(written)
+    }
+
     /// Commits `batch` to the table of `tenant_id`, leaving out new series that do not fit in its
     /// series memory.
     fn commit_chunk_batch(&self, tenant_id: &str, batch: &RecordBatch) -> Result<PartialAppend> {

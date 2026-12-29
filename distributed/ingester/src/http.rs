@@ -61,6 +61,10 @@ impl AppState {
     pub(crate) fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
+
+    pub(crate) fn ingester(&self) -> &Arc<Ingester> {
+        &self.ingester
+    }
 }
 
 /// Returns the router with all endpoints.

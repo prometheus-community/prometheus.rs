@@ -12,16 +12,21 @@ categories = ["database-implementations"]
 
 [dependencies]
 arrow-array.workspace = true
+arrow-flight.workspace = true
 axum.workspace = true
-prometheus-ingest.workspace = true
+futures-util.workspace = true
+prometheus-ingest = { workspace = true, features = ["flight"] }
 prometheus-schema.workspace = true
 prometheus-storage.workspace = true
 prometheus-vortex.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "rt-multi-thread", "sync", "time"] }
+tonic.workspace = true
 
 [dev-dependencies]
 benchfmt.workspace = true
+# End-to-end tests of `prom-router` writing to the ingester over Arrow Flight.
+prometheus-router.workspace = true
 snap.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true

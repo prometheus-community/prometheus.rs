@@ -14,7 +14,8 @@
 //! WAL-less ingester for Distributed Prometheus.rs (`prom-ingester`).
 //!
 //! [`Ingester`] decodes Remote Write 2.0 requests straight into `chunk_hot_variant_v1` Arrow
-//! batches, commits them to one in-memory [`MemTable`](prometheus_storage::MemTable) per tenant,
+//! batches, or takes such batches as they are from `prom-router` over Arrow Flight (see
+//! [`flight`]), commits them to one in-memory [`MemTable`](prometheus_storage::MemTable) per tenant,
 //! and on a timer cuts the committed samples into immutable local `.vortex` parts with an atomic
 //! write, `fsync`, and rename. The parts are the only durable copy of the data; there is no
 //! separate write-ahead log. After a crash, [`Ingester::open`] finds the parts left on disk.
@@ -34,6 +35,7 @@ mod admission;
 mod config;
 mod cut;
 mod error;
+pub mod flight;
 pub mod http;
 mod ingester;
 mod parts;
@@ -41,9 +43,9 @@ mod tenant;
 
 pub use config::{
     BUILD_BYTES_PER_SAMPLE, DECODER_RETAINED_BYTES, DEFAULT_BODY_TIMEOUT,
-    DEFAULT_MAX_CONCURRENT_CUTS, DEFAULT_MAX_LOCAL_BYTES, DEFAULT_MAX_TENANTS,
-    DEFAULT_MEMORY_BYTES, DEFAULT_PART_INTERVAL, DEFAULT_QUEUE_TIMEOUT, DEFAULT_TENANT_ID,
-    IngesterConfig, MAX_TENANT_SERIES_BYTES,
+    DEFAULT_FLIGHT_MAX_BATCH_BYTES, DEFAULT_MAX_CONCURRENT_CUTS, DEFAULT_MAX_LOCAL_BYTES,
+    DEFAULT_MAX_TENANTS, DEFAULT_MEMORY_BYTES, DEFAULT_PART_INTERVAL, DEFAULT_QUEUE_TIMEOUT,
+    DEFAULT_TENANT_ID, FLIGHT_FRAME_OVERHEAD, IngesterConfig, MAX_TENANT_SERIES_BYTES,
 };
 pub use cut::run_ingester_cut;
 pub use error::{Error, Result};

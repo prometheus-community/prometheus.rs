@@ -11,7 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `ingest` subcommand: accepts Remote Write 2.0 and cuts its samples into local `.vortex` parts.
+//! `ingest` subcommand: accepts Remote Write 2.0 and Arrow Flight `IngestAPI` batches and cuts
+//! their samples into local `.vortex` parts.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -19,15 +20,18 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use prometheus_ingester::flight;
 use prometheus_ingester::http::{self, AppState};
 use prometheus_ingester::{
-    DEFAULT_MAX_CONCURRENT_CUTS, DEFAULT_MAX_LOCAL_BYTES, DEFAULT_MAX_TENANTS,
-    DEFAULT_MEMORY_BYTES, DEFAULT_PART_INTERVAL, DEFAULT_TENANT_ID, Ingester, IngesterConfig,
-    run_ingester_cut,
+    DEFAULT_FLIGHT_MAX_BATCH_BYTES, DEFAULT_MAX_CONCURRENT_CUTS, DEFAULT_MAX_LOCAL_BYTES,
+    DEFAULT_MAX_TENANTS, DEFAULT_MEMORY_BYTES, DEFAULT_PART_INTERVAL, DEFAULT_TENANT_ID, Ingester,
+    IngesterConfig, run_ingester_cut,
 };
 use prometheus_vortex::CompressionPreset;
 
 const DEFAULT_WEB_LISTEN: &str = "0.0.0.0:9090";
+const DEFAULT_FLIGHT_LISTEN: &str = "0.0.0.0:9095";
+const DEFAULT_FLIGHT_MAX_CONCURRENT_STREAMS: u32 = 64;
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_DATA_DIR: &str = "data/";
 const DEFAULT_TENANT_SAMPLES_PERCENT: u8 = 50;
@@ -38,7 +42,9 @@ const USAGE: &str = "\
 usage: prometheus-distributed ingest [flags]
 
 WAL-less ingester for Distributed Prometheus.rs. Accepts Prometheus Remote Write 2.0 on
-POST /api/v1/write and cuts the samples into local .vortex parts under --storage.path.
+POST /api/v1/write, and chunk_hot_variant_v1 batches from the router over Arrow Flight do_put
+on --flight.listen-address, and cuts the samples into local .vortex parts under --storage.path.
+Both share the request memory.
 
 On SIGTERM it stops accepting writes, waits up to --web.drain-timeout for in-flight ones, and
 cuts all samples in memory into parts before it exits. Writes still in flight after that fail
@@ -50,6 +56,13 @@ killed are lost.
 flags:
   --web.listen-address=<host:port>          HTTP address for Remote Write 2.0 and health checks
                                             (default 0.0.0.0:9090)
+  --flight.listen-address=<host:port>       Arrow Flight address for IngestAPI batches from the
+                                            router, or \"none\" to disable (default 0.0.0.0:9095)
+  --flight.max-batch-bytes=<bytes>          Most IPC payload bytes of one Arrow Flight batch; the
+                                            router splits larger ones. Each stream reserves this
+                                            much request memory per frame (default 4MiB)
+  --flight.max-concurrent-streams=<n>       Most Arrow Flight streams open at once on one
+                                            connection (default 64)
   --web.drain-timeout=<duration>            On shutdown, longest wait for in-flight writes before
                                             the last cut (default 10s)
   --storage.path=<dir>                      Directory for local parts (default data/)
@@ -72,8 +85,8 @@ flags:
                                             compressor) (default compact)
   --ingester.max-tenants=<n>                Most tenants; writes of further tenants get 429
                                             (default 1000)
-  --ingester.default-tenant=<id>            Tenant of writes without X-Prom-Tenant
-                                            (default anonymous)
+  --ingester.default-tenant=<id>            Tenant of writes without X-Prom-Tenant, and of Flight
+                                            streams that name none (default anonymous)
   --ingester.replica-label=<l1,l2,...>      HA replica labels to drop so that replicas
                                             deduplicate; repeatable
   --ingester.cut-threads=<n>                Threads that compress and write parts (default a
@@ -89,6 +102,9 @@ Durations take a ms, s, m, or h suffix. Byte sizes take an optional KiB, MiB, or
 #[derive(Debug, Clone, PartialEq)]
 struct CliConfig {
     web_listen: String,
+    flight_listen: Option<String>,
+    flight_max_batch_bytes: usize,
+    flight_max_concurrent_streams: u32,
     drain_timeout: Duration,
     data_dir: PathBuf,
     part_interval: Duration,
@@ -110,6 +126,9 @@ impl Default for CliConfig {
     fn default() -> Self {
         Self {
             web_listen: DEFAULT_WEB_LISTEN.to_owned(),
+            flight_listen: Some(DEFAULT_FLIGHT_LISTEN.to_owned()),
+            flight_max_batch_bytes: DEFAULT_FLIGHT_MAX_BATCH_BYTES,
+            flight_max_concurrent_streams: DEFAULT_FLIGHT_MAX_CONCURRENT_STREAMS,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             data_dir: PathBuf::from(DEFAULT_DATA_DIR),
             part_interval: DEFAULT_PART_INTERVAL,
@@ -190,6 +209,7 @@ impl CliConfig {
         if let Some(threads) = self.cut_threads {
             config.cut_threads = threads;
         }
+        config.flight_max_batch_bytes = self.flight_max_batch_bytes;
         Ok(config)
     }
 }
@@ -214,6 +234,13 @@ fn parse_flag<T>(
 fn parse_count(val: &str) -> Result<usize, String> {
     val.parse()
         .map_err(|_| "expected a whole number".to_owned())
+}
+
+fn parse_streams(val: &str) -> Result<u32, String> {
+    match val.parse() {
+        Ok(streams @ 1..) => Ok(streams),
+        _ => Err("expected a whole number of at least 1".to_owned()),
+    }
 }
 
 fn parse_percent(val: &str) -> Result<u8, String> {
@@ -254,6 +281,19 @@ fn parse_args(
         };
         match flag.as_str() {
             "--web.listen-address" => cfg.web_listen = val,
+            "--flight.listen-address" => {
+                cfg.flight_listen = if val.eq_ignore_ascii_case("none") || val.is_empty() {
+                    None
+                } else {
+                    Some(val)
+                };
+            }
+            "--flight.max-batch-bytes" => {
+                cfg.flight_max_batch_bytes = parse_flag(&flag, &val, parse_memory_bytes)?;
+            }
+            "--flight.max-concurrent-streams" => {
+                cfg.flight_max_concurrent_streams = parse_flag(&flag, &val, parse_streams)?;
+            }
             "--web.drain-timeout" => cfg.drain_timeout = parse_flag(&flag, &val, parse_duration)?,
             "--storage.path" => cfg.data_dir = PathBuf::from(val),
             "--ingester.part-interval" => {
@@ -317,12 +357,25 @@ async fn serve(cli: &CliConfig, config: IngesterConfig) -> Result<(), Box<dyn st
     }
 
     let state = Arc::new(AppState::new(Arc::clone(&ingester)));
-    // Bind the listener before accepting writes, so that a taken port fails startup.
+    // Bind both listeners before accepting writes, so that a taken port fails startup.
     let listener = tokio::net::TcpListener::bind(&cli.web_listen).await?;
     eprintln!(
         "accepting Remote Write 2.0 on http://{}/api/v1/write",
         listener.local_addr()?
     );
+    let flight_listener = match &cli.flight_listen {
+        Some(address) => {
+            let listener = tokio::net::TcpListener::bind(address).await?;
+            eprintln!(
+                "accepting Arrow Flight IngestAPI batches on http://{} ({} bytes per batch)",
+                listener.local_addr()?,
+                ingester.config().flight_batch_bytes()
+            );
+            Some(listener)
+        }
+        None => None,
+    };
+
     let (stop_cutting, cutting_stopped) = tokio::sync::oneshot::channel::<()>();
     let cutter = tokio::spawn(run_ingester_cut(Arc::clone(&ingester), async {
         let _ = cutting_stopped.await;
@@ -344,11 +397,33 @@ async fn serve(cli: &CliConfig, config: IngesterConfig) -> Result<(), Box<dyn st
         // An error means the sender is gone, which happens only after it sent.
         let _ = stopped.wait_for(|stopped| *stopped).await;
     };
-    let server = async {
-        axum::serve(listener, http::router(state))
-            .with_graceful_shutdown(stopped(serving_stopped))
+    let http_server = axum::serve(listener, http::router(Arc::clone(&state)))
+        .with_graceful_shutdown(stopped(serving_stopped.clone()));
+    let flight_server = async {
+        match flight_listener {
+            Some(listener) => flight::serve(
+                listener,
+                state,
+                cli.flight_max_concurrent_streams,
+                stopped(serving_stopped),
+            )
             .await
-            .map_err(|e| std::io::Error::other(format!("HTTP server: {e}")))
+            .map_err(|e| std::io::Error::other(format!("Arrow Flight server: {e}"))),
+            None => Ok(()),
+        }
+    };
+    // Either server failing stops the other, so that the ingester never keeps running with only
+    // one of its write paths.
+    let server = async {
+        tokio::try_join!(
+            async {
+                http_server
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("HTTP server: {e}")))
+            },
+            flight_server,
+        )
+        .map(|_| ())
     };
     // The last cut starts as soon as in-flight requests finish, which ends `server`. A client that
     // never finishes its request must not hold it off until the process is killed, which would
@@ -476,6 +551,8 @@ mod tests {
         assert_eq!(parse(&[]), Ok(Some(CliConfig::default())));
         let config = config(&[]);
         let want = IngesterConfig::new(DEFAULT_DATA_DIR);
+        assert_eq!(config.flight_max_batch_bytes, want.flight_max_batch_bytes);
+        assert_eq!(config.flight_batch_bytes(), want.flight_batch_bytes());
         assert_eq!(config.data_dir, want.data_dir);
         assert_eq!(config.part_interval, want.part_interval);
         assert_eq!(config.max_local_bytes, want.max_local_bytes);
@@ -511,6 +588,9 @@ mod tests {
         let args = [
             "--web.listen-address=127.0.0.1:9095",
             "--web.drain-timeout=45s",
+            "--flight.listen-address=127.0.0.1:19095",
+            "--flight.max-batch-bytes=1MiB",
+            "--flight.max-concurrent-streams=8",
             "--storage.path",
             "/var/lib/ingester",
             "--ingester.part-interval=500ms",
@@ -533,6 +613,9 @@ mod tests {
             parse(&args),
             Ok(Some(CliConfig {
                 web_listen: "127.0.0.1:9095".to_owned(),
+                flight_listen: Some("127.0.0.1:19095".to_owned()),
+                flight_max_batch_bytes: 1 << 20,
+                flight_max_concurrent_streams: 8,
                 drain_timeout: Duration::from_secs(45),
                 data_dir: PathBuf::from("/var/lib/ingester"),
                 part_interval: Duration::from_millis(500),
@@ -574,6 +657,12 @@ mod tests {
         );
         assert_eq!(config.default_tenant_id, "team-a");
         assert_eq!(config.cut_threads, 3);
+        assert_eq!(config.flight_batch_bytes(), 1 << 20);
+
+        for off in ["none", "NONE", ""] {
+            let flag = format!("--flight.listen-address={off}");
+            assert_eq!(parse(&[&flag]).unwrap().unwrap().flight_listen, None);
+        }
 
         // Comma-separated replica labels add up with repeated flags, as in `route`.
         assert_eq!(
@@ -599,6 +688,8 @@ mod tests {
             (&["--ingester.compression=zstd"], "compact or default"),
             (&["--ingester.max-local-bytes=1TB"], "KiB, MiB, or GiB"),
             (&["--ingester.cut-threads=x"], "--ingester.cut-threads"),
+            (&["--flight.max-concurrent-streams=0"], "at least 1"),
+            (&["--flight.max-batch-bytes=1MB"], "KiB, MiB, or GiB"),
             // `job` is a hot label, so it cannot also be dropped.
             (
                 &["--ingester.replica-label=job"],

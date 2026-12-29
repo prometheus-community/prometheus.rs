@@ -109,12 +109,9 @@ struct BudgetState {
 impl RequestBudget {
     /// Creates the budget of `config`, minus the memory of the decoders it pools.
     pub(crate) fn new(config: &IngesterConfig) -> Self {
-        let capacity = config
-            .max_request_bytes
-            .saturating_sub(config.pooled_decoder_bytes());
         Self {
-            capacity,
-            tenant_limit: config.max_tenant_request_bytes.min(capacity),
+            capacity: config.request_capacity(),
+            tenant_limit: config.tenant_request_limit(),
             state: Mutex::default(),
             freed: Notify::new(),
             decodes: Arc::new(Semaphore::new(config.max_concurrent_decodes)),
@@ -151,7 +148,7 @@ impl RequestBudget {
 
     /// Bytes reserved by all requests of `tenant_id`.
     #[cfg(test)]
-    fn tenant_bytes(&self, tenant_id: &str) -> usize {
+    pub(crate) fn tenant_bytes(&self, tenant_id: &str) -> usize {
         self.lock().tenants.get(tenant_id).copied().unwrap_or(0)
     }
 
@@ -214,16 +211,6 @@ impl Reservation {
     /// theirs. On failure the reservation is unchanged.
     pub(crate) async fn resize(&mut self, bytes: usize) -> Result<()> {
         let budget = Arc::clone(&self.budget);
-        if bytes <= self.bytes {
-            budget.give_back(&self.tenant_id, self.bytes - bytes);
-            self.bytes = bytes;
-            return Ok(());
-        }
-        let limit = budget.tenant_limit;
-        if bytes > limit {
-            return Err(Error::RequestTooLarge { bytes, limit });
-        }
-        let delta = bytes - self.bytes;
         let deadline = tokio::time::Instant::now() + budget.wait;
         // Bytes are taken without an `await` in between, so that dropping this future, when the
         // client goes away, never leaves any taken.
@@ -232,11 +219,9 @@ impl Reservation {
             let freed = budget.freed.notified();
             let mut freed = std::pin::pin!(freed);
             freed.as_mut().enable();
-            match budget.take(&self.tenant_id, delta) {
-                Ok(()) => {
-                    self.bytes = bytes;
-                    return Ok(());
-                }
+            match self.try_resize(bytes) {
+                Ok(()) => return Ok(()),
+                Err(e @ Error::RequestTooLarge { .. }) => return Err(e),
                 Err(e) => {
                     if tokio::time::timeout_at(deadline, freed).await.is_err() {
                         return Err(e);
@@ -244,6 +229,23 @@ impl Reservation {
                 }
             }
         }
+    }
+
+    /// Like [`resize`](Self::resize), but fails right away instead of waiting when the memory is
+    /// not free.
+    pub(crate) fn try_resize(&mut self, bytes: usize) -> Result<()> {
+        if bytes <= self.bytes {
+            self.budget.give_back(&self.tenant_id, self.bytes - bytes);
+            self.bytes = bytes;
+            return Ok(());
+        }
+        let limit = self.budget.tenant_limit;
+        if bytes > limit {
+            return Err(Error::RequestTooLarge { bytes, limit });
+        }
+        self.budget.take(&self.tenant_id, bytes - self.bytes)?;
+        self.bytes = bytes;
+        Ok(())
     }
 
     /// Bytes reserved.
