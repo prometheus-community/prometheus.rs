@@ -21,6 +21,15 @@ jobs:
     name: Rust (fmt, clippy, test, deps)
     runs-on: ubuntu-latest
     steps:
+      # The test binaries of every crate, built for both feature sets, outgrow the ~14GB that
+      # ubuntu-latest leaves free; `distributed/e2e` alone adds a few that link DataFusion,
+      # Vortex, and testcontainers. Remove preinstalled SDKs this job never uses.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -91,3 +100,45 @@ jobs:
         run: cargo check --workspace --all-targets --all-features
       - name: Check MSRV (no default features)
         run: cargo check --workspace --all-targets --no-default-features
+
+  e2e:
+    name: End-to-end (Docker)
+    runs-on: ubuntu-latest
+    # Builds the image from this checkout and runs the router and ingesters in containers, so
+    # it takes longer than the other jobs; a failure in it does not hide theirs.
+    timeout-minutes: 45
+    env:
+      PROMETHEUS_E2E_IMAGE: prometheus-distributed-e2e:ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: "2026.11.14"
+          add_shims_to_path: false
+
+      - name: Cache Rust builds
+        uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
+        with:
+          github-cache-mode: objects
+          isolate-objects-cache: "true"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Building the image here, instead of from the tests, keeps its layers in the GitHub
+      # Actions cache, so that a run rebuilds only the crates that changed.
+      - name: Build prometheus-distributed image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: distributed/e2e/Dockerfile
+          tags: ${{ env.PROMETHEUS_E2E_IMAGE }}
+          load: true
+          cache-from: type=gha,scope=e2e-image
+          cache-to: type=gha,scope=e2e-image,mode=max
+
+      - name: Run end-to-end tests
+        run: mise run e2e

@@ -7,6 +7,7 @@ members = [
     "crates/vortex",
     "distributed/catalog",
     "distributed/cli",
+    "distributed/e2e",
     "distributed/ingester",
     "distributed/router",
     "monolith",

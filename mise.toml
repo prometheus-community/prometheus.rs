@@ -33,6 +33,13 @@ run = "mbx test --locked --all-features"
 description = "Run workspace tests without default features"
 run = "mbx test --locked --no-default-features"
 
+# The end-to-end tests are `#[ignore]`d so that `test` runs without Docker. The first run builds
+# the `prometheus-distributed` image, which takes several minutes; extra arguments go to the test
+# binary, such as a test name to filter by.
+[tasks.e2e]
+description = "Run the end-to-end tests of distributed/e2e against Docker"
+run = "mbx test --locked -p prometheus-e2e --test '*' -- --ignored"
+
 # The lint tasks end in `-- -D warnings`, and mise appends a task's extra
 # arguments to the end of its `run` string, which would hand them to
 # clippy-driver instead of to cargo. Declaring them in `usage` puts them in

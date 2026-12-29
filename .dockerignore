@@ -1,0 +1,4 @@
+# Docker build context for distributed/e2e/Dockerfile: the workspace without build output.
+.git
+target
+**/target
