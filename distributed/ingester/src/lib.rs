@@ -30,17 +30,20 @@
 //!
 //! [#23]: https://github.com/prometheus-community/prometheus.rs/issues/23
 
+mod admission;
 mod config;
 mod cut;
 mod error;
+pub mod http;
 mod ingester;
 mod parts;
 mod tenant;
 
 pub use config::{
-    BUILD_BYTES_PER_SAMPLE, DECODER_RETAINED_BYTES, DEFAULT_MAX_CONCURRENT_CUTS,
-    DEFAULT_MAX_LOCAL_BYTES, DEFAULT_MAX_TENANTS, DEFAULT_MEMORY_BYTES, DEFAULT_PART_INTERVAL,
-    DEFAULT_TENANT_ID, IngesterConfig, MAX_TENANT_SERIES_BYTES,
+    BUILD_BYTES_PER_SAMPLE, DECODER_RETAINED_BYTES, DEFAULT_BODY_TIMEOUT,
+    DEFAULT_MAX_CONCURRENT_CUTS, DEFAULT_MAX_LOCAL_BYTES, DEFAULT_MAX_TENANTS,
+    DEFAULT_MEMORY_BYTES, DEFAULT_PART_INTERVAL, DEFAULT_QUEUE_TIMEOUT, DEFAULT_TENANT_ID,
+    IngesterConfig, MAX_TENANT_SERIES_BYTES,
 };
 pub use cut::run_ingester_cut;
 pub use error::{Error, Result};

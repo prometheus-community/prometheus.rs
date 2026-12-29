@@ -64,23 +64,32 @@ pub struct IngesterConfig {
     /// Memory of write requests that are being read and decoded, together. Includes the pooled
     /// decoders, [`DECODER_RETAINED_BYTES`] each for [`max_concurrent_decodes`] of them.
     ///
-    /// A request reserves its compressed size before its body is read, and the memory decoding it
-    /// is expected to use before it is decoded, estimated from the decompressed size its header
+    /// A request reserves its compressed size as its body arrives, and the memory decoding it is
+    /// expected to use before it is decoded, estimated from the decompressed size its header
     /// declares. The decoder rejects requests whose decompressed bytes or expanded labels would
     /// exceed what was reserved; such a request is decoded again with four times as much reserved,
     /// up to [`Rw2Config::max_decoded_bytes`], [`Rw2Config::max_expanded_label_bytes`], and
-    /// [`max_tenant_request_bytes`](Self::max_tenant_request_bytes).
+    /// [`max_tenant_request_bytes`](Self::max_tenant_request_bytes), and at most eight times in
+    /// all.
+    /// A request that cannot reserve its memory within [`queue_timeout`] returns 429.
     ///
     /// [`max_concurrent_decodes`]: Self::max_concurrent_decodes
+    /// [`queue_timeout`]: Self::queue_timeout
     pub max_request_bytes: usize,
     /// Part of [`max_request_bytes`](Self::max_request_bytes) that the requests of one tenant may
     /// hold together, so that a few slow or large requests of one tenant cannot block all others.
-    /// A request that needs more than this on its own returns 413.
+    /// A request that needs more than this on its own returns 413: one whose body and declared
+    /// decompressed size, plus the least room for labels, do not fit.
     pub max_tenant_request_bytes: usize,
     /// Most requests that are decoded and committed at the same time. Decoding is CPU-bound, so
     /// more requests than cores do not add throughput. Requests take a slot only after their body
     /// is read.
     pub max_concurrent_decodes: usize,
+    /// Longest time to read a request body. A request that takes longer returns 503, so that slow
+    /// clients cannot hold request memory for long. Senders such as Prometheus give up after 30s.
+    pub body_timeout: Duration,
+    /// Longest time a request waits for request memory or a decode slot before it returns 429.
+    pub queue_timeout: Duration,
     /// Worker threads of the runtime that builds, compresses, and writes parts.
     ///
     /// Cuts run on a runtime of their own, so that compressing a large table never occupies the
@@ -101,6 +110,10 @@ pub const DEFAULT_MAX_LOCAL_BYTES: u64 = 10 << 30;
 pub const DEFAULT_TENANT_ID: &str = "anonymous";
 /// Default memory of the ingester, see [`IngesterConfig::set_memory_bytes`], 1 GiB.
 pub const DEFAULT_MEMORY_BYTES: usize = 1 << 30;
+/// Default [`IngesterConfig::body_timeout`], matching the default `remote_timeout` of Prometheus.
+pub const DEFAULT_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default [`IngesterConfig::queue_timeout`].
+pub const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Most [`Limits::max_series_bytes`] of one tenant, 1 GiB.
 ///
 /// A table is cut into one batch, which holds at most 2 GiB of labels that are not shredded. The
@@ -115,10 +128,8 @@ pub const DEFAULT_MAX_TENANTS: usize = 1_000;
 /// Default [`Limits::max_table_samples`].
 const DEFAULT_TABLE_SAMPLES: usize = 4 << 20;
 /// Memory one pooled decoder keeps between requests, which
-/// [`IngesterConfig::max_request_bytes`] includes. Decoders trim their scratch buffers after each
-/// request to about 1 MiB of decompressed bytes, a zstd window of at most 1 MiB, and a few hundred
-/// KiB of symbols, series spans, and samples.
-pub const DECODER_RETAINED_BYTES: usize = 4 << 20;
+/// [`IngesterConfig::max_request_bytes`] includes.
+pub const DECODER_RETAINED_BYTES: usize = crate::admission::DECODER_RETAINED_BYTES;
 /// Memory kept for building one part per sample of its table: 16 bytes of timestamp and value in
 /// the built batch, and as much again for sorting and for vortex's compression buffers. Up to
 /// [`IngesterConfig::max_concurrent_cuts`] parts are written at a time.
@@ -152,6 +163,8 @@ impl IngesterConfig {
             max_request_bytes: 0,
             max_tenant_request_bytes: 0,
             max_concurrent_decodes: 0,
+            body_timeout: DEFAULT_BODY_TIMEOUT,
+            queue_timeout: DEFAULT_QUEUE_TIMEOUT,
             cut_threads: default_cut_threads(),
             max_concurrent_cuts: DEFAULT_MAX_CONCURRENT_CUTS,
         };
@@ -297,6 +310,11 @@ impl IngesterConfig {
             return Err(Error::InvalidConfig(
                 "max_tenant_request_bytes must be greater than zero and at most max_request_bytes"
                     .to_owned(),
+            ));
+        }
+        if self.body_timeout.is_zero() || self.queue_timeout.is_zero() {
+            return Err(Error::InvalidConfig(
+                "body_timeout and queue_timeout must be greater than zero".to_owned(),
             ));
         }
         if self.cut_threads == 0 {
@@ -447,6 +465,8 @@ mod tests {
         let mut decoders_over_requests = IngesterConfig::new("data");
         decoders_over_requests.max_request_bytes = DECODER_RETAINED_BYTES;
         decoders_over_requests.max_tenant_request_bytes = 1;
+        let mut zero_timeout = IngesterConfig::new("data");
+        zero_timeout.body_timeout = Duration::ZERO;
         let mut zero_cut_threads = IngesterConfig::new("data");
         zero_cut_threads.cut_threads = 0;
         let mut bad_tenant = IngesterConfig::new("data");
@@ -496,6 +516,7 @@ mod tests {
                 "max_tenant_request_bytes must be greater than zero",
             ),
             (decoders_over_requests, "pooled decoders keep"),
+            (zero_timeout, "body_timeout and queue_timeout"),
             (zero_cut_threads, "cut_threads must be greater than zero"),
             (bad_tenant, "default_tenant_id: invalid tenant ID"),
             (tenant_over_total, "of one tenant may use"),

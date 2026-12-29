@@ -192,6 +192,42 @@ pub fn decoded_len_hint(encoding: Compression, compressed: &[u8]) -> Option<usiz
     }
 }
 
+/// Sizes the header of the first data frame of a zstd body declares, skipping skippable frames.
+///
+/// A declared content size lets a caller reserve enough for decompressing the frame at once. The
+/// window does not add to it: the limit on decompressed bytes counts the bytes a frame has
+/// produced, whatever its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ZstdFrameSizes {
+    /// Window of the frame, which for a single-segment frame is its content size.
+    pub window_bytes: usize,
+    /// Content size of the frame, if its header declares one. Later frames of a body of several
+    /// add to it.
+    pub content_bytes: Option<usize>,
+}
+
+/// Returns the sizes the first data frame of a zstd body declares, or `None` for a malformed
+/// header, which decoding rejects.
+#[must_use]
+pub fn zstd_frame_sizes(compressed: &[u8]) -> Option<ZstdFrameSizes> {
+    let mut cursor = compressed;
+    loop {
+        match peek_zstd_frame_header(cursor).ok()? {
+            ZstdFrameStart::Skippable { total_len } => cursor = cursor.get(total_len..)?,
+            ZstdFrameStart::Data {
+                window_size, fcs, ..
+            } => {
+                let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+                return Some(ZstdFrameSizes {
+                    window_bytes: size(window_size),
+                    content_bytes: fcs.map(size),
+                });
+            }
+        }
+    }
+}
+
 /// Parsed Zstandard frame header fields (RFC 8878 §3.1.1.1) used to enforce limits before
 /// `ruzstd::FrameDecoder::init()` allocates or reserves a RingBuffer.
 #[derive(Clone, Copy, Debug)]
@@ -973,6 +1009,41 @@ mod tests {
     }
 
     #[test]
+    fn zstd_frame_sizes_come_from_the_first_data_frame() {
+        let window_only = [
+            0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
+            0x00, // FHD: Single_Segment=0, no FCS
+            0x68, // Window_Descriptor: 8 MiB
+        ];
+        let mut with_skip = vec![
+            0x50, 0x2a, 0x4d, 0x18, // Skippable magic 0x184D2A50
+            0x01, 0x00, 0x00, 0x00, // Skippable frame length = 1
+            0x00, // Skippable payload
+        ];
+        with_skip.extend_from_slice(&window_only);
+        for body in [&window_only[..], &with_skip] {
+            assert_eq!(
+                zstd_frame_sizes(body),
+                Some(ZstdFrameSizes {
+                    window_bytes: 8 << 20,
+                    content_bytes: None,
+                })
+            );
+        }
+        let payload = vec![7u8; 10_000];
+        let encoded = ruzstd::encoding::compress_to_vec(
+            payload.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        let sizes = zstd_frame_sizes(&encoded).unwrap();
+        if let Some(content) = sizes.content_bytes {
+            assert_eq!(content, payload.len());
+        }
+        assert_eq!(zstd_frame_sizes(&[0x28, 0xb5]), None);
+        assert_eq!(zstd_frame_sizes(b"not zstd"), None);
+    }
+
+    #[test]
     fn zstd_preparses_header_rejects_dict_and_releases_oversized_window() {
         let mut dec = Decompressor::new();
 
@@ -1005,6 +1076,19 @@ mod tests {
             0x29, 0x00, 0x00, // Last raw block of length 5: (5 << 3) | 1
         ];
         big_win_frame.extend_from_slice(b"hello");
+        // The window does not count against the limit on decompressed bytes.
+        assert_eq!(
+            Decompressor::new()
+                .decompress(
+                    Compression::Zstd,
+                    &big_win_frame,
+                    DEFAULT_MAX_BODY_BYTES,
+                    5,
+                    DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+                )
+                .unwrap(),
+            b"hello"
+        );
         assert_eq!(
             dec.decompress(
                 Compression::Zstd,

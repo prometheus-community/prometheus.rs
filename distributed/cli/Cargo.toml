@@ -22,8 +22,13 @@ router = [
     "dep:tokio",
     "dep:tonic",
 ]
-# PLACEHOLDER(#23): depend on optional `prometheus-ingester` once `distributed/ingester` lands.
-ingester = []
+# Enables the `ingest` subcommand backed by `prometheus-ingester`.
+ingester = [
+    "dep:axum",
+    "dep:prometheus-ingester",
+    "dep:prometheus-vortex",
+    "dep:tokio",
+]
 # PLACEHOLDER(#24): depend on optional `prometheus-querier` once `distributed/querier` lands.
 querier = []
 # PLACEHOLDER(#25): depend on optional `prometheus-compactor` once `distributed/compactor` lands.
@@ -34,8 +39,10 @@ arrow-flight = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 prometheus-ingest = { workspace = true, features = ["flight"], optional = true }
+prometheus-ingester = { workspace = true, optional = true }
 prometheus-router = { workspace = true, optional = true }
 prometheus-schema = { workspace = true, optional = true }
+prometheus-vortex = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
 tonic = { workspace = true, optional = true }
 

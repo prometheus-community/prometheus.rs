@@ -21,6 +21,8 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+#[cfg(feature = "ingester")]
+mod ingest;
 #[cfg(feature = "router")]
 mod route;
 
@@ -43,13 +45,12 @@ const COMMANDS: &[Command] = &[
         summary: "Stateless Rendezvous (HRW) sharding router for multi-ingester ingest",
         placeholder_issue: None,
     },
-    // PLACEHOLDER(#23): wire `prometheus-ingester` once `distributed/ingester` lands.
     Command {
         name: "ingest",
         feature: "ingester",
         enabled: cfg!(feature = "ingester"),
-        summary: "Write-only columnar ingester (not implemented yet, see #23)",
-        placeholder_issue: Some(23),
+        summary: "WAL-less ingester that cuts Remote Write 2.0 samples into local .vortex parts",
+        placeholder_issue: None,
     },
     // PLACEHOLDER(#24): wire `prometheus-querier` once `distributed/querier` lands.
     Command {
@@ -144,6 +145,11 @@ fn dispatch(
         return run_placeholder(cmd, issue, args, stdout, stderr);
     }
 
+    #[cfg(feature = "ingester")]
+    if cmd.name == "ingest" {
+        return ingest::run_cli(args, stdout, stderr);
+    }
+
     #[cfg(feature = "router")]
     if cmd.name == "route" {
         return route::run_cli(args, stdout, stderr);
@@ -230,7 +236,6 @@ mod tests {
     #[test]
     fn handles_placeholder_commands() {
         for (name, feature, enabled, issue) in [
-            ("ingest", "ingester", cfg!(feature = "ingester"), 23),
             ("query", "querier", cfg!(feature = "querier"), 24),
             ("compact", "compactor", cfg!(feature = "compactor"), 25),
         ] {
@@ -251,6 +256,34 @@ mod tests {
                     "{name}: {err}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn handles_ingest_command() {
+        if cfg!(feature = "ingester") {
+            let (code, out, err) = run(&["ingest", "--help"]);
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(err.is_empty(), "got: {err}");
+            assert!(out.contains("prometheus-distributed ingest"), "got: {out}");
+            assert!(out.contains("--storage.path"), "got: {out}");
+
+            let (code, out, err) = run(&["ingest", "--nope"]);
+            assert_eq!(code, ExitCode::from(2));
+            assert!(out.is_empty(), "got: {out}");
+            assert!(err.contains("--nope"), "got: {err}");
+            assert!(err.contains("prometheus-distributed ingest"), "got: {err}");
+
+            // Flags that parse but make an invalid config fail the same way.
+            let (code, out, err) = run(&["ingest", "--ingester.replica-label=job"]);
+            assert_eq!(code, ExitCode::from(2));
+            assert!(out.is_empty(), "got: {out}");
+            assert!(err.contains("--ingester.replica-label"), "got: {err}");
+        } else {
+            let (code, out, err) = run(&["ingest"]);
+            assert_eq!(code, ExitCode::from(2));
+            assert!(out.is_empty());
+            assert!(err.contains("--features ingester"), "got: {err}");
         }
     }
 
