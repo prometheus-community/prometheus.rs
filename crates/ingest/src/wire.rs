@@ -22,7 +22,7 @@
 //! directly into reusable scratch buffers so steady-state decoding avoids per-symbol `String` and
 //! per-series `Vec` allocations without requiring `prost` or build-time protobuf codegen.
 
-use prometheus_schema::Sample;
+use prometheus_schema::{COL_NAME, Sample};
 
 use crate::error::IngestError;
 
@@ -264,6 +264,67 @@ pub(crate) fn scan_request(
     Ok(())
 }
 
+/// Maximum bytes of a label name quoted in an error, because label names have no length limit.
+const MAX_QUOTED_LABEL_NAME_BYTES: usize = 256;
+
+/// Why a single `TimeSeries` of a well-formed request is invalid.
+///
+/// Stays unformatted, because a request can hold millions of invalid series and only a few of them
+/// are reported.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SeriesError {
+    NoSamples,
+    OddLabelRefs { len: usize },
+    LabelRefOutOfBounds { name_ref: u32, value_ref: u32 },
+    EmptyLabelName,
+    DuplicateLabelName { name_ref: u32 },
+    EmptyMetricName,
+    MissingMetricName,
+    HelpRefOutOfBounds { help_ref: u32 },
+    UnitRefOutOfBounds { unit_ref: u32 },
+    ExemplarOddLabelRefs { exemplar: u64, len: usize },
+    ExemplarRefOutOfBounds { exemplar: u64, sym: u32 },
+}
+
+impl SeriesError {
+    /// Formats this error of `timeseries[ts_idx]` for the client.
+    pub(crate) fn describe(self, ts_idx: usize, symbols: &SymbolArena) -> String {
+        let sym_len = symbols.len();
+        let detail = match self {
+            Self::NoSamples => "must contain at least one sample or histogram".to_owned(),
+            Self::OddLabelRefs { len } => format!("has odd labels_refs length {len}"),
+            Self::LabelRefOutOfBounds {
+                name_ref,
+                value_ref,
+            } => format!(
+                "label symbol ref ({name_ref}, {value_ref}) out of bounds (symbols len {sym_len})"
+            ),
+            Self::EmptyLabelName => "contains an empty label name".to_owned(),
+            Self::DuplicateLabelName { name_ref } => {
+                let name = symbols.get(name_ref as usize);
+                let quoted = &name[..name.floor_char_boundary(MAX_QUOTED_LABEL_NAME_BYTES)];
+                let more = if quoted.len() < name.len() { "..." } else { "" };
+                format!("contains duplicate label name {quoted:?}{more}")
+            }
+            Self::EmptyMetricName => format!("has empty {COL_NAME} value"),
+            Self::MissingMetricName => format!("is missing required {COL_NAME} label"),
+            Self::HelpRefOutOfBounds { help_ref } => {
+                format!("metadata help_ref {help_ref} out of bounds (symbols len {sym_len})")
+            }
+            Self::UnitRefOutOfBounds { unit_ref } => {
+                format!("metadata unit_ref {unit_ref} out of bounds (symbols len {sym_len})")
+            }
+            Self::ExemplarOddLabelRefs { exemplar, len } => {
+                format!("exemplar[{exemplar}] has odd labels_refs length {len}")
+            }
+            Self::ExemplarRefOutOfBounds { exemplar, sym } => format!(
+                "exemplar[{exemplar}] symbol ref {sym} out of bounds (symbols len {sym_len})"
+            ),
+        };
+        format!("timeseries[{ts_idx}] {detail}")
+    }
+}
+
 /// Non-sample accounting and validation state produced while parsing one wire `TimeSeries`.
 pub(crate) struct ParsedTimeSeries {
     pub(crate) histograms: u64,
@@ -271,13 +332,12 @@ pub(crate) struct ParsedTimeSeries {
     /// Present when at least one `Metadata` submessage appeared; holds `(help_ref, unit_ref)`.
     pub(crate) metadata: Option<(u32, u32)>,
     /// First semantic exemplar validation error encountered (checked after label validation).
-    pub(crate) exemplar_err: Option<IngestError>,
+    pub(crate) exemplar_err: Option<SeriesError>,
 }
 
 /// Parses a single `io.prometheus.write.v2.TimeSeries` wire frame directly into reusable
 /// `label_refs` and `samples` scratch buffers.
 pub(crate) fn parse_timeseries(
-    ts_idx: usize,
     mut buf: &[u8],
     sym_len: usize,
     label_refs: &mut Vec<u32>,
@@ -289,7 +349,7 @@ pub(crate) fn parse_timeseries(
     let mut histograms = 0u64;
     let mut exemplars = 0u64;
     let mut metadata: Option<(u32, u32)> = None;
-    let mut exemplar_err: Option<IngestError> = None;
+    let mut exemplar_err: Option<SeriesError> = None;
 
     while !buf.is_empty() {
         let (tag, wire_type) = decode_key(&mut buf)?;
@@ -320,7 +380,7 @@ pub(crate) fn parse_timeseries(
             4 => {
                 check_wire_type(WIRE_LEN, wire_type)?;
                 let ex_bytes = read_len_delimited(&mut buf)?;
-                let err = validate_exemplar(ts_idx, exemplars as usize, ex_bytes, sym_len)?;
+                let err = validate_exemplar(exemplars, ex_bytes, sym_len)?;
                 if exemplar_err.is_none() {
                     exemplar_err = err;
                 }
@@ -399,14 +459,13 @@ fn parse_metadata_into(
 // encoding lands.
 /// Validates wire encoding and symbol-table bounds for an `Exemplar` without allocating.
 ///
-/// Returns `Err(ProtoDecode)` for malformed wire bytes, `Ok(Some(InvalidRequest))` for invalid
+/// Returns `Err(ProtoDecode)` for malformed wire bytes, `Ok(Some(_))` for invalid
 /// `labels_refs` length or out-of-bounds symbol indices, and `Ok(None)` when valid.
 fn validate_exemplar(
-    ts_idx: usize,
-    ex_idx: usize,
+    exemplar: u64,
     mut buf: &[u8],
     sym_len: usize,
-) -> Result<Option<IngestError>, IngestError> {
+) -> Result<Option<SeriesError>, IngestError> {
     let mut ref_count = 0usize;
     let mut first_oob: Option<u32> = None;
 
@@ -450,14 +509,13 @@ fn validate_exemplar(
     }
 
     if !ref_count.is_multiple_of(2) {
-        return Ok(Some(IngestError::InvalidRequest(format!(
-            "timeseries[{ts_idx}] exemplar[{ex_idx}] has odd labels_refs length {ref_count}"
-        ))));
+        return Ok(Some(SeriesError::ExemplarOddLabelRefs {
+            exemplar,
+            len: ref_count,
+        }));
     }
-    if let Some(bad_sym) = first_oob {
-        return Ok(Some(IngestError::InvalidRequest(format!(
-            "timeseries[{ts_idx}] exemplar[{ex_idx}] symbol ref {bad_sym} out of bounds (symbols len {sym_len})"
-        ))));
+    if let Some(sym) = first_oob {
+        return Ok(Some(SeriesError::ExemplarRefOutOfBounds { exemplar, sym }));
     }
     Ok(None)
 }
@@ -762,7 +820,7 @@ mod tests {
         let mut label_refs = Vec::new();
         let mut samples = Vec::new();
         assert!(matches!(
-            parse_timeseries(0, &bad_labels_wt, 4, &mut label_refs, &mut samples),
+            parse_timeseries(&bad_labels_wt, 4, &mut label_refs, &mut samples),
             Err(IngestError::ProtoDecode(_))
         ));
     }
