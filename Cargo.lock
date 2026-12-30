@@ -3199,6 +3199,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "prometheus-ingester"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "benchfmt",
+ "parquet-variant",
+ "parquet-variant-compute",
+ "prometheus-ingest",
+ "prometheus-schema",
+ "prometheus-storage",
+ "prometheus-vortex",
+ "serde",
+ "serde_json",
+ "snap",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "prometheus-monolith"
 version = "0.1.0"
 dependencies = [
