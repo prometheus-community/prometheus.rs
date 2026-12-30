@@ -1434,150 +1434,27 @@ impl<'a> TimestampReader<'a> {
 /// by Prometheus `storage/remote/otlptranslator/prometheusremotewrite/helper.go`
 /// (`addSummaryDataPoints`).
 ///
-/// Rust's `Display` for finite `f64` emits the shortest non-exponential decimal, but breaks exact
-/// decimal midpoints away from zero (e.g. `0x3fe0001000000000` -> `"0.5000076293945313"`), whereas
-/// Go's `strconv.FormatFloat` breaks exact ties to even (`"0.5000076293945312"`). When the formatted
-/// mantissa ends in an odd digit and `|q|` is an exact decimal midpoint, this adjusts the last
-/// non-zero digit to the equidistant even neighbor so quantile series identities match Go.
+/// Rust's `Display` emits the shortest decimal but breaks exact midpoints away from zero (e.g.
+/// `0x3fe0001000000000` -> `"0.5000076293945313"`), whereas Go breaks them to even
+/// (`"0.5000076293945312"`). Formatting again with that number of decimals rounds to even. Values
+/// without a fractional part never have such a midpoint.
 fn write_go_quantile_f64(out: &mut String, q: f64) {
-    if q.is_nan() {
-        out.push_str("NaN");
-        return;
-    }
     if q.is_infinite() {
-        out.push_str(if q.is_sign_positive() { "+Inf" } else { "-Inf" });
+        out.push_str(if q > 0.0 { "+Inf" } else { "-Inf" });
         return;
     }
     let start = out.len();
     let _ = write!(out, "{q}");
-    if q == 0.0 {
-        return;
-    }
-
-    // Parse mantissa `d` (with no trailing zeros) and decimal scale `p` such that formatted value
-    // equals `d * 10^p`, along with the byte offset of the last non-zero digit.
-    let s = &out[start..];
-    let abs_s = s.strip_prefix('-').unwrap_or(s);
-    let sign_len = s.len() - abs_s.len();
-    let mut d: u128 = 0;
-    let mut digits_after_dot: i32 = 0;
-    let mut seen_dot = false;
-    let mut trailing_zeros: i32 = 0;
-    let mut last_nz_offset: usize = 0;
-    for (i, b) in abs_s.bytes().enumerate() {
-        if b == b'.' {
-            seen_dot = true;
-            continue;
-        }
-        let dig = u128::from(b - b'0');
-        if seen_dot {
-            digits_after_dot += 1;
-        }
-        if dig == 0 {
-            if d != 0 {
-                trailing_zeros += 1;
-            }
+    if let Some(dot) = out[start..].find('.') {
+        let prec = out.len() - start - dot - 1;
+        let end = out.len();
+        let _ = write!(out, "{q:.prec$}");
+        // Next to a power of two, the even neighbor can parse to a different float.
+        if out[end..] != out[start..end] && out[end..].parse() == Ok(q) {
+            out.drain(start..end);
         } else {
-            for _ in 0..trailing_zeros {
-                d = d.saturating_mul(10);
-            }
-            trailing_zeros = 0;
-            d = d.saturating_mul(10).saturating_add(dig);
-            last_nz_offset = i;
+            out.truncate(end);
         }
-    }
-    // Even mantissas already satisfy round-to-even.
-    if d == 0 || d.is_multiple_of(2) {
-        return;
-    }
-    let p = trailing_zeros - digits_after_dot;
-
-    // Decompose `|q| = m_odd * 2^e_odd`.
-    let bits = q.abs().to_bits();
-    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & ((1u64 << 52) - 1);
-    let (m, e) = if exp_bits == 0 {
-        (frac, -1074)
-    } else {
-        ((1u64 << 52) | frac, exp_bits - 1075)
-    };
-    let tz = m.trailing_zeros() as i32;
-    let m_odd = u128::from(m >> tz);
-    let e_odd = e + tz;
-
-    // Exact decimal midpoint: `2 * |q| = (2*d +/- 1) * 10^p`, which since both `m_odd` and
-    // `2*d +/- 1` are odd requires `e_odd + 1 == p` and exact factor-of-5 equality.
-    if e_odd + 1 != p {
-        return;
-    }
-    let delta: i8 = if p <= 0 {
-        let Some(pow5) = 5u128.checked_pow((-p) as u32) else {
-            return;
-        };
-        let Some(lhs) = m_odd.checked_mul(pow5) else {
-            return;
-        };
-        if lhs == 2 * d - 1 {
-            -1
-        } else if lhs == 2 * d + 1 {
-            1
-        } else {
-            return;
-        }
-    } else {
-        let Some(pow5) = 5u128.checked_pow(p as u32) else {
-            return;
-        };
-        if let Some(rhs) = (2 * d - 1).checked_mul(pow5)
-            && m_odd == rhs
-        {
-            -1
-        } else if let Some(rhs) = (2 * d + 1).checked_mul(pow5)
-            && m_odd == rhs
-        {
-            1
-        } else {
-            return;
-        }
-    };
-
-    // Adjust the last non-zero odd digit toward the equidistant even neighbor.
-    let mut bytes = s.as_bytes().to_vec();
-    let idx = sign_len + last_nz_offset;
-    if delta == -1 {
-        bytes[idx] -= 1;
-    } else {
-        let mut carry_pos = idx;
-        loop {
-            if bytes[carry_pos] == b'.' {
-                carry_pos -= 1;
-                continue;
-            }
-            if bytes[carry_pos] < b'9' {
-                bytes[carry_pos] += 1;
-                break;
-            }
-            bytes[carry_pos] = b'0';
-            if carry_pos == sign_len {
-                bytes.insert(sign_len, b'1');
-                break;
-            }
-            carry_pos -= 1;
-        }
-    }
-    if bytes.contains(&b'.') {
-        while bytes.last() == Some(&b'0') {
-            bytes.pop();
-        }
-        if bytes.last() == Some(&b'.') {
-            bytes.pop();
-        }
-    }
-    if let Ok(candidate) = std::str::from_utf8(&bytes)
-        && candidate.parse::<f64>().ok().map(f64::to_bits) == Some(q.to_bits())
-    {
-        out.truncate(start);
-        out.push_str(candidate);
     }
 }
 
@@ -6334,6 +6211,11 @@ mod tests {
         assert_eq!(
             fmt(f64::from_bits(0xbfe0_0010_0000_0000)),
             "-0.5000076293945312"
+        );
+        // `2^-24`: the even neighbor (`...062`) is a different float, so Go keeps the odd digit.
+        assert_eq!(
+            fmt(f64::from_bits(0x3e70_0000_0000_0000)),
+            "0.00000005960464477539063"
         );
     }
 }
