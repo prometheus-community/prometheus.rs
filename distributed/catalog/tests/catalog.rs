@@ -1853,6 +1853,106 @@ async fn write_limit_is_exact_for_commits_and_checkpoints() {
     }
 }
 
+#[tokio::test]
+async fn oversized_checkpoint_is_retried_once_per_interval() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let config = ObjectStoreCatalogConfig {
+        max_object_bytes: 4096,
+        ..fast_config(2)
+    };
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), config).unwrap();
+    let long_name = "m".repeat(1024);
+    for i in 1..=6 {
+        let file = descriptor(&format!("f{i}"), "t1", 0, 100, 200, &[&long_name]);
+        writer
+            .commit(CommitRequest::RegisterL0(vec![file]))
+            .await
+            .unwrap();
+    }
+
+    // Compactions 7 to 9 keep six long descriptors active, above the limit. Compaction 10 replaces
+    // them with a short one, which brings the snapshot below the limit again.
+    let steps: [(&[&str], &str, &str, u64); 5] = [
+        (&["f1"], "c7", &long_name, 1),
+        (&["f2"], "c8", &long_name, 1),
+        (&["f3"], "c9", &long_name, 2),
+        (&["f4", "f5", "f6", "c7", "c8", "c9"], "c10", "up", 2),
+        (&["c10"], "c11", "up", 2),
+    ];
+    for (version, (inputs, output, metric, failures)) in (7..).zip(steps) {
+        let commit = CompactionCommit {
+            expected_active_inputs: inputs.iter().map(|id| (*id).to_owned()).collect(),
+            new_outputs: vec![descriptor(output, "t1", 1, 100, 200, &[metric])],
+            retired_at_ms: 5_000,
+        };
+        let committed = writer.commit(CommitRequest::Compact(commit)).await.unwrap();
+        assert_eq!(committed, version);
+        assert_eq!(writer.checkpoint_failures(), failures, "version {version}");
+    }
+
+    // The next attempt, one interval after version 9, succeeds.
+    let checkpoints: Vec<String> = store
+        .list(Some(&ObjectPath::from("v1/catalog/checkpoints")))
+        .map(|m| m.unwrap().location.to_string())
+        .collect()
+        .await;
+    assert_eq!(
+        checkpoints,
+        ["v1/catalog/checkpoints/00000000000000000011.checkpoint.json"]
+    );
+}
+
+#[tokio::test]
+async fn oversized_checkpoint_retry_waits_from_the_serialized_version() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let config = ObjectStoreCatalogConfig {
+        max_object_bytes: 2048,
+        ..fast_config(3)
+    };
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let compactor =
+        ObjectStoreCatalogWriter::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, config.clone())
+            .unwrap();
+    let ingester = ObjectStoreCatalogWriter::new(inner, config).unwrap();
+    let long_name = "m".repeat(1024);
+    let register = |id: &str| {
+        let file = descriptor(id, "t1", 0, 100, 200, &[&long_name]);
+        ingester.commit(CommitRequest::RegisterL0(vec![file]))
+    };
+    let compact = |input: &str, output: &str| {
+        compactor.commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec![input.to_owned()],
+            new_outputs: vec![descriptor(output, "t1", 1, 100, 200, &[&long_name])],
+            retired_at_ms: 5_000,
+        }))
+    };
+
+    // Compaction 2 is below the interval. It only loads the snapshot of the compactor.
+    register("f1").await.unwrap();
+    assert_eq!(compact("f1", "c2").await.unwrap(), 2);
+    register("f3").await.unwrap();
+
+    // Commits 5 to 7 land between compaction 4 and its checkpoint, which then covers version 7.
+    let (gate, entered, release) = Gate::new();
+    faulty.faults.lock().unwrap().gate_get_prefix_once =
+        Some(("v1/catalog/_last_checkpoint".to_owned(), gate));
+    let (v4, ()) = tokio::join!(compact("f3", "c4"), async {
+        entered.notified().await;
+        for id in ["f5", "f6", "f7"] {
+            register(id).await.unwrap();
+        }
+        release.notify_one();
+    });
+    assert_eq!(v4.unwrap(), 4);
+    assert_eq!(compactor.checkpoint_failures(), 1);
+
+    // The next attempt is due at version 10, not at version 7.
+    for (input, output, failures) in [("c4", "c8", 1), ("c8", "c9", 1), ("c9", "c10", 2)] {
+        compact(input, output).await.unwrap();
+        assert_eq!(compactor.checkpoint_failures(), failures, "{output}");
+    }
+}
+
 #[test]
 fn zero_max_object_bytes_is_invalid() {
     assert!(matches!(
@@ -1864,14 +1964,15 @@ fn zero_max_object_bytes_is_invalid() {
 #[tokio::test]
 async fn automatic_checkpoint_failure_is_counted_without_failing_commit() {
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let store: Arc<dyn ObjectStore> = Arc::new(FaultStore::new(
-        inner,
+    let faulty = Arc::new(FaultStore::new(
+        Arc::clone(&inner),
         Faults {
             fail_put_prefix: Some("v1/catalog/checkpoints/".to_owned()),
             ..Faults::default()
         },
     ));
-    let writer = ObjectStoreCatalogWriter::new(store, fast_config(1)).unwrap();
+    let store = Arc::clone(&faulty) as Arc<dyn ObjectStore>;
+    let writer = ObjectStoreCatalogWriter::new(store, fast_config(2)).unwrap();
 
     assert_eq!(writer.checkpoint_failures(), 0);
     let v1 = writer
@@ -1898,6 +1999,21 @@ async fn automatic_checkpoint_failure_is_counted_without_failing_commit() {
         .unwrap();
     assert_eq!(v2, 2);
     assert_eq!(writer.checkpoint_failures(), 1);
+
+    // A store error is tried again on the next compaction, without waiting for another interval.
+    faulty.faults.lock().unwrap().fail_put_prefix = None;
+    let v3 = writer
+        .commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec!["l1".to_owned()],
+            new_outputs: vec![descriptor("l2", "t1", 2, 100, 200, &["up"])],
+            retired_at_ms: 6_000,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(v3, 3);
+    assert_eq!(writer.checkpoint_failures(), 1);
+    let cp = ObjectPath::from("v1/catalog/checkpoints/00000000000000000003.checkpoint.json");
+    assert!(inner.head(&cp).await.is_ok());
 }
 
 #[tokio::test]

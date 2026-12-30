@@ -67,7 +67,9 @@ pub struct ObjectStoreCatalogConfig {
     /// Prefix under which commits (`commits/`) and checkpoints (`checkpoints/`) are stored.
     pub prefix: String,
     /// Write a compacted JSON checkpoint after [`CommitRequest::Compact`] whenever
-    /// `version - last_checkpoint >= checkpoint_interval`.
+    /// `version - last_checkpoint >= checkpoint_interval`. A checkpoint above
+    /// [`Self::max_object_bytes`] is tried again by the same writer after another
+    /// `checkpoint_interval` versions.
     /// Set to `0` to disable automatic checkpoints.
     ///
     /// [`CommitRequest::RegisterL0`] stays blind-append and never triggers automatic checkpoints;
@@ -642,6 +644,8 @@ pub struct ObjectStoreCatalogWriter {
     last_checkpoint_version: AtomicU64,
     /// Number of best-effort automatic checkpoints that failed after a commit succeeded.
     checkpoint_failures: AtomicU64,
+    /// Highest version at which this instance found the checkpoint above `max_object_bytes`.
+    checkpoint_too_large_at: AtomicU64,
 }
 
 impl ObjectStoreCatalogWriter {
@@ -662,6 +666,7 @@ impl ObjectStoreCatalogWriter {
             latest_known_version: AtomicU64::new(0),
             last_checkpoint_version: AtomicU64::new(0),
             checkpoint_failures: AtomicU64::new(0),
+            checkpoint_too_large_at: AtomicU64::new(0),
         })
     }
 
@@ -777,7 +782,12 @@ impl ObjectStoreCatalogWriter {
         }
         let payload = serde_json::to_vec(&*snap)?;
         let cp_path = self.log.checkpoint_path(version);
-        self.log.check_object_size(&cp_path, payload.len() as u64)?;
+        self.log
+            .check_object_size(&cp_path, payload.len() as u64)
+            .inspect_err(|_| {
+                self.checkpoint_too_large_at
+                    .fetch_max(version, Ordering::Relaxed);
+            })?;
         // Ignore AlreadyExists if another writer wrote the exact same immutable version checkpoint.
         match self
             .log
@@ -824,8 +834,14 @@ impl ObjectStoreCatalogWriter {
         if interval == 0 {
             return;
         }
-        let known_cp = self.last_checkpoint_version.load(Ordering::Relaxed);
-        if committed_version.saturating_sub(known_cp) < interval {
+        // Finding out that a checkpoint is above `max_object_bytes` costs a full serialization, so
+        // wait for another interval instead of trying on every commit. Do not give up for good:
+        // compaction can shrink the snapshot below the limit again.
+        let last_attempt = self
+            .last_checkpoint_version
+            .load(Ordering::Relaxed)
+            .max(self.checkpoint_too_large_at.load(Ordering::Relaxed));
+        if committed_version.saturating_sub(last_attempt) < interval {
             return;
         }
         // Re-check `_last_checkpoint` before writing so a recent checkpoint from another compactor
