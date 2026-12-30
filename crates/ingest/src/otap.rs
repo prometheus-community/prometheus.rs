@@ -4618,33 +4618,52 @@ mod tests {
     fn skips_non_cumulative_metrics_and_preserves_cumulative_metrics() {
         let mut norm = OtapNormalizer::default();
 
-        // Without `metric_type`, a batch of delta and unspecified metrics returns an empty PromBatch
-        // and counts skipped_delta_samples.
-        let delta_only_metrics = RecordBatch::try_new(
+        // Without `metric_type`, delta and unspecified metrics are dropped and cumulative ones are
+        // kept.
+        let no_type_metrics = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
                 Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
                 Field::new("name", DataType::Utf8, false),
                 Field::new("aggregation_temporality", DataType::Int32, true),
             ])),
             vec![
-                Arc::new(UInt16Array::from(vec![0u16, 1])),
-                Arc::new(StringArray::from(vec!["delta_sum", "unspecified_sum"])),
-                Arc::new(Int32Array::from(vec![1, 0])), // DELTA, UNSPECIFIED
+                Arc::new(UInt16Array::from(vec![0u16, 1, 2])),
+                Arc::new(StringArray::from(vec![
+                    "delta_sum",
+                    "unspecified_sum",
+                    "cumulative_sum",
+                ])),
+                Arc::new(Int32Array::from(vec![1, 0, 2])), // DELTA, UNSPECIFIED, CUMULATIVE
             ],
         )
         .unwrap();
-        let delta_only = OtapMetricBatch::default()
-            .with_table(OtapPayloadType::UnivariateMetrics, delta_only_metrics)
+        let no_type_dp = simple_dp(
+            &[0, 1, 2, 3],
+            &[0, 0, 1, 2],
+            &[1_000_000, 2_000_000, 3_000_000, 4_000_000],
+            &[1.0, 2.0, 3.0, 4.0],
+        );
+        let no_type = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, no_type_metrics.clone())
+            .with_table(OtapPayloadType::NumberDataPoints, no_type_dp.clone());
+        let (out, stats) = norm.normalize(&no_type).unwrap();
+        assert_eq!(out.batch.num_rows(), 1);
+        assert_eq!(stats.written_samples, 1);
+        assert_eq!(stats.series, 1);
+        assert_eq!(stats.skipped_delta_samples, 3);
+        assert_eq!(
+            out.batch.column(0).as_string_view().value(0),
+            "cumulative_sum"
+        );
+
+        // With only delta and unspecified metrics, the result is empty.
+        let all_dropped = OtapMetricBatch::default()
             .with_table(
-                OtapPayloadType::NumberDataPoints,
-                simple_dp(
-                    &[0, 1, 2],
-                    &[0, 0, 1],
-                    &[1_000_000, 2_000_000, 3_000_000],
-                    &[1.0, 2.0, 3.0],
-                ),
-            );
-        let (out, stats) = norm.normalize(&delta_only).unwrap();
+                OtapPayloadType::UnivariateMetrics,
+                no_type_metrics.slice(0, 2),
+            )
+            .with_table(OtapPayloadType::NumberDataPoints, no_type_dp.slice(0, 3));
+        let (out, stats) = norm.normalize(&all_dropped).unwrap();
         assert_eq!(out.batch.num_rows(), 0);
         assert_eq!(stats.written_samples, 0);
         assert_eq!(stats.series, 0);
