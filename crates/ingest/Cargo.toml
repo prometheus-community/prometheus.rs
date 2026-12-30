@@ -51,3 +51,7 @@ harness = false
 name = "ingest_api"
 harness = false
 required-features = ["flight"]
+
+[[bench]]
+name = "otap_summary"
+harness = false
