@@ -1135,6 +1135,21 @@ async fn otap_flight_honors_x_scope_orgid_metadata_and_rejects_invalid_values() 
         .into_inner();
     let decode_code = acks.message().await.unwrap_err().code();
 
+    // A batch that an ingester refuses counts once, with the code the client gets.
+    for sink in sinks {
+        sink.set_fail(Some(|| IngestError::Unavailable("restarting".to_owned())));
+    }
+    let frames = encode_otap_flight_data(&sample_otap_batch(&metrics)).unwrap();
+    let mut acks = client
+        .do_put(futures_util::stream::iter(frames))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        acks.message().await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+
     let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
     assert_eq!(decode_code, tonic::Code::InvalidArgument);
     assert_metrics(
@@ -1142,8 +1157,10 @@ async fn otap_flight_honors_x_scope_orgid_metadata_and_rejects_invalid_values() 
         &[
             "prometheus_router_otap_batches_total{code=\"OK\"} 2",
             "prometheus_router_otap_batches_total{code=\"InvalidArgument\"} 2",
-            "prometheus_router_otap_batch_duration_seconds_count 2",
-            "prometheus_router_received_samples_total{protocol=\"otap\"} 10",
+            "prometheus_router_otap_batches_total{code=\"Unavailable\"} 1",
+            "prometheus_router_otap_batches_total{code=\"Internal\"} 0",
+            "prometheus_router_otap_batch_duration_seconds_count 3",
+            "prometheus_router_received_samples_total{protocol=\"otap\"} 15",
             "prometheus_router_written_samples_total{protocol=\"otap\"} 10",
         ],
     );
@@ -1758,6 +1775,16 @@ async fn forwarder_preserves_partial_written_samples_when_later_split_chunk_fail
     let actually_written = ing0.total_samples();
     assert!(actually_written > 0 && actually_written < 20);
     assert_eq!(reported, actually_written);
+    // The samples acknowledged before the failure are counted as written.
+    assert_metrics(
+        &scrape(&app).await,
+        &[
+            &format!(
+                "prometheus_router_written_samples_total{{protocol=\"remote_write\"}} {reported}"
+            ),
+            "prometheus_router_remote_write_requests_total{code=\"429\"} 1",
+        ],
+    );
 
     // 2. Chunk 1 succeeds and is acked, then chunk 2 is rejected with PayloadTooLarge (smaller
     //    limit that cannot fit a single 8 KiB series) -> 413 must still report chunk 1's samples.

@@ -33,11 +33,20 @@ pub trait PeerDiscovery: Send + Sync {
 
 /// Number of lookups done by a [`PeerDiscovery`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DiscoveryLookups {
     /// All lookups, including the failed ones.
     pub total: u64,
     /// Lookups that failed and left the peers unchanged.
     pub failures: u64,
+}
+
+impl DiscoveryLookups {
+    /// Creates [`DiscoveryLookups`] from the number of all lookups and of those that failed.
+    #[must_use]
+    pub fn new(total: u64, failures: u64) -> Self {
+        Self { total, failures }
+    }
 }
 
 /// Mutable static peer list backed by a [`RwLock`], supporting live updates for reloads and tests.

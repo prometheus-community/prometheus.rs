@@ -35,8 +35,8 @@ use prometheus_client::registry::Registry;
 
 use crate::{Peer, PeerDiscovery};
 
-/// Upper bounds of the duration histograms, in seconds. The last one covers the default timeout for
-/// reading a request body.
+/// Upper bounds of the duration histograms, in seconds. The last one is the default timeout for
+/// reading a request body, so requests that hit it (408) land in `+Inf`.
 const BUCKETS: [f64; 12] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
 ];
@@ -428,13 +428,13 @@ impl Collector for Ingesters {
         if let Some(lookups) = self.discovery.lookups() {
             ConstCounter::new(lookups.total).encode(encoder.encode_descriptor(
                 "discovery_lookups",
-                "DNS lookups of the ingesters.",
+                "Discovery lookups of the ingesters.",
                 None,
                 MetricType::Counter,
             )?)?;
             ConstCounter::new(lookups.failures).encode(encoder.encode_descriptor(
                 "discovery_lookup_failures",
-                "Failed DNS lookups of the ingesters.",
+                "Failed discovery lookups of the ingesters.",
                 None,
                 MetricType::Counter,
             )?)?;
@@ -587,6 +587,31 @@ mod tests {
         ] {
             assert!(text.contains(line), "missing {line} in\n{text}");
         }
+    }
+
+    #[test]
+    fn discovery_lookups_are_exposed_only_when_discovery_counts_them() {
+        struct Counting;
+
+        impl PeerDiscovery for Counting {
+            fn peers(&self) -> Vec<Peer> {
+                vec![Peer::new("a", "http://a:1")]
+            }
+
+            fn lookups(&self) -> Option<crate::DiscoveryLookups> {
+                Some(crate::DiscoveryLookups::new(3, 1))
+            }
+        }
+
+        let text = Metrics::new(Arc::new(Counting)).render();
+        for line in [
+            "prometheus_router_discovery_lookups_total 3\n",
+            "prometheus_router_discovery_lookup_failures_total 1\n",
+        ] {
+            assert!(text.contains(line), "missing {line} in\n{text}");
+        }
+        let text = Metrics::new(Arc::new(StaticDiscovery::default())).render();
+        assert!(!text.contains("discovery_lookup"), "{text}");
     }
 
     #[test]
