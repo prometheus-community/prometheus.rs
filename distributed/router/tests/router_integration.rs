@@ -976,6 +976,52 @@ async fn metrics_cover_remote_write_requests_and_ingesters() {
 }
 
 #[tokio::test]
+async fn client_that_goes_away_in_the_middle_of_the_body_counts_as_canceled() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let router = Arc::new(Router::new(Arc::new(StaticDiscovery::default())));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, served).await });
+
+    // Sends `request`, closes the sending side, and waits until the router closes the connection.
+    let send = |request: String| async move {
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(request.as_bytes()).await.unwrap();
+        conn.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut resp))
+            .await
+            .expect("timed out waiting for the router to close the connection")
+            .unwrap();
+    };
+    let head = format!(
+        "POST /api/v1/write HTTP/1.1\r\nHost: router\r\nContent-Type: {RW2_CONTENT_TYPE}\r\n"
+    );
+
+    // Less than the announced length, then the end of the connection.
+    let partial = "x".repeat(100);
+    send(format!("{head}Content-Length: 5000\r\n\r\n{partial}")).await;
+    // A chunk size that is not a number is the fault of the client.
+    send(format!(
+        "{head}Transfer-Encoding: chunked\r\n\r\nnot-a-size\r\n"
+    ))
+    .await;
+
+    assert_metrics(
+        &scrape(&app).await,
+        &[
+            "prometheus_router_remote_write_requests_total{code=\"canceled\"} 1",
+            "prometheus_router_remote_write_requests_total{code=\"400\"} 1",
+            "prometheus_router_remote_write_request_duration_seconds_count 2",
+        ],
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn rw2_rejects_non_ascii_tenant_header_without_falling_back_to_default() {
     let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
     let router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![p0]))));

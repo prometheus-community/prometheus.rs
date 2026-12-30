@@ -148,7 +148,7 @@ impl Metrics {
 
         registry.register(
             "remote_write_requests",
-            "Remote Write requests by HTTP status code, or \"canceled\" if the client went away",
+            "Remote Write requests by HTTP status code, or \"canceled\" if the client went away. A body cut over HTTP/2 counts as 400",
             remote_write.requests.clone(),
         );
         registry.register(

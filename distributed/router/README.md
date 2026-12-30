@@ -30,7 +30,7 @@ Sharding follows Prometheus `queue_config.shard_by_labels` ([prometheus/promethe
 | `prometheus_router_discovery_lookups_total` | | DNS lookups. Only with `--ingester.dns-name`. |
 | `prometheus_router_discovery_lookup_failures_total` | | Failed DNS lookups. Only with `--ingester.dns-name`. |
 
-`code` and `result` are `canceled` when the client went away before the router was done. The series of an ingester go away when discovery no longer returns it.
+`code` and `result` are `canceled` when the client went away before the router was done. One exception: a Remote Write body that is cut over HTTP/2 counts as `400`. The series of an ingester go away when discovery no longer returns it.
 
 ## Peer discovery
 

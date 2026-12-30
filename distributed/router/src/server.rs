@@ -13,7 +13,9 @@
 
 //! HTTP (RW 2.0 + health) and OTAP Arrow Flight ingress wiring for `prom-router`.
 
+use std::error::Error;
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,12 +26,12 @@ use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
-use axum::Router as AxumRouter;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router as AxumRouter};
 use futures_util::{Stream, StreamExt};
 use prometheus_ingest::{
     DEFAULT_TENANT_ID, IngestError, IngestStats, OtapBatchSink, OtapConfig, OtapFlightService,
@@ -128,6 +130,11 @@ async fn ready_handler(State(state): State<Arc<HttpState>>) -> Response {
     (StatusCode::OK, "ready\n").into_response()
 }
 
+/// Response extension that marks a client that went away while the body was read. The status is only
+/// seen by a client that closed nothing but its sending side.
+#[derive(Clone, Copy, Debug)]
+struct ClientGone;
+
 async fn rw2_write_handler(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
@@ -136,7 +143,10 @@ async fn rw2_write_handler(
     let metrics = &state.router.metrics().remote_write;
     let in_flight = metrics.start();
     let resp = handle_rw2_write(&state, &headers, body).await;
-    if resp.status() == StatusCode::NO_CONTENT {
+    if resp.extensions().get::<ClientGone>().is_some() {
+        // Dropping it counts the request as canceled.
+        drop(in_flight);
+    } else if resp.status() == StatusCode::NO_CONTENT {
         in_flight.finish_ok();
     } else {
         in_flight.finish_code(metrics::http_code(resp.status()));
@@ -168,7 +178,7 @@ async fn handle_rw2_write(state: &HttpState, headers: &HeaderMap, body: Body) ->
     let max_bytes = state.rw2_config.max_compressed_bytes();
     let raw_body = match read_bounded_body(body, max_bytes, state.body_read_timeout).await {
         Ok(bytes) => bytes,
-        Err((status, msg)) => return (status, msg).into_response(),
+        Err(err) => return err.into_response(),
     };
 
     // TODO(bwplotka): #102 Reuse `Rw2Decoder` scratch buffers via a thread-local or bounded pool
@@ -227,15 +237,41 @@ async fn handle_rw2_write(state: &HttpState, headers: &HeaderMap, body: Body) ->
     }
 }
 
+/// Response to a request whose body could not be read.
+type BodyError = (StatusCode, Option<Extension<ClientGone>>, String);
+
+/// Returns whether reading a body failed because the connection ended, and not because the client
+/// sent something invalid, such as a malformed chunk.
+///
+/// This works for HTTP/1 only: the errors of HTTP/2 do not expose their cause.
+fn is_client_gone(err: &axum::Error) -> bool {
+    let mut cause = err.source();
+    while let Some(err) = cause {
+        if let Some(err) = err.downcast_ref::<io::Error>() {
+            return matches!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::TimedOut
+            );
+        }
+        cause = err.source();
+    }
+    false
+}
+
 async fn read_bounded_body(
     body: Body,
     max_bytes: usize,
     timeout: Duration,
-) -> Result<Bytes, (StatusCode, String)> {
+) -> Result<Bytes, BodyError> {
     // Reject bodies whose known lower bound already exceeds the limit before reading frames.
     if body.size_hint().lower() > max_bytes as u64 {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
+            None,
             format!("request body exceeds maximum compressed size of {max_bytes} bytes"),
         ));
     }
@@ -247,6 +283,7 @@ async fn read_bounded_body(
             let chunk = chunk.map_err(|err| {
                 (
                     StatusCode::BAD_REQUEST,
+                    is_client_gone(&err).then_some(Extension(ClientGone)),
                     format!("failed reading request body: {err}"),
                 )
             })?;
@@ -257,6 +294,7 @@ async fn read_bounded_body(
             if current_len.saturating_add(chunk.len()) > max_bytes {
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
+                    None,
                     format!("request body exceeds maximum compressed size of {max_bytes} bytes"),
                 ));
             }
@@ -276,6 +314,7 @@ async fn read_bounded_body(
     .map_err(|_| {
         (
             StatusCode::REQUEST_TIMEOUT,
+            None,
             format!("timed out reading request body after {timeout:?}"),
         )
     })?
@@ -642,16 +681,18 @@ mod tests {
         );
 
         // Fixed-length and streamed oversized bodies return 413 Payload Too Large.
-        let (status, _) = read_bounded_body(Body::from("too big"), 4, DEFAULT_BODY_READ_TIMEOUT)
-            .await
-            .unwrap_err();
+        let (status, gone, _) =
+            read_bounded_body(Body::from("too big"), 4, DEFAULT_BODY_READ_TIMEOUT)
+                .await
+                .unwrap_err();
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(gone.is_none());
 
         let oversized_stream = futures_util::stream::iter(vec![
             Ok::<Bytes, std::io::Error>(Bytes::from_static(b"abc")),
             Ok(Bytes::from_static(b"de")),
         ]);
-        let (status, _) = read_bounded_body(
+        let (status, gone, _) = read_bounded_body(
             Body::from_stream(oversized_stream),
             4,
             DEFAULT_BODY_READ_TIMEOUT,
@@ -659,24 +700,30 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(gone.is_none());
 
-        // Stream/transport read failures return 400 Bad Request, not 413.
-        let broken_stream = futures_util::stream::iter(vec![
-            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"ab")),
-            Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "malformed chunked body",
-            )),
-        ]);
-        let (status, msg) = read_bounded_body(
-            Body::from_stream(broken_stream),
-            1024,
-            DEFAULT_BODY_READ_TIMEOUT,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(msg.contains("malformed chunked body"), "got: {msg}");
+        // Stream/transport read failures return 400 Bad Request, not 413. Only the end of the
+        // connection means that the client is gone.
+        for (kind, client_gone) in [
+            (io::ErrorKind::InvalidInput, false),
+            (io::ErrorKind::UnexpectedEof, true),
+            (io::ErrorKind::ConnectionReset, true),
+        ] {
+            let broken_stream = futures_util::stream::iter(vec![
+                Ok::<Bytes, io::Error>(Bytes::from_static(b"ab")),
+                Err(io::Error::new(kind, "malformed chunked body")),
+            ]);
+            let (status, gone, msg) = read_bounded_body(
+                Body::from_stream(broken_stream),
+                1024,
+                DEFAULT_BODY_READ_TIMEOUT,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(gone.is_some(), client_gone, "{kind:?}");
+            assert!(msg.contains("malformed chunked body"), "got: {msg}");
+        }
     }
 
     #[tokio::test]
@@ -692,7 +739,7 @@ mod tests {
         ));
 
         let state = Arc::new(
-            HttpState::new(router, Rw2Config::default())
+            HttpState::new(Arc::clone(&router), Rw2Config::default())
                 .with_body_read_timeout(Duration::from_millis(50))
                 .unwrap(),
         );
@@ -710,5 +757,10 @@ mod tests {
             .expect("stalled body handler should time out")
             .unwrap();
         assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        let text = router.metrics().render();
+        assert!(
+            text.contains("remote_write_requests_total{code=\"408\"} 1\n"),
+            "{text}"
+        );
     }
 }
