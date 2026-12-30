@@ -93,9 +93,57 @@ pub enum Error {
         /// What was written, for the Remote Write 2.0 response headers.
         written: Rw2ResponseHeaders,
     },
+    /// Write requests hold all of
+    /// [`IngesterConfig::max_request_bytes`](crate::IngesterConfig::max_request_bytes), and none
+    /// was freed within [`IngesterConfig::queue_timeout`](crate::IngesterConfig::queue_timeout).
+    #[error("write requests use all of the {limit} bytes of request memory, retry later")]
+    RequestMemoryFull {
+        /// Bytes of request memory, without the pooled decoders.
+        limit: usize,
+    },
+    /// The requests of one tenant hold all of
+    /// [`IngesterConfig::max_tenant_request_bytes`](crate::IngesterConfig::max_tenant_request_bytes).
+    #[error(
+        "write requests of tenant {tenant_id:?} use all of its {limit} bytes of request memory, \
+         retry later"
+    )]
+    TenantRequestMemoryFull {
+        /// The tenant.
+        tenant_id: String,
+        /// Bytes of request memory one tenant may hold.
+        limit: usize,
+    },
+    /// All [`IngesterConfig::max_concurrent_decodes`](crate::IngesterConfig::max_concurrent_decodes)
+    /// slots stayed busy for [`IngesterConfig::queue_timeout`](crate::IngesterConfig::queue_timeout).
+    #[error("all decoders are busy, retry later")]
+    DecodersBusy,
+    /// One request needs more request memory than a tenant may hold, so it can never be
+    /// admitted.
+    #[error(
+        "the request needs {bytes} bytes of request memory, more than the {limit} bytes one tenant may hold"
+    )]
+    RequestTooLarge {
+        /// Bytes the request needs.
+        bytes: usize,
+        /// Bytes of request memory one tenant may hold.
+        limit: usize,
+    },
+    /// Reading the request body took longer than
+    /// [`IngesterConfig::body_timeout`](crate::IngesterConfig::body_timeout).
+    #[error("reading the request body took longer than {0:?}")]
+    BodyTimeout(std::time::Duration),
     /// The ingester was [closed](crate::Ingester::close) for shutdown and accepts no more writes.
     #[error("the ingester is shutting down and accepts no more writes")]
     Closed,
+    /// The ingester has not finished starting and accepts no writes yet.
+    #[error("the ingester is not ready to accept writes yet")]
+    NotReady,
+    /// A header of a write request is malformed.
+    #[error("{0}")]
+    InvalidHeader(String),
+    /// Reading the request body failed, for example because the client went away.
+    #[error("reading the request body failed: {0}")]
+    BodyRead(String),
     /// Another ingester, possibly in another process, has the data directory open.
     #[error("data directory is in use by another ingester: {0} is locked")]
     DataDirLocked(PathBuf),
@@ -147,8 +195,16 @@ impl Error {
     pub fn http_status_code(&self) -> u16 {
         use prometheus_storage::Error as S;
         match self {
-            Self::InvalidTenant { .. } => 400,
-            Self::FlushBehind { .. } | Self::Closed | Self::LocalPartsFull { .. } => 503,
+            Self::InvalidTenant { .. } | Self::InvalidHeader(_) | Self::BodyRead(_) => 400,
+            Self::RequestMemoryFull { .. }
+            | Self::TenantRequestMemoryFull { .. }
+            | Self::DecodersBusy => 429,
+            Self::RequestTooLarge { .. } => 413,
+            Self::BodyTimeout(_)
+            | Self::FlushBehind { .. }
+            | Self::Closed
+            | Self::NotReady
+            | Self::LocalPartsFull { .. } => 503,
             Self::TenantOverShare { .. } => 429,
             Self::SeriesLimit { .. } => 400,
             Self::Ingest(e) => e.http_status_code(),
@@ -200,7 +256,21 @@ mod tests {
                 415,
             ),
             (Error::LocalPartsFull { used: 2, limit: 1 }, 503),
+            (Error::RequestMemoryFull { limit: 1 }, 429),
+            (
+                Error::TenantRequestMemoryFull {
+                    tenant_id: "a".into(),
+                    limit: 1,
+                },
+                429,
+            ),
+            (Error::DecodersBusy, 429),
+            (Error::RequestTooLarge { bytes: 2, limit: 1 }, 413),
+            (Error::BodyTimeout(Duration::from_secs(1)), 503),
+            (Error::BodyRead("x".into()), 400),
+            (Error::InvalidHeader("x".into()), 400),
             (Error::Closed, 503),
+            (Error::NotReady, 503),
             (Error::Storage(S::SamplesFull), 429),
             (Error::Storage(S::SeriesFull), 400),
             (

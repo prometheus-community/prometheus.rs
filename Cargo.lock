@@ -3169,8 +3169,10 @@ dependencies = [
  "axum",
  "futures-util",
  "prometheus-ingest",
+ "prometheus-ingester",
  "prometheus-router",
  "prometheus-schema",
+ "prometheus-vortex",
  "tokio",
  "tonic",
 ]
@@ -3203,6 +3205,7 @@ name = "prometheus-ingester"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "axum",
  "benchfmt",
  "parquet-variant",
  "parquet-variant-compute",
@@ -3215,6 +3218,7 @@ dependencies = [
  "snap",
  "thiserror",
  "tokio",
+ "tower",
 ]
 
 [[package]]
