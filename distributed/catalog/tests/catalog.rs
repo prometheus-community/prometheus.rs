@@ -1794,6 +1794,65 @@ async fn oversized_checkpoint_is_not_written_and_commits_stay_readable() {
     assert_eq!(reader.latest_version().await.unwrap(), 5);
 }
 
+#[tokio::test]
+async fn write_limit_is_exact_for_commits_and_checkpoints() {
+    const COMMIT: &str = "v1/catalog/commits/00000000000000000002.commit.json";
+    const CHECKPOINT: &str = "v1/catalog/checkpoints/00000000000000000002.checkpoint.json";
+
+    // Writes commit 1, then a larger commit 2, then a checkpoint, and returns the two results.
+    // The same requests encode to the same sizes on every store: commit ids have a fixed width.
+    async fn write(
+        store: &Arc<dyn ObjectStore>,
+        limit: u64,
+    ) -> (
+        prometheus_catalog::Result<u64>,
+        prometheus_catalog::Result<u64>,
+    ) {
+        let writer = ObjectStoreCatalogWriter::new(Arc::clone(store), limited_config(limit));
+        let writer = writer.unwrap();
+        register_files(&writer, 1..=1).await;
+        let big = descriptor("big", "t1", 0, 100, 200, &["a_longer_metric_name"]);
+        let commit = writer.commit(CommitRequest::RegisterL0(vec![big])).await;
+        (commit, writer.write_checkpoint().await)
+    }
+    async fn size(store: &Arc<dyn ObjectStore>, path: &str) -> u64 {
+        store.head(&ObjectPath::from(path)).await.unwrap().size
+    }
+
+    let reference: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (commit, checkpoint) = write(&reference, u64::MAX).await;
+    assert_eq!((commit.unwrap(), checkpoint.unwrap()), (2, 2));
+    let commit_size = size(&reference, COMMIT).await;
+    let checkpoint_size = size(&reference, CHECKPOINT).await;
+    assert!(commit_size < checkpoint_size);
+
+    // A commit of exactly the limit is written, one byte above it is not.
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (commit, _) = write(&store, commit_size).await;
+    assert_eq!(commit.unwrap(), 2);
+    assert_eq!(size(&store, COMMIT).await, commit_size);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (commit, _) = write(&store, commit_size - 1).await;
+    assert!(
+        matches!(commit, Err(CatalogError::InvalidInput(_))),
+        "{commit:?}"
+    );
+
+    // The same for a checkpoint.
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (_, checkpoint) = write(&store, checkpoint_size).await;
+    assert_eq!(checkpoint.unwrap(), 2);
+    assert_eq!(size(&store, CHECKPOINT).await, checkpoint_size);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (_, checkpoint) = write(&store, checkpoint_size - 1).await;
+    match checkpoint {
+        Err(CatalogError::ObjectTooLarge { size, limit, .. }) => {
+            assert_eq!((size, limit), (checkpoint_size, checkpoint_size - 1));
+        }
+        other => panic!("expected ObjectTooLarge, got {other:?}"),
+    }
+}
+
 #[test]
 fn zero_max_object_bytes_is_invalid() {
     assert!(matches!(
