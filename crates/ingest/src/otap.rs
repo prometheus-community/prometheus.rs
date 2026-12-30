@@ -6189,6 +6189,135 @@ mod tests {
         }
     }
 
+    /// Batch of one summary metric `m` without attributes, one point per timestamp.
+    fn summary_batch(ts_ms: &[i64], q_list: arrow_array::ListArray) -> OtapMetricBatch {
+        let summary_dp = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("time_unix_nano", DataType::Int64, false),
+                Field::new("quantile", q_list.data_type().clone(), true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16; ts_ms.len()])),
+                Arc::new(Int64Array::from_iter_values(
+                    ts_ms.iter().map(|t| t * 1_000_000),
+                )),
+                Arc::new(q_list),
+            ],
+        )
+        .unwrap();
+        OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, simple_metrics(&["m"]))
+            .with_table(OtapPayloadType::SummaryDataPoints, summary_dp)
+    }
+
+    /// Samples of the quantile series of [`summary_batch`], one entry per output row, sorted by
+    /// quantile label because the output is sorted by series id.
+    fn quantile_rows(batch: &RecordBatch) -> Vec<(String, Vec<(i64, f64)>)> {
+        let hot_labels = validate_schema(batch.schema().as_ref()).unwrap();
+        let names = batch.column(0).as_string_view();
+        let samples = batch.column(5).as_list::<i32>();
+        let mut rows: Vec<_> = (0..batch.num_rows())
+            .filter(|&row| names.value(row) == "m")
+            .map(|row| {
+                let points = samples.value(row);
+                let points = points.as_struct();
+                let ts = points.column(0).as_primitive::<TimestampMillisecondType>();
+                let vals = points.column(1).as_primitive::<Float64Type>();
+                let quantile = decode_labels(batch, &hot_labels, row)["quantile"].clone();
+                let points = (0..ts.len()).map(|i| (ts.value(i), vals.value(i)));
+                (quantile, points.collect())
+            })
+            .collect();
+        rows.sort_by(|a: &(String, Vec<_>), b| a.0.cmp(&b.0));
+        rows
+    }
+
+    #[test]
+    fn coalesces_more_than_16_quantiles_across_timestamps() {
+        // 16 quantiles are searched linearly, more go through the `HashMap`.
+        let first: Vec<QuantileEntry> = (0..20u32)
+            .map(|i| Some((Some(f64::from(i) / 32.0), Some(f64::from(i)))))
+            .collect();
+        // Reverse order, so that a position in the list does not identify the quantile, plus one
+        // quantile that the first point does not have.
+        let mut second: Vec<QuantileEntry> = (0..20u32)
+            .rev()
+            .map(|i| Some((Some(f64::from(i) / 32.0), Some(f64::from(100 + i)))))
+            .collect();
+        second.push(Some((Some(1.0), Some(200.0))));
+
+        let q_list = build_quantile_list(&[Some(&first), Some(&second)]);
+        let otap = summary_batch(&[1_000, 2_000], q_list);
+        let (out, stats) = OtapNormalizer::default().normalize(&otap).unwrap();
+
+        let mut want: Vec<(String, Vec<(i64, f64)>)> = (0..20u32)
+            .map(|i| {
+                (
+                    (f64::from(i) / 32.0).to_string(),
+                    vec![(1_000, f64::from(i)), (2_000, f64::from(100 + i))],
+                )
+            })
+            .collect();
+        want.push(("1".to_owned(), vec![(2_000, 200.0)]));
+        assert_eq!(quantile_rows(&out.batch), want);
+        // `_sum` and `_count` add 2 series with 2 samples each.
+        assert_eq!(stats.series, 23);
+        assert_eq!(stats.written_samples, 45);
+    }
+
+    #[test]
+    fn nan_quantiles_with_different_bits_share_one_series() {
+        let nan = |bits: u64| {
+            let q = f64::from_bits(bits);
+            assert!(q.is_nan());
+            q
+        };
+        let q_list = build_quantile_list(&[
+            Some(&[Some((Some(nan(0x7ff8_0000_0000_0000)), Some(1.0)))]),
+            Some(&[Some((Some(nan(0x7ff8_0000_0000_0001)), Some(2.0)))]),
+            Some(&[Some((Some(nan(0xfff8_0000_0000_0000)), Some(3.0)))]),
+        ]);
+        let otap = summary_batch(&[1_000, 2_000, 3_000], q_list);
+        let (out, _) = OtapNormalizer::default().normalize(&otap).unwrap();
+        assert_eq!(
+            quantile_rows(&out.batch),
+            [(
+                "NaN".to_owned(),
+                vec![(1_000, 1.0), (2_000, 2.0), (3_000, 3.0)]
+            )]
+        );
+    }
+
+    #[test]
+    fn sample_limit_counts_quantiles_next_to_a_null_quantile_list() {
+        let three: &[QuantileEntry] = &[
+            Some((Some(0.5), Some(1.0))),
+            Some((Some(0.9), Some(2.0))),
+            Some((Some(0.99), Some(3.0))),
+        ];
+        // `_sum` and `_count` of 3 points, and 3 quantiles for each of the 2 valid lists.
+        // The null list still has 3 elements behind it, which must not be counted.
+        let nulls = build_quantile_list(&[Some(three), None, Some(three)])
+            .nulls()
+            .cloned();
+        let (field, offsets, values, _) = build_quantile_list(&[Some(three); 3]).into_parts();
+        let q_list = arrow_array::ListArray::new(field, offsets, values, nulls);
+        let otap = summary_batch(&[1_000, 2_000, 3_000], q_list);
+        let normalize = |limit| {
+            let cfg = OtapConfig::default()
+                .with_max_samples_per_batch(limit)
+                .unwrap();
+            OtapNormalizer::new(cfg).normalize(&otap)
+        };
+        assert!(matches!(
+            normalize(11),
+            Err(IngestError::PayloadTooLarge { limit: 11 })
+        ));
+        let (_, stats) = normalize(12).unwrap();
+        assert_eq!(stats.written_samples, 12);
+    }
+
     #[test]
     fn formats_go_quantile_f64_with_round_to_even_ties() {
         let fmt = |v: f64| {
