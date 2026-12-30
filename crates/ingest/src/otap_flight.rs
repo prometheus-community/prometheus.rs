@@ -38,6 +38,7 @@ use tonic::codec::CompressionEncoding;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::error::IngestError;
+use crate::ingest_api::validate_ipc_buffers;
 use crate::otap::{OtapConfig, OtapMetricBatch, OtapNormalizer, OtapPayloadType};
 use crate::schema::IngestStats;
 
@@ -305,6 +306,9 @@ impl ActiveTableDecoder {
                         limit: max_batch_bytes,
                     });
                 }
+                if let Some(data) = dict_batch.data() {
+                    validate_ipc_buffers(data, body_bytes)?;
+                }
                 // `FlightData.data_body` is a `bytes::Bytes`; cloning it hands ownership to Arrow
                 // with an O(1) refcount bump instead of copying the IPC body buffer.
                 let body = arrow_buffer::Buffer::from(msg.data_body.clone());
@@ -344,6 +348,7 @@ impl ActiveTableDecoder {
                         limit: max_batch_bytes,
                     });
                 }
+                validate_ipc_buffers(record_batch, body_bytes)?;
                 let body = arrow_buffer::Buffer::from(msg.data_body.clone());
                 let batch = arrow_ipc::reader::read_record_batch(
                     &body,
@@ -699,8 +704,8 @@ mod tests {
     use std::sync::Mutex;
 
     use arrow_array::{
-        Array, Float64Array, Int64Array, StringArray, StructArray, TimestampNanosecondArray,
-        UInt8Array, UInt16Array, UInt32Array,
+        Array, DictionaryArray, Float64Array, Int8Array, Int64Array, StringArray, StructArray,
+        TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
     };
     use arrow_flight::flight_service_client::FlightServiceClient;
     use arrow_schema::{DataType, Field, Fields, TimeUnit};
@@ -1152,6 +1157,61 @@ mod tests {
                 _ => IngestError::InvalidConfig("broken sink".into()),
             };
             Box::pin(async move { Err(err) })
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_overlapping_ipc_buffers() {
+        const ROWS: usize = 64;
+        const COLUMN_BYTES: usize = ROWS * size_of::<i64>();
+
+        let column: ArrayRef = Arc::new(Int64Array::from(vec![7; ROWS]));
+        let columns = || ["a", "b", "c", "d"].map(|name| (name, Arc::clone(&column)));
+        let dict_values = StructArray::from(RecordBatch::try_from_iter(columns()).unwrap());
+        let dict: ArrayRef = Arc::new(DictionaryArray::new(
+            Int8Array::from(vec![0; ROWS]),
+            Arc::new(dict_values),
+        ));
+        let table =
+            RecordBatch::try_from_iter(columns().into_iter().chain([("dict", dict)])).unwrap();
+        let frames = encode_otap_flight_data(
+            &OtapMetricBatch::default().with_table(OtapPayloadType::NumberDataPoints, table),
+        )
+        .unwrap();
+        assert_eq!(frames.len(), 3, "schema, dictionary, and record batch");
+        decode_otap_flight_data(&frames, usize::MAX).unwrap();
+
+        // Point all `Int64` buffers at the same misaligned range of a body that holds only one.
+        for frame in [1, 2] {
+            let mut frames = frames.clone();
+            let mut header = frames[frame].data_header.to_vec();
+            let message = arrow_ipc::root_as_message(&header).unwrap();
+            let batch = message
+                .header_as_dictionary_batch()
+                .and_then(|dict| dict.data())
+                .or_else(|| message.header_as_record_batch())
+                .unwrap();
+            let descriptors: Vec<u8> = batch.buffers().unwrap().iter().flat_map(|b| b.0).collect();
+            let start = header
+                .windows(descriptors.len())
+                .position(|w| w == descriptors)
+                .unwrap();
+            for descriptor in header[start..start + descriptors.len()]
+                .as_chunks_mut::<16>()
+                .0
+            {
+                let len = i64::from_le_bytes(descriptor[8..].try_into().unwrap());
+                let offset = i64::from(len == COLUMN_BYTES as i64);
+                descriptor[..8].copy_from_slice(&offset.to_le_bytes());
+            }
+            frames[frame].data_header = header.into();
+            frames[frame].data_body = vec![0; COLUMN_BYTES + 1].into();
+
+            let err = decode_otap_flight_data(&frames, usize::MAX).unwrap_err();
+            assert!(
+                matches!(&err, IngestError::InvalidRequest(msg) if msg.contains("lengths exceed")),
+                "frame {frame}: {err}"
+            );
         }
     }
 
