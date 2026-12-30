@@ -270,7 +270,7 @@ const MAX_QUOTED_LABEL_NAME_BYTES: usize = 256;
 /// Why a single `TimeSeries` of a well-formed request is invalid.
 ///
 /// Stays unformatted, because a request can hold millions of invalid series and only a few of them
-/// are reported.
+/// are reported. [`Self::LabelNamesTooLong`] fails the whole request, not only its series.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SeriesError {
     NoSamples,
@@ -280,6 +280,7 @@ pub(crate) enum SeriesError {
     DuplicateLabelName { name_ref: u32 },
     EmptyMetricName,
     MissingMetricName,
+    LabelNamesTooLong,
     HelpRefOutOfBounds { help_ref: u32 },
     UnitRefOutOfBounds { unit_ref: u32 },
     ExemplarOddLabelRefs { exemplar: u64, len: usize },
@@ -308,6 +309,7 @@ impl SeriesError {
             }
             Self::EmptyMetricName => format!("has empty {COL_NAME} value"),
             Self::MissingMetricName => format!("is missing required {COL_NAME} label"),
+            Self::LabelNamesTooLong => "exceeds the label size limit".to_owned(),
             Self::HelpRefOutOfBounds { help_ref } => {
                 format!("metadata help_ref {help_ref} out of bounds (symbols len {sym_len})")
             }
