@@ -21,6 +21,8 @@ use axum::routing::get;
 use jiff::civil::DateTime;
 use promql_engine::series::{self, Series};
 use promql_engine::{Engine, EngineError, InstantResult, SeriesSource};
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 
 // Go's `MinTime` and `MaxTime`. Go accepts these two strings even though their years
 // don't fit RFC 3339.
@@ -139,7 +141,31 @@ async fn query_handler(
         url_query.as_deref().unwrap_or(""),
         &body,
     );
-    instant_query(&state, &params, now_ms()).await
+    let now_ms = now_ms();
+    // Keep most of a heavy query off the server's threads. DataFusion still runs parts of
+    // it there until #81.
+    let (_client, disconnected) = oneshot::channel::<()>();
+    let runtime = Handle::current();
+    let query = tokio::task::spawn_blocking(move || {
+        runtime.block_on(async {
+            tokio::select! {
+                // A query can compute for long before it first yields, so check
+                // first that it is still wanted: it may have waited for a thread
+                // while the client left.
+                biased;
+                // This handler was dropped, so nobody reads the response.
+                _ = disconnected => error(StatusCode::SERVICE_UNAVAILABLE, "canceled", ""),
+                response = instant_query(&state, &params, now_ms) => response,
+            }
+        })
+    });
+    query.await.unwrap_or_else(|e| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            &e.to_string(),
+        )
+    })
 }
 
 fn now_ms() -> i64 {

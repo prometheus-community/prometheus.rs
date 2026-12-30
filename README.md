@@ -25,7 +25,7 @@ This is an early skeleton and folder layout may evolve as crates land.
 | [`crates/schema`](./crates/schema) | `prometheus-schema` canonical columnar Arrow data model (`chunk_hot_variant_v1`). |
 | [`crates/storage`](./crates/storage) | `prometheus-storage` crate with `MemTable`, an in-memory columnar table with atomic commits, hard memory limits, and tenants. No persistent storage yet. |
 | [`crates/vortex`](./crates/vortex) | `prometheus-vortex` local `.vortex` writer/reader and `promql-rs` `SeriesSource`. |
-| [`monolith`](./monolith) | Single-node Prometheus binary, `prometheus-monolith`. Currently serves PromQL instant queries via [promql-rs](https://github.com/prometheus-community/promql-rs) over a fake in-memory store. |
+| [`monolith`](./monolith) | Single-node Prometheus binary, `prometheus-monolith`. Currently checks its configuration file and serves health endpoints and PromQL instant queries via [promql-rs](https://github.com/prometheus-community/promql-rs) over a fake in-memory store. |
 | [`distributed`](./distributed) | Opt-in horizontally scalable components and the `prometheus-distributed` binary (`distributed/cli`). Currently includes `router` plus placeholder `ingest`, `query`, and `compact` commands. |
 | [`testdata`](./testdata) | Shared test fixtures and reference data (placeholder). |
 | [`scripts`](./scripts) | Repository checks, including dependency direction enforcement (`check-deps.sh`). |
