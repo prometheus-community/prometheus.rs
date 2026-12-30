@@ -330,8 +330,8 @@ mod otap_bench {
 
     use arrow_array::types::{UInt8Type, UInt16Type};
     use arrow_array::{
-        Array, ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray, StructArray,
-        TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
+        Array, ArrayRef, DictionaryArray, Float64Array, Int32Array, RecordBatch, StringArray,
+        StructArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
     };
     use arrow_flight::{FlightData, FlightDescriptor, flight_descriptor::DescriptorType};
     use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
@@ -485,12 +485,14 @@ mod otap_bench {
                 Field::new("resource", DataType::Struct(res_fields), false),
                 Field::new("metric_type", DataType::UInt8, false),
                 Field::new("name", name_dict.data_type().clone(), false),
+                Field::new("aggregation_temporality", DataType::Int32, true),
             ])),
             vec![
                 Arc::new(UInt16Array::from(metric_ids)),
                 Arc::new(res_struct),
                 Arc::new(UInt8Array::from(vec![2u8; metrics.len()])),
                 Arc::new(name_dict),
+                Arc::new(Int32Array::from(vec![2; metrics.len()])), // CUMULATIVE
             ],
         )
         .unwrap();

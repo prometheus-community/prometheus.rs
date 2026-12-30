@@ -111,7 +111,8 @@ pub struct IngestStats {
     pub skipped_summaries: u64,
     /// Number of exemplars skipped (MVP decodes float64 samples).
     pub skipped_exemplars: u64,
-    /// Number of delta-temporality scalar data points skipped (matching Go Prometheus default).
+    /// Number of delta or unspecified temporality scalar data points skipped (matching Go
+    /// Prometheus default).
     pub skipped_delta_samples: u64,
 }
 

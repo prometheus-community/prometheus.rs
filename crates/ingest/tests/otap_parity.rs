@@ -25,8 +25,8 @@ use arrow_array::types::{
     Float64Type, TimestampMillisecondType, UInt8Type, UInt16Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrayRef, DictionaryArray, Float64Array, RecordBatch, StringArray, StructArray,
-    TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
+    Array, ArrayRef, DictionaryArray, Float64Array, Int32Array, RecordBatch, StringArray,
+    StructArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
 };
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 use parquet_variant::Variant;
@@ -204,6 +204,7 @@ fn build_otap_matching_go_rw2_fixture(enc: FixtureEncoding) -> OtapMetricBatch {
             Field::new("resource", DataType::Struct(res_fields), false),
             Field::new("metric_type", DataType::UInt8, false),
             Field::new("name", DataType::Utf8, false),
+            Field::new("aggregation_temporality", DataType::Int32, true),
         ])),
         vec![
             Arc::new(UInt16Array::from(metric_ids)),
@@ -214,6 +215,7 @@ fn build_otap_matching_go_rw2_fixture(enc: FixtureEncoding) -> OtapMetricBatch {
                 "http.server.duration.seconds",
                 "rpc_duration_seconds",
             ])),
+            Arc::new(Int32Array::from(vec![Some(2), None, None])),
         ],
     )
     .unwrap();

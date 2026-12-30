@@ -699,8 +699,8 @@ mod tests {
     use std::sync::Mutex;
 
     use arrow_array::{
-        Array, Float64Array, Int64Array, StringArray, StructArray, TimestampNanosecondArray,
-        UInt8Array, UInt16Array, UInt32Array,
+        Array, Float64Array, Int32Array, Int64Array, StringArray, StructArray,
+        TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array,
     };
     use arrow_flight::flight_service_client::FlightServiceClient;
     use arrow_schema::{DataType, Field, Fields, TimeUnit};
@@ -740,12 +740,14 @@ mod tests {
                 Field::new("resource", DataType::Struct(res_fields), false),
                 Field::new("metric_type", DataType::UInt8, false),
                 Field::new("name", DataType::Utf8, false),
+                Field::new("aggregation_temporality", DataType::Int32, true),
             ])),
             vec![
                 Arc::new(UInt16Array::from(vec![0u16])),
                 Arc::new(res_struct),
                 Arc::new(UInt8Array::from(vec![2u8])),
                 Arc::new(StringArray::from(vec!["up"])),
+                Arc::new(Int32Array::from(vec![2])), // CUMULATIVE
             ],
         )
         .unwrap();
