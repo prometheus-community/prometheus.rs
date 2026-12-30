@@ -43,6 +43,18 @@ impl Drop for RunningRoute {
 impl RunningRoute {
     /// Starts `route` on an OS-assigned loopback port and waits until `/-/ready` answers 200.
     fn start(delay_secs: &str) -> Self {
+        Self::spawn(delay_secs, false)
+    }
+
+    /// Like [`Self::start`], but nothing reads the stderr of `route` once it listens.
+    fn start_with_closed_stderr(delay_secs: &str) -> Self {
+        let mut route = Self::spawn(delay_secs, true);
+        // The pipe is closed once the reader thread has ended.
+        route.collect_stderr();
+        route
+    }
+
+    fn spawn(delay_secs: &str, close_stderr: bool) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_prometheus-distributed"))
             .args([
                 "route",
@@ -74,6 +86,9 @@ impl RunningRoute {
                 }
                 all.push_str(&line);
                 all.push('\n');
+                if sent_addr && close_stderr {
+                    break;
+                }
             }
             all
         });
@@ -205,6 +220,19 @@ fn one_signal_starts_the_delay_of_the_flag() {
     assert!(
         stderr.contains("closing listeners in 2s"),
         "expected configured 2s delay in stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn closed_stderr_does_not_skip_the_delay() {
+    let mut route = RunningRoute::start_with_closed_stderr("2");
+    let started = Instant::now();
+    route.signal("TERM");
+    route.wait_exit(Duration::from_secs(30));
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(1),
+        "exited {took:?} after the signal"
     );
 }
 

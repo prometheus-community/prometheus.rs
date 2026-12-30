@@ -511,7 +511,11 @@ async fn wait_until_stop<H: std::fmt::Display, F: std::fmt::Display>(
     if delay.is_zero() {
         return None;
     }
-    eprintln!("router is stopping; closing listeners in {delay:?} or on another signal");
+    // `eprintln!` panics when stderr is a closed pipe, which would skip the delay and the grace period.
+    let _ = writeln!(
+        std::io::stderr(),
+        "router is stopping; closing listeners in {delay:?} or on another signal"
+    );
     tokio::select! {
         () = tokio::time::sleep(delay) => None,
         () = shutdown.recv() => None,
@@ -966,14 +970,18 @@ mod tests {
 
         let mut http: Option<ServerHandle<String>> = Some(tokio::spawn(std::future::pending()));
         let mut flight = Some(tokio::spawn(async { Err::<(), _>("accept failed") }));
-        let err = wait_until_stop(
-            &state,
-            &mut http,
-            &mut flight,
-            PendingSignal,
-            Duration::from_secs(3600),
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_until_stop(
+                &state,
+                &mut http,
+                &mut flight,
+                PendingSignal,
+                Duration::from_secs(3600),
+            ),
         )
-        .await;
+        .await
+        .expect("a failed server did not stop the router");
         assert_eq!(err.as_deref(), Some("Flight server error: accept failed"));
         assert_eq!(http_status(addr, "GET /-/ready").await, 503);
         server.abort();
