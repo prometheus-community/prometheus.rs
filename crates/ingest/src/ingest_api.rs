@@ -527,7 +527,7 @@ impl IngestStreamDecoder {
 /// Arrow's alignment copy to allocate far more than `max_batch_bytes`. We avoid checking
 /// `RecordBatch::get_array_memory_size()` afterward because zero-copy slices of a shared IPC body
 /// count the full backing buffer capacity once per slice.
-fn validate_ipc_buffers(
+pub(crate) fn validate_ipc_buffers(
     rb: arrow_ipc::RecordBatch<'_>,
     body_len: usize,
 ) -> Result<(), IngestError> {
