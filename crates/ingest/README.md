@@ -23,4 +23,5 @@ mise run test -p prometheus-ingest
 mise run bench -p prometheus-ingest --bench rw2_decode -- -- -benchtime 200ms -count 6
 mise run bench -p prometheus-ingest --bench otap_ingest -- -- -benchtime 200ms -count 6
 mise run bench -p prometheus-ingest --bench ingest_api -- -- -bench '^IngestApi' -benchtime 500ms -count 6 -cpu 2 -benchmem
+mise run bench -p prometheus-ingest --bench rw2_wire_vs_prost -- -- -benchtime 300ms -count 6 -benchmem
 ```

@@ -52,6 +52,8 @@ pub use otap_flight::{
     encode_otap_flight_data,
 };
 pub use prometheus_schema::{FileMeta, PromBatch, SchemaConfig};
+#[doc(hidden)]
+pub use rw2::WireDecodeSummary;
 pub use rw2::{
     DEFAULT_MAX_EXPANDED_LABEL_BYTES, HEADER_WRITTEN_EXEMPLARS, HEADER_WRITTEN_HISTOGRAMS,
     HEADER_WRITTEN_SAMPLES, Rw2Config, Rw2Decoder, Rw2ResponseHeaders,
