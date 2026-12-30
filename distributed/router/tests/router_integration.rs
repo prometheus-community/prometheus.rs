@@ -798,6 +798,44 @@ async fn target_sharding_with_stateless_sub_shard_splits_whale_target_across_ing
 }
 
 #[tokio::test]
+async fn stopping_router_is_not_ready_but_accepts_writes() {
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    let router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![p0]))));
+    let state = Arc::new(HttpState::new(router, Rw2Config::default()));
+    let app = http_router(Arc::clone(&state));
+
+    state.set_stopping();
+
+    let ready_resp = app
+        .clone()
+        .oneshot(Request::get("/-/ready").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ready_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready_resp.headers()["x-prometheus-stopping"], "true");
+
+    let write_resp = app
+        .oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(encode_rw2_snappy(&[(
+                    "up",
+                    "api",
+                    "pod-1",
+                    &[(1_000, 1.0)],
+                )])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write_resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(ing0.total_samples(), 1);
+
+    h0.abort();
+}
+
+#[tokio::test]
 async fn rw2_rejects_non_ascii_tenant_header_without_falling_back_to_default() {
     let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
     let router = Arc::new(Router::new(Arc::new(StaticDiscovery::new(vec![p0]))));

@@ -74,9 +74,8 @@ impl HttpState {
         Ok(self)
     }
 
-    // TODO(bwplotka): #100 Split `/-/ready` state from write acceptance so `/api/v1/write` keeps
-    // serving during a configurable shutdown drain delay.
-    /// Marks the router as draining (`/-/ready` returns 503).
+    /// Marks the router as stopping: `/-/ready` returns 503 so that load balancers stop sending
+    /// new traffic. `/api/v1/write` keeps accepting writes until the server itself shuts down.
     pub fn set_stopping(&self) {
         self.ready.store(false, Ordering::Release);
     }
@@ -122,10 +121,6 @@ async fn rw2_write_handler(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if !state.ready.load(Ordering::Acquire) {
-        return (StatusCode::SERVICE_UNAVAILABLE, "router is stopping").into_response();
-    }
-
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
