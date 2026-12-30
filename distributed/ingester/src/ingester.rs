@@ -374,6 +374,44 @@ impl Ingester {
         Ok(written)
     }
 
+    /// Commits the samples of a `chunk_hot_variant_v1` batch for `tenant_id`, such as one that
+    /// `prom-router` sent over Arrow Flight, and returns how many were written.
+    ///
+    /// The batch is written as it is: unlike [`push_rw2`](Self::push_rw2), no labels are dropped,
+    /// so HA replica labels must already be removed by whoever built it. Its schema is checked
+    /// first, even if it has no rows, and its rows as they are committed. An invalid batch fails
+    /// with a storage error that [`Error::http_status_code`] maps to 400.
+    ///
+    /// Like [`push_rw2`](Self::push_rw2), it commits all samples of the batch or none, with one
+    /// exception: new series that do not fit in the tenant's series memory are left out, the
+    /// samples of the other series are committed, and it fails with [`Error::SeriesLimit`], whose
+    /// [`written`](Error::written) count says how many were. It also fails before committing in
+    /// the same cases as [`push_rw2`](Self::push_rw2), and takes no request memory and no decode
+    /// slot either. It copies the samples on the calling thread, so async callers should run it
+    /// with [`tokio::task::spawn_blocking`].
+    pub fn push_chunk_batch(&self, tenant_id: &str, batch: &RecordBatch) -> Result<u64> {
+        validate_tenant_id(tenant_id)?;
+        // A schema error of the storage maps to 500, as it means a batch that the ingester built
+        // is wrong. This batch came from the caller.
+        prometheus_schema::validate_schema(batch.schema().as_ref())
+            .map_err(|e| prometheus_storage::Error::InvalidBatch(e.to_string()))?;
+        self.room(tenant_id, true)?;
+        let staged = self.commit_chunk_batch(tenant_id, batch)?;
+        let written = staged.samples as u64;
+        if staged.rejected_series > 0 {
+            return Err(Error::SeriesLimit {
+                tenant_id: tenant_id.to_owned(),
+                rejected_series: staged.rejected_series,
+                rejected_samples: staged.rejected_samples,
+                written: Rw2ResponseHeaders {
+                    written_samples: written,
+                    ..Rw2ResponseHeaders::default()
+                },
+            });
+        }
+        Ok(written)
+    }
+
     /// Commits `batch` to the table of `tenant_id`, leaving out new series that do not fit in its
     /// series memory.
     fn commit_chunk_batch(&self, tenant_id: &str, batch: &RecordBatch) -> Result<PartialAppend> {
@@ -442,6 +480,11 @@ impl Ingester {
         }
         appender.commit();
         drop(open);
+        // The batch may have no samples, or only rows that failed as they were committed.
+        if staged.samples == 0 {
+            self.forget_if_created(created, table);
+            return Ok(staged);
+        }
         self.maybe_request_flush(tenant_id, &table, sealed_before);
         Ok(staged)
     }
@@ -1779,5 +1822,76 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert_eq!(ingester.local_bytes(), 0);
+    }
+
+    /// A `chunk_hot_variant_v1` batch of one series with one sample.
+    fn chunk_batch() -> RecordBatch {
+        let mut builder = prometheus_schema::ChunkBatchBuilder::new(Default::default());
+        builder
+            .push_series("up", [("job", "api")], [Sample::new(1_000, 1.0)])
+            .unwrap();
+        builder.finish().unwrap().batch
+    }
+
+    /// `batch` with its column `name` replaced by `column`.
+    fn with_column(batch: &RecordBatch, name: &str, column: arrow_array::ArrayRef) -> RecordBatch {
+        let index = batch.schema().index_of(name).unwrap();
+        let mut columns = batch.columns().to_vec();
+        columns[index] = column;
+        RecordBatch::try_new(batch.schema(), columns).unwrap()
+    }
+
+    #[test]
+    fn rejects_a_chunk_batch_with_an_invalid_schema_with_400() {
+        let dir = TempDir::new("chunk-schema");
+        let ingester = Ingester::open(IngesterConfig::new(&dir.0)).unwrap();
+        let batch = chunk_batch();
+        // Without rows too, which commit nothing.
+        for invalid in [
+            batch.project(&[0]).unwrap(),
+            batch.slice(0, 0).project(&[0]).unwrap(),
+        ] {
+            let err = ingester.push_chunk_batch("team-a", &invalid).unwrap_err();
+            assert_eq!(err.http_status_code(), 400, "{err}");
+            assert_eq!(err.grpc_status().code(), tonic::Code::InvalidArgument);
+        }
+        assert_eq!(ingester.tenants.len(), 0);
+    }
+
+    #[test]
+    fn a_chunk_batch_that_writes_nothing_leaves_no_tenant_behind() {
+        use arrow_array::builder::{ListBuilder, StructBuilder};
+        use arrow_array::cast::AsArray;
+        use prometheus_schema::{COL_NAME, COL_SAMPLES};
+
+        let dir = TempDir::new("chunk-nothing");
+        let mut config = IngesterConfig::new(&dir.0);
+        config.limits.max_tenants = 1;
+        let ingester = Ingester::open(config).unwrap();
+        let batch = chunk_batch();
+
+        // A row without samples.
+        let samples = batch.column_by_name(COL_SAMPLES).unwrap().as_list::<i32>();
+        let (item, _, values, _) = samples.clone().into_parts();
+        let fields = values.as_struct().fields().clone();
+        let mut empty = ListBuilder::new(StructBuilder::from_fields(fields, 0)).with_field(item);
+        empty.append(true);
+        let no_samples = with_column(&batch, COL_SAMPLES, Arc::new(empty.finish()));
+        assert_eq!(ingester.push_chunk_batch("team-a", &no_samples).unwrap(), 0);
+        assert_eq!(ingester.tenants.len(), 0);
+
+        // A row that fails as it is committed.
+        let no_name = with_column(
+            &batch,
+            COL_NAME,
+            Arc::new(arrow_array::StringViewArray::from(vec![""])),
+        );
+        let err = ingester.push_chunk_batch("team-a", &no_name).unwrap_err();
+        assert_eq!(err.http_status_code(), 400, "{err}");
+        assert_eq!(ingester.tenants.len(), 0);
+
+        // The only tenant allowed is still free.
+        assert_eq!(ingester.push_chunk_batch("team-b", &batch).unwrap(), 1);
+        assert_eq!(ingester.tenants.len(), 1);
     }
 }

@@ -101,6 +101,10 @@ impl AppState {
             _ => Readiness::NotReady,
         }
     }
+
+    pub(crate) fn ingester(&self) -> &Arc<Ingester> {
+        &self.ingester
+    }
 }
 
 /// Returns the router with all endpoints.

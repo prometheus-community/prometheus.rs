@@ -17,6 +17,9 @@
 //! `op=decode` decodes only, so `op=push` minus `op=decode` is the cost of committing to memory.
 //! `MB/s` counts uncompressed protobuf bytes, as in `prometheus-ingest`'s `rw2_decode`.
 //!
+//! `FlightPush` takes the same series as `prom-router` forwards them, as Arrow Flight `IngestAPI`
+//! frames of a `chunk_hot_variant_v1` batch, so it compares with `Rw2Push` op for op.
+//!
 //! Recommended CLI invocation:
 //! ```sh
 //! mise run bench -p prometheus-ingester --bench push -- -- -benchtime 500ms -count 6 | tee push.txt
@@ -25,7 +28,10 @@
 use std::hint::black_box;
 
 use benchfmt::{ProcessAlloc, Suite};
-use prometheus_ingest::{RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder};
+use prometheus_ingest::{
+    DEFAULT_MAX_INGEST_BATCH_BYTES, RW2_CONTENT_TYPE, Rw2Config, Rw2Decoder,
+    decode_ingest_flight_data, encode_ingest_flight_data,
+};
 use prometheus_ingester::{Ingester, IngesterConfig};
 use prometheus_storage::{Limits, TenantLimits};
 
@@ -152,6 +158,51 @@ fn main() {
                     .push_rw2("team-a", RW2_CONTENT_TYPE, ["snappy"], &push_body)
                     .unwrap(),
             );
+        }
+    });
+
+    // The same series as `prom-router` forwards them: the batch it decoded, as IPC frames.
+    let decoded = Rw2Decoder::new(Rw2Config::default())
+        .decode_http(RW2_CONTENT_TYPE, ["snappy"], &body)
+        .unwrap()
+        .0
+        .batch;
+    let frames = encode_ingest_flight_data("team-a", &decoded).unwrap();
+    let frame_bytes: u64 = frames
+        .iter()
+        .map(|f| (f.data_header.len() + f.data_body.len()) as u64)
+        .sum();
+
+    let decode_frames = frames.clone();
+    suite = suite.bench("FlightPush/series=2k/op=decode", move |b| {
+        b.report_allocs();
+        b.set_bytes(frame_bytes);
+        b.reset_timer();
+        while b.keep_running() {
+            black_box(
+                decode_ingest_flight_data(&decode_frames, DEFAULT_MAX_INGEST_BATCH_BYTES).unwrap(),
+            );
+        }
+    });
+
+    let flight_dir = dir.join("flight");
+    suite = suite.bench("FlightPush/series=2k/op=push", move |b| {
+        let ingester = ingester(&flight_dir);
+        // Registers the series, so that only steady-state pushes count.
+        let push = |ingester: &Ingester| {
+            let mut requests =
+                decode_ingest_flight_data(&frames, DEFAULT_MAX_INGEST_BATCH_BYTES).unwrap();
+            let request = requests.pop().unwrap();
+            ingester
+                .push_chunk_batch(&request.tenant_id, &request.batch)
+                .unwrap()
+        };
+        push(&ingester);
+        b.report_allocs();
+        b.set_bytes(frame_bytes);
+        b.reset_timer();
+        while b.keep_running() {
+            black_box(push(&ingester));
         }
     });
 

@@ -225,6 +225,38 @@ impl Error {
         }
     }
 
+    /// Maps the error to the gRPC status of an Arrow Flight write, see [`flight`](crate::flight).
+    ///
+    /// It follows [`http_status_code`](Self::http_status_code) the way `prom-router` maps gRPC
+    /// statuses back to HTTP: 429 becomes `RESOURCE_EXHAUSTED`, 503 `UNAVAILABLE`, other 4xx
+    /// `INVALID_ARGUMENT`, and 5xx `INTERNAL`. Only an [`IngestError::PayloadTooLarge`] carries
+    /// the limit that makes `prom-router` split its batches, so other 413s, such as one batch with
+    /// more samples than a table holds, become `INVALID_ARGUMENT` instead of a retry.
+    ///
+    /// An error that says what was written despite it, such as [`Error::SeriesLimit`], carries
+    /// the written samples in the
+    /// [`WRITTEN_SAMPLES_HEADER`](prometheus_ingest::WRITTEN_SAMPLES_HEADER) metadata.
+    #[must_use]
+    pub fn grpc_status(&self) -> tonic::Status {
+        if let Self::Ingest(e) = self {
+            return e.grpc_status();
+        }
+        let message = self.to_string();
+        let mut status = match self.http_status_code() {
+            429 => tonic::Status::resource_exhausted(message),
+            503 => tonic::Status::unavailable(message),
+            400..=499 => tonic::Status::invalid_argument(message),
+            _ => tonic::Status::internal(message),
+        };
+        if let Some(written) = self.written() {
+            status.metadata_mut().insert(
+                prometheus_ingest::WRITTEN_SAMPLES_HEADER,
+                tonic::metadata::MetadataValue::from(written.written_samples),
+            );
+        }
+        status
+    }
+
     /// Returns what was written despite the error, for the Remote Write 2.0 response headers.
     #[must_use]
     pub fn written(&self) -> Option<Rw2ResponseHeaders> {
@@ -309,5 +341,116 @@ mod tests {
         for (error, code) in cases {
             assert_eq!(error.http_status_code(), code, "{error}");
         }
+    }
+
+    #[test]
+    fn grpc_status_says_what_was_written() {
+        let status = Error::SeriesLimit {
+            tenant_id: "a".into(),
+            rejected_series: 1,
+            rejected_samples: 2,
+            written: Rw2ResponseHeaders {
+                written_samples: 7,
+                ..Rw2ResponseHeaders::default()
+            },
+        }
+        .grpc_status();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        let written = status
+            .metadata()
+            .get(prometheus_ingest::WRITTEN_SAMPLES_HEADER)
+            .expect("written samples");
+        assert_eq!(written.to_str().unwrap(), "7");
+
+        let status = Error::DecodersBusy.grpc_status();
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            status
+                .metadata()
+                .get(prometheus_ingest::WRITTEN_SAMPLES_HEADER)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn maps_to_grpc_statuses_the_way_the_router_maps_them_back() {
+        use prometheus_storage::Error as S;
+        use tonic::Code;
+        const MAX_BATCH_BYTES_HEADER: &str = "x-prometheus-max-batch-bytes";
+
+        let cases = [
+            // 429.
+            (
+                Error::RequestMemoryFull { limit: 1 },
+                Code::ResourceExhausted,
+            ),
+            (Error::DecodersBusy, Code::ResourceExhausted),
+            (Error::Storage(S::TooManyTenants), Code::ResourceExhausted),
+            // 503.
+            (Error::Closed, Code::Unavailable),
+            (
+                Error::LocalPartsFull { used: 2, limit: 1 },
+                Code::Unavailable,
+            ),
+            (
+                Error::BodyTimeout(Duration::from_secs(1)),
+                Code::Unavailable,
+            ),
+            (
+                Error::FlushBehind {
+                    tenant_id: "a".into(),
+                    age: Duration::from_secs(60),
+                    limit: Duration::from_secs(30),
+                },
+                Code::Unavailable,
+            ),
+            // Other 4xx, and 413s that splitting cannot fix.
+            (Error::BodyRead("x".into()), Code::InvalidArgument),
+            (Error::Storage(S::SeriesFull), Code::InvalidArgument),
+            (
+                Error::RequestTooLarge { bytes: 2, limit: 1 },
+                Code::InvalidArgument,
+            ),
+            (Error::Storage(S::AppenderFull), Code::InvalidArgument),
+            (
+                Error::Storage(S::LimitExceeded("label set size")),
+                Code::InvalidArgument,
+            ),
+            // 5xx.
+            (Error::Storage(S::UnknownSeries), Code::Internal),
+            (Error::Io(std::io::Error::other("x")), Code::Internal),
+            // Ingest errors map themselves.
+            (
+                Error::Ingest(IngestError::InvalidRequest("x".into())),
+                Code::InvalidArgument,
+            ),
+            (
+                Error::Ingest(IngestError::RateLimited("x".into())),
+                Code::ResourceExhausted,
+            ),
+        ];
+        for (error, code) in cases {
+            let status = error.grpc_status();
+            assert_eq!(status.code(), code, "{error}");
+            assert!(
+                status.metadata().get(MAX_BATCH_BYTES_HEADER).is_none(),
+                "{error}"
+            );
+            assert!(
+                status
+                    .metadata()
+                    .get(prometheus_ingest::WRITTEN_SAMPLES_HEADER)
+                    .is_none(),
+                "{error}"
+            );
+        }
+
+        // Only a batch over the limit names it, so that `prom-router` splits its batches.
+        let status = Error::Ingest(IngestError::PayloadTooLarge { limit: 4096 }).grpc_status();
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(
+            status.metadata().get(MAX_BATCH_BYTES_HEADER).unwrap(),
+            "4096"
+        );
     }
 }

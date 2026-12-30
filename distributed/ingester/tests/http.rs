@@ -24,7 +24,9 @@ use axum::http::{HeaderValue, Request, StatusCode};
 use common::{Series, TempDir, rw2_body};
 use prometheus_ingest::{RW2_ACCEPT, RW2_ACCEPT_ENCODING, RW2_CONTENT_TYPE};
 use prometheus_ingester::http::{AppState, Readiness, TENANT_HEADER, router};
-use prometheus_ingester::{DECODER_RETAINED_BYTES, Ingester, IngesterConfig};
+use prometheus_ingester::{
+    DECODER_RETAINED_BYTES, FLIGHT_FRAME_OVERHEAD, Ingester, IngesterConfig,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tower::ServiceExt;
@@ -587,8 +589,9 @@ async fn bodies_of_many_frames_are_put_together() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bodies_without_a_length_fit_a_small_tenant_share() {
     let dir = TempDir::new("http-small-share");
-    // Less than one piece of 64 KiB.
-    let (state, ingester) = setup(&dir, |c| c.max_tenant_request_bytes = 32 << 10);
+    // The least share that reads an Arrow Flight frame: two frames of 64 KiB and a byte each.
+    let share = 2 * (FLIGHT_FRAME_OVERHEAD + 1);
+    let (state, ingester) = setup(&dir, |c| c.max_tenant_request_bytes = share);
     let addr = serve(state).await;
     let small = rw2_body(&[Series {
         labels: UP,
@@ -599,8 +602,8 @@ async fn bodies_without_a_length_fit_a_small_tenant_share() {
     assert_eq!(ingester.request_bytes(), 0);
 
     // A body over the share fails once it gets there, with 413.
-    let large = many_samples(0, 10_000);
-    assert!(large.len() > 32 << 10);
+    let large = many_samples(0, 40_000);
+    assert!(large.len() > share);
     let status = write_chunked(addr, "team-a", &large, 1_000).await;
     assert_eq!(status, "HTTP/1.1 413 Payload Too Large");
     assert_eq!(ingester.request_bytes(), 0);

@@ -4,10 +4,12 @@ WAL-less ingester (`prom-ingester`) for Distributed Prometheus.rs (#23, part of 
 `prometheus-distributed ingest` from [`distributed/cli`](../cli).
 
 ```text
-POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / MemTable
-                                                            │ every --ingester.part-interval
-                                                            ▼
-                                  <storage.path>/parts/<tenant_id>/<seq>.vortex
+POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ──────────┐
+                                                                 ▼
+prom-router ─▶ Arrow Flight do_put (IngestAPI) ─▶ IPC batch ─▶ Tenants / MemTable
+                                                                 │ every --ingester.part-interval
+                                                                 ▼
+                                       <storage.path>/parts/<tenant_id>/<seq>.vortex
 ```
 
 - Remote Write 2.0 bodies are decoded straight into `chunk_hot_variant_v1` Arrow batches and
@@ -17,6 +19,55 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
   Native histograms and exemplars are validated but not stored yet: they are counted as 0 written,
   and a request that holds only them still returns 204
   ([#58](https://github.com/prometheus-community/prometheus.rs/issues/58)).
+- `prom-router` decodes Remote Write 2.0 and OTAP once, at the edge, and sends each ingester its
+  share as `chunk_hot_variant_v1` Arrow batches over Arrow Flight `do_put` on
+  `--flight.listen-address` (default `0.0.0.0:9095`, `none` turns it off), in the `IngestAPI`
+  format of `prometheus-ingest`. The ingester reads their IPC buffers into Arrow arrays and
+  commits them as they are, without decompressing, decoding protobuf, or building a batch, which
+  takes about a third of the CPU of a Remote Write request of the same series (see
+  Benchmarks). The tenant comes from the `FlightDescriptor` and `x-scope-orgid`, which must
+  agree. Each batch is acknowledged with the samples written, and errors map to gRPC the way
+  `prom-router` maps them back to HTTP: 429 to `RESOURCE_EXHAUSTED`, 503 to `UNAVAILABLE`, other
+  4xx to `INVALID_ARGUMENT`. HA replica labels are not dropped from these batches; whoever builds
+  them must drop them. Only `do_put` is served: other Flight methods fail with `UNIMPLEMENTED`
+  before their request is read, and a frame whose `FlightDescriptor` has more path segments than
+  the `IngestAPI` path and a tenant fails with `INVALID_ARGUMENT` before it is decoded.
+- Arrow Flight streams share the request memory with HTTP writes, and are admitted the same way:
+  - Before reading each frame, a stream reserves enough to read and decode the largest frame it
+    accepts, twice `--flight.max-batch-bytes` (default 4MiB) plus 64KiB, so a burst of streams
+    never holds more than the request memory, and a stream that holds a frame never waits for
+    more. Once the frame arrived it keeps the frame, and as much again for what decoding copies,
+    until its batch is committed. A stream's read buffer keeps the size of its largest frame, so
+    a smaller frame after a larger one keeps the larger one's size instead of its own copy. A
+    frame must arrive within 30s. The first frame is charged to the tenant of `x-scope-orgid`, or
+    the default tenant, and later frames to the tenant of the `FlightDescriptor`.
+  - Frames are decoded and committed on blocking threads, each holding one of the decode slots
+    that HTTP writes take too, so that a costly batch does not hold up the workers that serve
+    connections.
+  - Each stream runs on a task of its own, so that its timeouts fire and its memory is returned
+    even when HTTP/2 flow control stops sending its acknowledgments. A stream whose client does
+    not read an acknowledgment for 30s fails with `UNAVAILABLE`.
+  - When memory is short after a batch was acknowledged, a stream checks without waiting whether
+    the client ended it, and checks again if no memory was freed in time, so that the end of a
+    stream whose batches were written is not an error.
+  - Once the ingester stops being ready for shutdown, open streams refuse further batches with
+    `UNAVAILABLE`.
+  - A batch whose new series are over the tenant's series limit fails with `INVALID_ARGUMENT`,
+    and the `x-prometheus-written-samples` metadata says how many of its samples were written.
+  - A larger batch is rejected before it is read, with `RESOURCE_EXHAUSTED` and the
+    `x-prometheus-max-batch-bytes` metadata, from which `prom-router` learns the limit and splits
+    its batches without failing the write.
+  - Batches are committed on blocking threads holding the same decode slots as HTTP writes, so
+    committing never occupies the threads that serve connections.
+  - Waiting for memory, also for the tenant's half of it, or for a slot ends after 1s with
+    `RESOURCE_EXHAUSTED`, which `prom-router` answers with 429.
+  - A connection may have `--flight.max-concurrent-streams` (default 64) streams open, and HTTP/2
+    flow control lets a peer send at most 8MiB per connection ahead of what streams read, which
+    is the only memory a connection holds outside of the request memory. Each stream gets an
+    equal share of it (128KiB by default, at least 64KiB, past 128 streams the connection gets
+    more), so streams that wait for memory and do not read never fill the connection window and
+    stall the streams that hold memory.
+    Connections are pinged every 30s and closed after 10s without an answer.
 - Every part interval (default 10s), committed samples are cut into an immutable local `.vortex`
   part with `write`, `fsync`, and rename. Samples leave memory only once their part is durable, so
   there is no separate WAL: a crash loses the acknowledged samples that are not cut yet. While cuts
@@ -123,7 +174,6 @@ POST /api/v1/write (RW 2.0) ─▶ Rw2Decoder ─▶ PromBatch ─▶ Tenants / 
 
 Tracked in #23:
 
-- Accepting `IngestAPI` batches from `prom-router` over Arrow Flight.
 - Merging parts into L0 files, uploading them to object storage, and registering them through
   the catalog (#46). Until then, parts stay on local disk until something removes them
   (`Ingester::remove_part`).
@@ -133,10 +183,17 @@ Tracked in #23:
 
 ```sh
 mise exec -- cargo run -p prometheus-distributed -- ingest --storage.path=data/ \
-  --web.listen-address=127.0.0.1:9090
+  --web.listen-address=127.0.0.1:9090 --flight.listen-address=127.0.0.1:9095
+mise exec -- cargo run -p prometheus-distributed -- route --ingester.endpoints=http://127.0.0.1:9095 \
+  --web.listen-address=127.0.0.1:9091 --flight.listen-address=none
 ```
 
-Remote Write 2.0 then goes to the ingester on `http://127.0.0.1:9090/api/v1/write`.
+Remote Write 2.0 then goes to `prom-router` on `http://127.0.0.1:9091/api/v1/write`, or straight to
+the ingester on `http://127.0.0.1:9090/api/v1/write`.
+
+Both read the tenant from `X-Scope-OrgID`. `prom-router` sends `anonymous` when the header is
+missing, so `--ingester.default-tenant` applies only to writes straight to the ingester, over HTTP
+without `X-Scope-OrgID` or over Arrow Flight without a tenant in the header or descriptor.
 
 `GET /-/healthy` and `GET /-/ready` follow Prometheus.
 
