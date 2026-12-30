@@ -176,6 +176,8 @@ pub(crate) struct SymbolArena {
     text: String,
     /// Monotonic byte offsets into `text`; length is `num_symbols + 1` while populated.
     offsets: Vec<usize>,
+    /// Indices of the symbols that are not valid UTF-8, which `text` only has a placeholder for.
+    invalid: Vec<u32>,
 }
 
 impl SymbolArena {
@@ -183,6 +185,7 @@ impl SymbolArena {
         self.text.clear();
         self.offsets.clear();
         self.offsets.push(0);
+        self.invalid.clear();
     }
 
     pub(crate) fn reset(&mut self, max_bytes: usize, max_symbols: usize) {
@@ -194,12 +197,28 @@ impl SymbolArena {
         if self.offsets.capacity() > max_symbols + 1 {
             self.offsets.shrink_to(max_symbols + 1);
         }
+        self.invalid.clear();
+        if self.invalid.capacity() > max_symbols {
+            self.invalid.shrink_to(max_symbols);
+        }
     }
 
     #[inline]
     pub(crate) fn push(&mut self, sym: &str) {
         self.text.push_str(sym);
         self.offsets.push(self.text.len());
+    }
+
+    /// Adds a symbol that is not valid UTF-8. [`Self::get`] returns a placeholder for it.
+    fn push_invalid(&mut self) {
+        self.invalid.push(self.len() as u32);
+        self.push("\u{fffd}");
+    }
+
+    /// Indices of the symbols that are not valid UTF-8, in increasing order.
+    #[inline]
+    pub(crate) fn invalid(&self) -> &[u32] {
+        &self.invalid
     }
 
     #[inline]
@@ -228,6 +247,11 @@ impl SymbolArena {
     pub(crate) fn offsets_capacity(&self) -> usize {
         self.offsets.capacity()
     }
+
+    #[cfg(test)]
+    pub(crate) fn invalid_capacity(&self) -> usize {
+        self.invalid.capacity()
+    }
 }
 
 /// Scans top-level fields of `io.prometheus.write.v2.Request`, copying validated UTF-8 `symbols`
@@ -235,6 +259,8 @@ impl SymbolArena {
 ///
 /// Scanning top-level frames first handles arbitrary Protobuf field orderings (including `symbols`
 /// emitted after `timeseries`) without allocating per-series structures.
+///
+/// Symbols that are not valid UTF-8 are not an error here, see [`SymbolArena::invalid`].
 pub(crate) fn scan_request(
     mut raw: &[u8],
     symbols: &mut SymbolArena,
@@ -247,9 +273,10 @@ pub(crate) fn scan_request(
             4 => {
                 check_wire_type(WIRE_LEN, wire_type)?;
                 let bytes = read_len_delimited(&mut raw)?;
-                let sym = std::str::from_utf8(bytes)
-                    .map_err(|e| proto_err(format!("invalid UTF-8 in symbols: {e}")))?;
-                symbols.push(sym);
+                match std::str::from_utf8(bytes) {
+                    Ok(sym) => symbols.push(sym),
+                    Err(_) => symbols.push_invalid(),
+                }
             }
             5 => {
                 check_wire_type(WIRE_LEN, wire_type)?;
@@ -276,6 +303,7 @@ pub(crate) enum SeriesError {
     NoSamples,
     OddLabelRefs { len: usize },
     LabelRefOutOfBounds { name_ref: u32, value_ref: u32 },
+    InvalidUtf8Label { name_ref: u32, value_ref: u32 },
     EmptyLabelName,
     DuplicateLabelName { name_ref: u32 },
     EmptyMetricName,
@@ -300,6 +328,10 @@ impl SeriesError {
             } => format!(
                 "label symbol ref ({name_ref}, {value_ref}) out of bounds (symbols len {sym_len})"
             ),
+            Self::InvalidUtf8Label {
+                name_ref,
+                value_ref,
+            } => format!("label symbol ref ({name_ref}, {value_ref}) is not valid UTF-8"),
             Self::EmptyLabelName => "contains an empty label name".to_owned(),
             Self::DuplicateLabelName { name_ref } => {
                 let name = symbols.get(name_ref as usize);

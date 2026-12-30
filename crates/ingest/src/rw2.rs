@@ -46,6 +46,8 @@ const SYM_NORMAL: u8 = 1;
 const SYM_NAME: u8 = 2;
 const SYM_REPLICA: u8 = 3;
 const SYM_EMPTY: u8 = 4;
+/// Symbol is not valid UTF-8.
+const SYM_INVALID_UTF8: u8 = 5;
 
 /// Standard Remote Write 2.0 response accounting headers derived from [`IngestStats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -335,6 +337,14 @@ impl Rw2Scratch {
         self.ts_spans.clear();
         wire::scan_request(raw, &mut self.symbols, &mut self.ts_spans)?;
 
+        if on_invalid == OnInvalidSeries::Fail
+            && let Some(sym) = self.symbols.invalid().first()
+        {
+            return Err(IngestError::ProtoDecode(format!(
+                "invalid UTF-8 in symbols[{sym}]"
+            )));
+        }
+
         if !self.symbols.is_empty() && !self.symbols.get(0).is_empty() {
             return Err(IngestError::InvalidRequest(
                 "symbols[0] must be the empty string per RW 2.0 specification".to_owned(),
@@ -344,6 +354,11 @@ impl Rw2Scratch {
         let sym_len = self.symbols.len();
         self.sym_class.clear();
         self.sym_class.resize(sym_len, SYM_UNCLASSIFIED);
+        // Go does not check UTF-8 when it unmarshals the request, only in the labels of each
+        // series.
+        for &sym in self.symbols.invalid() {
+            self.sym_class[sym as usize] = SYM_INVALID_UTF8;
+        }
 
         let mut stats = IngestStats {
             series: self.ts_spans.len() as u64,
@@ -522,6 +537,12 @@ fn validate_and_prepare_labels_inner(
                 SYM_NORMAL
             };
             sym_class[k_idx] = cls;
+        }
+        if cls == SYM_INVALID_UTF8 || sym_class[v_idx] == SYM_INVALID_UTF8 {
+            return Err(SeriesError::InvalidUtf8Label {
+                name_ref: k_sym,
+                value_ref: v_sym,
+            });
         }
         if cls == SYM_EMPTY {
             return Err(SeriesError::EmptyLabelName);
@@ -1381,6 +1402,67 @@ mod tests {
     }
 
     #[test]
+    fn partial_decode_leaves_out_only_the_series_with_invalid_utf8() {
+        // Symbol 5 is not valid UTF-8. `make_req` only takes strings, so add it by hand.
+        let encode = |timeseries| {
+            let mut raw = make_req(&["", "__name__", "up", "handler", "a"], vec![]).encode_to_vec();
+            push_len_field(&mut raw, 4, b"a\xff");
+            raw.extend(make_req(&[], timeseries).encode_to_vec());
+            raw
+        };
+        let ingest = IngestConfig::default()
+            .with_replica_labels(["handler"])
+            .unwrap();
+        for config in [
+            Rw2Config::default(),
+            Rw2Config::default().with_ingest(ingest),
+        ] {
+            let mut decoder = Rw2Decoder::new(config);
+            // As a label value, a label name, the name of an empty label, and the metric name.
+            for bad in [[1, 2, 3, 5], [1, 2, 5, 4], [1, 2, 5, 0], [1, 5, 3, 4]] {
+                let raw = encode(vec![
+                    up_series(&[1, 2, 3, 4], 10),
+                    up_series(&bad, 1),
+                    // Go does not check the UTF-8 of metadata and exemplars.
+                    TestTimeSeries {
+                        metadata: Some(TestMetadata {
+                            help_ref: 5,
+                            ..Default::default()
+                        }),
+                        exemplars: vec![TestExemplar {
+                            labels_refs: vec![3, 5],
+                            ..Default::default()
+                        }],
+                        ..up_series(&[1, 2, 3, 4], 20)
+                    },
+                ]);
+                let body = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
+                let out = decoder
+                    .decode_http_partial(RW2_CONTENT_TYPE, ["snappy"], &body)
+                    .unwrap();
+                let err = out.error.unwrap();
+                assert_eq!(err.http_status_code(), 400);
+                let msg = err.to_string();
+                assert!(msg.contains("timeseries[1]"), "{bad:?}: {msg}");
+                assert!(msg.contains("not valid UTF-8"), "{bad:?}: {msg}");
+                assert_eq!(out.rejected_series, 1, "{bad:?}");
+                assert_eq!(out.stats.written_samples, 2, "{bad:?}");
+
+                let err = decoder.decode_protobuf(&raw).unwrap_err();
+                assert!(matches!(err, IngestError::ProtoDecode(_)), "{err:?}");
+            }
+
+            // The next request can use the same symbol index.
+            let req = make_req(
+                &["", "__name__", "up", "handler", "a", "b"],
+                vec![up_series(&[1, 2, 3, 5], 1)],
+            );
+            let out = decode_partial(&mut decoder, &req).unwrap();
+            assert!(out.error.is_none());
+        }
+    }
+
+    #[test]
     fn partial_decode_reports_a_bounded_error() {
         // Two-byte characters after a single-byte one, so that the cut has to move to a character
         // boundary.
@@ -1537,6 +1619,25 @@ mod tests {
         let bad_symbols = make_req(&["not_empty"], vec![]);
         let err = decode_partial(&mut decoder, &bad_symbols).unwrap_err();
         assert!(err.to_string().contains("symbols[0]"), "{err}");
+
+        let mut raw = Vec::new();
+        push_len_field(&mut raw, 4, b"\xff");
+        let body = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
+        let err = decoder
+            .decode_http_partial(RW2_CONTENT_TYPE, ["snappy"], &body)
+            .unwrap_err();
+        assert!(err.to_string().contains("symbols[0]"), "{err}");
+
+        // Many invalid symbols do not pin memory in the decoder.
+        let mut raw = vec![0x22, 0x00];
+        for _ in 0..MAX_RETAINED_SYMBOLS * 3 {
+            push_len_field(&mut raw, 4, b"\xff");
+        }
+        let body = snap::raw::Encoder::new().compress_vec(&raw).unwrap();
+        decoder
+            .decode_http_partial(RW2_CONTENT_TYPE, ["snappy"], &body)
+            .unwrap();
+        assert!(decoder.scratch.symbols.invalid_capacity() <= MAX_RETAINED_SYMBOLS);
 
         // A valid series, then one whose length runs past the end of the message.
         let mut raw =
