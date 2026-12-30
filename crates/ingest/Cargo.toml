@@ -14,6 +14,9 @@ workspace = true
 default = []
 # Optional Arrow Flight `do_put` gRPC receivers for OTAP and internal `IngestAPI` batches.
 flight = ["dep:arrow-buffer", "dep:arrow-flight", "dep:arrow-ipc", "dep:futures-util", "dep:tokio", "dep:tonic"]
+# Request memory budget and decode slots of write receivers, and decode estimates of Remote Write
+# 2.0 requests, shared by `prom-router` and `prom-ingester`.
+admission = ["dep:tokio", "tokio/sync"]
 
 [dependencies]
 arrow-array.workspace = true
@@ -37,7 +40,7 @@ parquet-variant.workspace = true
 parquet-variant-compute.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 name = "rw2_decode"

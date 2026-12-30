@@ -6,6 +6,7 @@ Decodes wire metric payloads (Remote Write `2.0-rc.7` and OTAP) directly into ca
 
 ## Features
 
+- `admission` (optional): enables the `admission` module, the request memory budget and decode slots of write receivers (`RequestBudget`) and the decode estimates of Remote Write 2.0 requests (`DecodeReservation`), shared by `prom-router` and `prom-ingester` so that both bound request memory the same way.
 - `flight` (optional): enables `OtapFlightService` (streaming OTAP batches into `OtapBatchSink`) and `IngestFlightService` (Prometheus `IngestAPI` over Arrow Flight `do_put`, streaming `chunk_hot_variant_v1` `IngestRequest`s into `IngestSink`).
 
 ## Remote Write 2.0 version

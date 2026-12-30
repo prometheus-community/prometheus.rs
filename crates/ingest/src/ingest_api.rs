@@ -46,14 +46,12 @@ use prometheus_schema::{COL_SAMPLES, SchemaConfig, hot_variant_schema, validate_
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::TENANT_HEADER;
 use crate::decompress::DEFAULT_MAX_BODY_BYTES;
 use crate::error::{GRPC_PAYLOAD_LIMIT_HEADER, IngestError};
 
 /// `FlightDescriptor::path[0]` marker identifying Prometheus `IngestAPI` v1 streams.
 pub const INGEST_API_PATH: &str = "prometheus.ingest.v1";
-
-/// HTTP and gRPC metadata header name carrying the tenant identifier.
-pub const TENANT_HEADER: &str = "x-scope-orgid";
 
 /// Fallback tenant identifier used when neither descriptor path nor request metadata supplies one.
 pub const DEFAULT_TENANT_ID: &str = "anonymous";

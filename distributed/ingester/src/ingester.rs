@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
+use prometheus_ingest::admission::RequestBudget;
 use prometheus_ingest::{
     Rw2Decoder, Rw2ResponseHeaders, parse_content_encoding, parse_rw2_content_type,
 };
@@ -104,6 +105,8 @@ pub struct Ingester {
     ///
     /// [`DECODER_RETAINED_BYTES`]: crate::DECODER_RETAINED_BYTES
     decoders: Mutex<Vec<Rw2Decoder>>,
+    /// Memory and decode slots of write requests, which the server that reads them takes from.
+    requests: Arc<RequestBudget>,
     /// Woken when sealed tables are waiting or memory runs low, so that they are written before the
     /// next tick.
     flush_needed: Arc<tokio::sync::Notify>,
@@ -295,6 +298,7 @@ impl Ingester {
         let parts = LocalParts::open(&config.data_dir)?;
         let tenants = Tenants::new(config.rw2.ingest().schema().clone(), config.limits);
         let cut_runtime = CutRuntime::new(config.cut_threads)?;
+        let requests = Arc::new(RequestBudget::new(&config.request_limits()));
         let writers = Arc::new(Semaphore::new(config.max_concurrent_cuts));
         let evictions = Arc::new(Semaphore::new(config.cut_threads));
         let parts = Arc::new(parts);
@@ -314,6 +318,7 @@ impl Ingester {
             spawned: std::sync::atomic::AtomicUsize::new(0),
         });
         Ok(Self {
+            requests,
             config,
             tenants,
             parts,
@@ -362,7 +367,7 @@ impl Ingester {
     ///
     /// This does not bound the memory of requests: the caller that reads request bodies enforces
     /// [`IngesterConfig::max_request_bytes`] and [`IngesterConfig::max_tenant_request_bytes`], and
-    /// limits how many requests are decoded at a time. Here,
+    /// limits how many requests are decoded at a time, see [`requests`](Self::requests). Here,
     /// [`IngesterConfig::max_concurrent_decodes`] only bounds the decoders kept between requests.
     pub fn push_rw2<'a>(
         &self,
@@ -406,6 +411,44 @@ impl Ingester {
                 rejected_series: staged.rejected_series,
                 rejected_samples: staged.rejected_samples,
                 written,
+            });
+        }
+        Ok(written)
+    }
+
+    /// Commits the samples of a `chunk_hot_variant_v1` batch for `tenant_id`, such as one that
+    /// `prom-router` decoded and routed to this ingester, and returns how many were written.
+    ///
+    /// The batch is written as it is: unlike [`push_rw2`](Self::push_rw2), no labels are dropped,
+    /// so HA replica labels must already be removed by whoever built it. Its schema is checked
+    /// first, even if it has no rows, and its rows as they are committed. An invalid batch fails
+    /// with a storage error that [`Error::http_status_code`] maps to 400.
+    ///
+    /// Like [`push_rw2`](Self::push_rw2), it commits all samples of the batch or none, with one
+    /// exception: new series that do not fit in the tenant's series memory are left out, the
+    /// samples of the other series are committed, and it fails with [`Error::SeriesLimit`], whose
+    /// [`written`](Error::written) count says how many were. It also fails before committing in
+    /// the same cases as [`push_rw2`](Self::push_rw2), and takes no request memory and no decode
+    /// slot either. It copies the samples on the calling thread, so async callers should run it
+    /// with [`tokio::task::spawn_blocking`].
+    pub fn push_chunk_batch(&self, tenant_id: &str, batch: &RecordBatch) -> Result<u64> {
+        validate_tenant_id(tenant_id)?;
+        // A schema error of the storage maps to 500, as it means a batch that the ingester built
+        // is wrong. This batch came from the caller.
+        prometheus_schema::validate_schema(batch.schema().as_ref())
+            .map_err(|e| prometheus_storage::Error::InvalidBatch(e.to_string()))?;
+        self.room(tenant_id, true)?;
+        let staged = self.commit_chunk_batch(tenant_id, batch)?;
+        let written = staged.accepted_samples as u64;
+        if staged.rejected_series > 0 {
+            return Err(Error::SeriesLimit {
+                tenant_id: tenant_id.to_owned(),
+                rejected_series: staged.rejected_series,
+                rejected_samples: staged.rejected_samples,
+                written: Rw2ResponseHeaders {
+                    written_samples: written,
+                    ..Rw2ResponseHeaders::default()
+                },
             });
         }
         Ok(written)
@@ -517,10 +560,17 @@ impl Ingester {
     }
 
     /// Fails with the error that a push would return right away because local parts or memory are
-    /// full, or because the tenant's samples wait too long for a part.
+    /// full, or because the tenant's samples wait too long for a part, so that callers can reject a
+    /// request before reading it.
     ///
-    /// Local parts that need a recount are recounted on the calling thread if `recount_now`, and
-    /// otherwise in the background, rejecting the request until then.
+    /// It does not block, so async code can call it: local parts that need a recount are recounted
+    /// in the background, and until then the request is rejected.
+    pub fn check_room(&self, tenant_id: &str) -> Result<()> {
+        self.room(tenant_id, false)
+    }
+
+    /// Like [`check_room`](Self::check_room), but recounts local parts on the calling thread if
+    /// `recount_now`.
     fn room(&self, tenant_id: &str, recount_now: bool) -> Result<()> {
         if self.is_closed() {
             return Err(Error::Closed);
@@ -590,6 +640,15 @@ impl Ingester {
             }
         }
         Ok(())
+    }
+
+    /// Returns the memory and decode slots of write requests, of
+    /// [`IngesterConfig::request_limits`]. A server that reads requests for this ingester takes
+    /// their memory from it, so that requests and samples stay within
+    /// [`IngesterConfig::set_memory_bytes`] together.
+    #[must_use]
+    pub fn requests(&self) -> &Arc<RequestBudget> {
+        &self.requests
     }
 
     /// Returns `true` while local parts take up [`IngesterConfig::max_local_bytes`], so that the
@@ -995,6 +1054,13 @@ impl Ingester {
         self.parts.bytes()
     }
 
+    /// Returns the memory that write requests have reserved while they are read and decoded, see
+    /// [`IngesterConfig::max_request_bytes`].
+    #[must_use]
+    pub fn request_bytes(&self) -> usize {
+        self.requests.reserved_bytes()
+    }
+
     /// Returns the memory used by the samples and series of all tenants.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
@@ -1318,7 +1384,7 @@ mod tests {
         let _ = flush_was_requested(&ingester).await;
         // A tenant without samples is rejected before decoding, because all tenants' memory is
         // within its headroom.
-        let err = ingester.room("b", false).unwrap_err();
+        let err = ingester.check_room("b").unwrap_err();
         assert!(
             matches!(err, Error::Storage(prometheus_storage::Error::TotalFull)),
             "{err}"
@@ -1347,7 +1413,7 @@ mod tests {
             table.register("up", [("job", job.as_str())]).unwrap();
         }
         let _ = flush_was_requested(&ingester).await;
-        let err = ingester.room("a", false).unwrap_err();
+        let err = ingester.check_room("a").unwrap_err();
         assert!(matches!(err, Error::TenantOverShare { .. }), "{err}");
         assert!(
             !flush_was_requested(&ingester).await,
@@ -1388,20 +1454,20 @@ mod tests {
         let ingester = Ingester::open(config).unwrap();
 
         commit(&ingester, "a", 1_000);
-        ingester.room("a", false).unwrap();
+        ingester.check_room("a").unwrap();
         assert!(!ingester.is_flush_behind());
 
         // No cut ran, as if every one had failed.
         std::thread::sleep(Duration::from_millis(100));
-        let err = ingester.room("a", false).unwrap_err();
+        let err = ingester.check_room("a").unwrap_err();
         assert!(matches!(err, Error::FlushBehind { .. }), "{err}");
         assert_eq!(err.http_status_code(), 503);
         // Tenants without samples waiting are not affected.
-        ingester.room("b", false).unwrap();
+        ingester.check_room("b").unwrap();
         assert!(ingester.is_flush_behind());
 
         ingester.cut_parts().await.unwrap();
-        ingester.room("a", false).unwrap();
+        ingester.check_room("a").unwrap();
         assert_eq!(ingester.unflushed_age(), Duration::ZERO);
         assert!(!ingester.is_flush_behind());
     }
@@ -1540,7 +1606,7 @@ mod tests {
         // No cut runs while the tenant writes nothing, and then it writes again.
         std::thread::sleep(Duration::from_millis(100));
         commit(&ingester, "a", 2_000);
-        ingester.room("a", false).unwrap();
+        ingester.check_room("a").unwrap();
         assert!(ingester.unflushed_age() < Duration::from_millis(50));
     }
 
@@ -1558,7 +1624,7 @@ mod tests {
         assert!(ingester.is_flush_behind());
         assert_eq!(ingester.flush_sealed().await.unwrap().parts, 1);
         assert_eq!(ingester.unflushed_age(), Duration::ZERO);
-        ingester.room("a", false).unwrap();
+        ingester.check_room("a").unwrap();
     }
 
     #[tokio::test]
@@ -1622,7 +1688,7 @@ mod tests {
         assert_eq!(ingester.tenants.sample_bytes(), 0);
         let _ = flush_was_requested(&ingester).await;
         for tenant in ["s0", "b"] {
-            let err = ingester.room(tenant, false).unwrap_err();
+            let err = ingester.check_room(tenant).unwrap_err();
             assert!(
                 matches!(err, Error::Storage(prometheus_storage::Error::TotalFull)),
                 "{err}"

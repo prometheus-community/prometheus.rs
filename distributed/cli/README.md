@@ -9,7 +9,7 @@ Each distributed role lives in its own library crate under [`distributed`](../) 
 | Command | Cargo feature | Status |
 | :--- | :--- | :--- |
 | `route` | `router` | Implemented via [`distributed/router`](../router). |
-| `ingest` | `ingester` | Placeholder tracked in [#23](https://github.com/prometheus-community/prometheus.rs/issues/23). |
+| `ingest` | `ingester` | Implemented via [`distributed/ingester`](../ingester), serving the [`distributed/router`](../router) HTTP endpoints with the ingester as their only shard. |
 | `query` | `querier` | Placeholder tracked in [#24](https://github.com/prometheus-community/prometheus.rs/issues/24). |
 | `compact` | `compactor` | Placeholder tracked in [#25](https://github.com/prometheus-community/prometheus.rs/issues/25). |
 

@@ -43,6 +43,12 @@ pub enum IngestError {
         limit: usize,
     },
 
+    /// The request can never be written, for example because it holds more samples than one
+    /// table of the receiver, but no byte limit says how to split it, unlike
+    /// [`PayloadTooLarge`](Self::PayloadTooLarge). Maps to 413, which senders do not retry.
+    #[error("request too large: {0}")]
+    TooLarge(String),
+
     /// Decoding needed more than a limit that the caller tightened for this request, below the
     /// configured one, allows. See [`DecodeLimits`](crate::DecodeLimits).
     ///
@@ -95,7 +101,7 @@ impl IngestError {
     pub const fn http_status_code(&self) -> u16 {
         match self {
             Self::UnsupportedContentType(_) | Self::UnsupportedContentEncoding(_) => 415,
-            Self::PayloadTooLarge { .. } => 413,
+            Self::PayloadTooLarge { .. } | Self::TooLarge(_) => 413,
             Self::RateLimited(_) | Self::DecodeLimitExceeded { .. } => 429,
             Self::Unavailable(_) => 503,
             Self::Decompress(_) | Self::ProtoDecode(_) | Self::InvalidRequest(_) => 400,
@@ -127,6 +133,7 @@ impl IngestError {
             | Self::Decompress(_)
             | Self::ProtoDecode(_)
             | Self::InvalidRequest(_)
+            | Self::TooLarge(_)
             | Self::Schema(prometheus_schema::Error::InvalidData(_)) => {
                 tonic::Status::invalid_argument(self.to_string())
             }
@@ -150,6 +157,10 @@ mod tests {
             ),
             (IngestError::UnsupportedContentEncoding("br".into()), 415),
             (IngestError::PayloadTooLarge { limit: 128 }, 413),
+            (
+                IngestError::TooLarge("more samples than a table".into()),
+                413,
+            ),
             (
                 IngestError::DecodeLimitExceeded {
                     kind: DecodeLimit::DecodedBytes,
@@ -206,6 +217,10 @@ mod tests {
                     limit: 128,
                 },
                 Code::ResourceExhausted,
+            ),
+            (
+                IngestError::TooLarge("more samples than a table".into()),
+                Code::InvalidArgument,
             ),
             (
                 IngestError::Decompress("corrupt".into()),

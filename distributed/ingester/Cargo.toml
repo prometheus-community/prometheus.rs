@@ -10,9 +10,15 @@ readme = "README.md"
 keywords = ["prometheus", "ingester", "remote-write", "distributed"]
 categories = ["database-implementations"]
 
+[features]
+default = []
+# `LocalForwarder`, which makes an in-process ingester the shard of a `prometheus-router` `Router`.
+router = ["dep:prometheus-router"]
+
 [dependencies]
 arrow-array.workspace = true
-prometheus-ingest.workspace = true
+prometheus-ingest = { workspace = true, features = ["admission"] }
+prometheus-router = { workspace = true, optional = true }
 prometheus-schema.workspace = true
 prometheus-storage.workspace = true
 prometheus-vortex.workspace = true
@@ -20,6 +26,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+axum.workspace = true
 benchfmt.workspace = true
 parquet-variant.workspace = true
 parquet-variant-compute.workspace = true
@@ -27,6 +34,7 @@ serde.workspace = true
 serde_json.workspace = true
 snap.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
 
 [[bench]]
 name = "push"

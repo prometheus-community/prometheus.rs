@@ -17,7 +17,7 @@ arrow-select.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 parquet-variant.workspace = true
-prometheus-ingest = { workspace = true, features = ["flight"] }
+prometheus-ingest = { workspace = true, features = ["admission", "flight"] }
 prometheus-schema.workspace = true
 thiserror.workspace = true
 # Declare `tokio` directly without workspace features (matching `crates/ingest/Cargo.toml`)

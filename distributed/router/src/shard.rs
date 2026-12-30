@@ -542,6 +542,10 @@ pub fn partition_batch_by_shard(
     if rows == 0 {
         return Ok(Vec::new());
     }
+    // With one peer every row goes to it, so skip hashing and copying them.
+    if peers.len() == 1 {
+        return Ok(vec![(0, batch.clone())]);
+    }
 
     if shard_by_labels.is_unbucketed_metric_name_only() {
         return partition_by_metric_name(tenant_id, batch, peers, router);
@@ -889,6 +893,7 @@ fn gather_shard_batches(
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig, compute_series_id};
@@ -1333,6 +1338,52 @@ mod tests {
             empty_row_peers.len() >= 2,
             "empty metric-name rows should fall back to series_id and spread across peers"
         );
+    }
+
+    #[test]
+    fn one_peer_gets_the_whole_batch_without_hashing_or_copying() {
+        struct NeverRouter;
+        impl ShardRouter for NeverRouter {
+            fn route(&self, _: &str, _: ShardKey<'_>, _: &[Peer]) -> Option<usize> {
+                panic!("one peer needs no hashing");
+            }
+        }
+        let mut builder = ChunkBatchBuilder::new(SchemaConfig::default());
+        for job in ["api", "web"] {
+            builder
+                .push_series("up", [("job", job)], [Sample::new(1_000, 1.0)])
+                .unwrap();
+        }
+        let batch = builder.finish().unwrap().batch;
+        for shard_cfg in [
+            ShardByLabels::default(),
+            ShardByLabels::new(["__name__"]).unwrap(),
+            ShardByLabels::new(["job"]).unwrap(),
+        ] {
+            let parts =
+                partition_batch_by_shard("t1", &batch, &test_peers(1), &NeverRouter, &shard_cfg)
+                    .unwrap();
+            assert_eq!(parts.len(), 1);
+            let (peer, part) = &parts[0];
+            assert_eq!(*peer, 0);
+            assert_eq!(part.num_rows(), batch.num_rows());
+            // The same buffers, not a copy.
+            for (got, want) in part.columns().iter().zip(batch.columns()) {
+                assert!(Arc::ptr_eq(got, want));
+            }
+        }
+        // An invalid batch is still rejected.
+        let invalid = RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
+        assert!(matches!(
+            partition_batch_by_shard(
+                "t1",
+                &invalid,
+                &test_peers(1),
+                &NeverRouter,
+                &ShardByLabels::default()
+            ),
+            Err(RouterError::InvalidBatch(_))
+        ));
     }
 
     #[test]

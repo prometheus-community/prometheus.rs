@@ -152,6 +152,19 @@ pub trait ShardForwarder: Send + Sync {
     /// Prunes cached per-peer transport state (such as pooled channels and learned batch limits)
     /// for endpoints no longer present in `peers`.
     fn retain_peers(&self, _peers: &[Peer]) {}
+
+    /// Rejects a write of `tenant_id` before its body is read, when the peers are known to refuse
+    /// it, so that a rejected request costs no memory or CPU. The error's HTTP status is the
+    /// response's. Accepts every write by default, as remote peers answer for themselves.
+    fn admit(&self, _tenant_id: &str) -> Result<(), IngestError> {
+        Ok(())
+    }
+
+    /// Returns why the peers cannot take writes now, which fails `/-/ready` so that senders or a
+    /// load balancer write elsewhere. Ready by default.
+    fn readiness(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 fn prune_stale_endpoints<V>(map: &RwLock<HashMap<String, V>>, is_live: &impl Fn(&str) -> bool) {

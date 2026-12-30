@@ -122,10 +122,12 @@ impl RouterError {
                 if failures.iter().any(|f| is_internal_error(&f.error)) {
                     return 500;
                 }
-                if failures
-                    .iter()
-                    .any(|f| matches!(f.error, IngestError::PayloadTooLarge { .. }))
-                {
+                if failures.iter().any(|f| {
+                    matches!(
+                        f.error,
+                        IngestError::PayloadTooLarge { .. } | IngestError::TooLarge(_)
+                    )
+                }) {
                     return 413;
                 }
                 failures.first().map_or(500, |f| f.error.http_status_code())
@@ -178,6 +180,12 @@ impl RouterError {
                     _ => None,
                 }) {
                     return IngestError::PayloadTooLarge { limit };
+                }
+                if failures
+                    .iter()
+                    .any(|f| matches!(f.error, IngestError::TooLarge(_)))
+                {
+                    return IngestError::TooLarge(detail);
                 }
                 if failures.is_empty() {
                     return IngestError::Internal(detail);
@@ -255,6 +263,20 @@ impl Router {
     #[must_use]
     pub fn has_peers(&self) -> bool {
         !self.discovery.peers().is_empty()
+    }
+
+    /// Returns why the router cannot take writes now: it has no peers, or
+    /// [`ShardForwarder::readiness`] says they cannot take them.
+    pub fn readiness(&self) -> Result<(), String> {
+        if !self.has_peers() {
+            return Err("no ingester peers available".to_owned());
+        }
+        self.forwarder.readiness()
+    }
+
+    /// Rejects a write of `tenant_id` before its body is read if [`ShardForwarder::admit`] does.
+    pub fn admit(&self, tenant_id: &str) -> Result<(), IngestError> {
+        self.forwarder.admit(tenant_id)
     }
 
     /// Partitions `batch` across the current peer snapshot according to [`Self::shard_by_labels`]
@@ -450,6 +472,19 @@ mod tests {
         assert!(matches!(
             too_large.into_ingest_error(),
             IngestError::PayloadTooLarge { limit: 1024 }
+        ));
+
+        let never_fits = RouterError::PartialFailure {
+            written_samples: 0,
+            failures: vec![shard_failure(
+                "ingester-0",
+                IngestError::TooLarge("more samples than a table".to_owned()),
+            )],
+        };
+        assert_eq!(never_fits.http_status_code(), 413);
+        assert!(matches!(
+            never_fits.into_ingest_error(),
+            IngestError::TooLarge(_)
         ));
     }
 

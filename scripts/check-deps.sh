@@ -125,13 +125,11 @@ ingester_forbidden = {
 
 distributed_role_forbidden = {
     "prometheus-router": router_forbidden,
-    # Checked automatically once `distributed/ingester` (#23) joins the workspace.
     "prometheus-ingester": ingester_forbidden,
 }
 
 cli_feature_forbidden = {
     "router": router_forbidden,
-    # Checked automatically once `ingester` (#23) wires dependencies.
     "ingester": ingester_forbidden,
 }
 

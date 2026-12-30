@@ -192,6 +192,59 @@ pub fn decoded_len_hint(encoding: Compression, compressed: &[u8]) -> Option<usiz
     }
 }
 
+/// Returns the content size the first data frame of a zstd body declares, skipping skippable
+/// frames, without decompressing.
+///
+/// Returns `None` if the frame declares no size, and for every header that decoding rejects
+/// before it allocates: a malformed header, a reserved bit, a dictionary, a window over
+/// `max_window_bytes`, or a size the bytes after the header cannot decompress to. A caller can
+/// then reserve the size at once, instead of growing its reservation as the frame decompresses.
+///
+/// The size is that of the first frame only, so a body of several frames decompresses to more.
+/// It can also exceed the decoded limit, which decoding rejects before it allocates, so cap it at
+/// that limit before reserving memory for it.
+#[must_use]
+pub fn zstd_content_len_hint(compressed: &[u8], max_window_bytes: u64) -> Option<usize> {
+    let mut cursor = compressed;
+    loop {
+        match peek_zstd_frame_header(cursor).ok()? {
+            ZstdFrameStart::Skippable { total_len } => cursor = cursor.get(total_len..)?,
+            ZstdFrameStart::Data {
+                window_size,
+                fcs,
+                dict_id,
+                reserved_bit,
+                header_len,
+            } => {
+                let fcs = fcs?;
+                if reserved_bit
+                    || dict_id != 0
+                    || window_size > max_window_bytes
+                    || !zstd_content_fits(fcs, cursor.len() - header_len)
+                {
+                    return None;
+                }
+                return usize::try_from(fcs).ok();
+            }
+        }
+    }
+}
+
+/// Most bytes one zstd block decompresses to (RFC 8878 §3.1.1.2.4).
+const ZSTD_MAX_BLOCK_BYTES: u64 = 128 << 10;
+
+/// Fewest bytes of a zstd block that decompresses to anything: a 3-byte header and at least one
+/// byte of content, as in an RLE block.
+const ZSTD_MIN_BLOCK_BYTES: u64 = 4;
+
+/// Returns whether a frame can decompress to `content` bytes from the `after_header` bytes that
+/// follow its header. Each block takes at least [`ZSTD_MIN_BLOCK_BYTES`] and decompresses to at
+/// most [`ZSTD_MAX_BLOCK_BYTES`].
+fn zstd_content_fits(content: u64, after_header: usize) -> bool {
+    let blocks = u64::try_from(after_header).unwrap_or(u64::MAX) / ZSTD_MIN_BLOCK_BYTES;
+    content <= blocks.saturating_mul(ZSTD_MAX_BLOCK_BYTES)
+}
+
 /// Parsed Zstandard frame header fields (RFC 8878 §3.1.1.1) used to enforce limits before
 /// `ruzstd::FrameDecoder::init()` allocates or reserves a RingBuffer.
 #[derive(Clone, Copy, Debug)]
@@ -204,6 +257,8 @@ enum ZstdFrameStart {
         fcs: Option<u64>,
         dict_id: u32,
         reserved_bit: bool,
+        /// Bytes of the frame header, from the magic number to the end of the content size.
+        header_len: usize,
     },
 }
 
@@ -335,12 +390,20 @@ fn peek_zstd_frame_header(input: &[u8]) -> Result<ZstdFrameStart, IngestError> {
     if single_segment {
         window_size = fcs.unwrap_or(0);
     }
+    let fcs_len = match (fcs_flag, single_segment) {
+        (0, false) => 0,
+        (0, true) => 1,
+        (1, _) => 2,
+        (2, _) => 4,
+        _ => 8,
+    };
 
     Ok(ZstdFrameStart::Data {
         window_size,
         fcs,
         dict_id,
         reserved_bit,
+        header_len: input.len() - tail.len() + fcs_len,
     })
 }
 
@@ -494,6 +557,7 @@ impl Decompressor {
                     fcs,
                     dict_id,
                     reserved_bit,
+                    header_len,
                 } => {
                     check_zstd_data_frame(
                         window_size,
@@ -501,6 +565,17 @@ impl Decompressor {
                         reserved_bit,
                         max_zstd_window_bytes,
                     )?;
+                    // Reject impossible content sizes before checking them against the limit,
+                    // like the Snappy expansion ratio, so a tiny forged header fails at once
+                    // instead of asking for a larger limit.
+                    if let Some(fcs) = fcs
+                        && !zstd_content_fits(fcs, cursor.len() - header_len)
+                    {
+                        return Err(IngestError::Decompress(format!(
+                            "zstd header declares {fcs} bytes from {} compressed bytes",
+                            cursor.len() - header_len
+                        )));
+                    }
                     self.decode_zstd_frame(
                         &mut cursor,
                         window_size,
@@ -863,14 +938,16 @@ mod tests {
     fn zstd_prechecks_fcs_and_handles_skippable_frames() {
         let mut dec = Decompressor::new();
 
-        // Header-only frame declaring Window=1 KiB and 4-byte FCS = 10 MiB (no block data).
-        // Must fail immediately with 413 from the FCS pre-check rather than 400 truncated block.
+        // Frame declaring Window=1 KiB and 4-byte FCS = 10 MiB, followed by enough zero bytes for
+        // 10 MiB of blocks but not valid ones. Must fail immediately with 413 from the FCS
+        // pre-check rather than 400 truncated block.
         let mut fcs_bomb = vec![
             0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
             0x80, // FHD: Single_Segment=0, FCS_Flag=2 (4-byte FCS)
             0x00, // Window_Descriptor: 1 KiB
         ];
         fcs_bomb.extend_from_slice(&(10u32 * 1024 * 1024).to_le_bytes());
+        fcs_bomb.resize(fcs_bomb.len() + 320, 0);
         let err = dec
             .decompress(
                 Compression::Zstd,
@@ -1028,6 +1105,112 @@ mod tests {
         );
     }
 
+    /// A zstd frame header with `fhd` and the header bytes after it, followed by `payload` zero
+    /// bytes standing in for blocks.
+    fn zstd_header(fhd: u8, rest: &[u8], payload: usize) -> Vec<u8> {
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, fhd];
+        frame.extend_from_slice(rest);
+        frame.resize(frame.len() + payload, 0);
+        frame
+    }
+
+    #[test]
+    fn zstd_content_len_hint_comes_from_the_first_data_frame() {
+        let max_window = DEFAULT_MAX_ZSTD_WINDOW_BYTES;
+        // FHD 0xe0: Single_Segment=1 with an 8-byte content size, here 1 MiB.
+        let declared = zstd_header(0xe0, &(1u64 << 20).to_le_bytes(), 1000);
+        assert_eq!(zstd_content_len_hint(&declared, max_window), Some(1 << 20));
+        // The other content size fields: 1 byte, 2 bytes plus 256, and 4 bytes.
+        let one = zstd_header(0x20, &[200], 100);
+        assert_eq!(zstd_content_len_hint(&one, max_window), Some(200));
+        let two = zstd_header(0x60, &1000u16.to_le_bytes(), 100);
+        assert_eq!(zstd_content_len_hint(&two, max_window), Some(1256));
+        let four = zstd_header(0xa0, &300_000u32.to_le_bytes(), 100);
+        assert_eq!(zstd_content_len_hint(&four, max_window), Some(300_000));
+
+        // Skippable frames before it are skipped.
+        let skip = [
+            0x50, 0x2a, 0x4d, 0x18, // Skippable magic 0x184D2A50
+            0x01, 0x00, 0x00, 0x00, // Skippable frame length = 1
+            0x00, // Skippable payload
+        ];
+        let mut with_skip = skip.to_vec();
+        with_skip.extend_from_slice(&declared);
+        assert_eq!(zstd_content_len_hint(&with_skip, max_window), Some(1 << 20));
+        // But a body of skippable frames alone declares nothing.
+        assert_eq!(zstd_content_len_hint(&skip, max_window), None);
+
+        // A frame without a content size declares nothing. `ruzstd` writes no content size.
+        let window_only = zstd_header(0x00, &[0x68], 100);
+        assert_eq!(zstd_content_len_hint(&window_only, max_window), None);
+        let encoded = ruzstd::encoding::compress_to_vec(
+            [7u8; 10_000].as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        assert_eq!(zstd_content_len_hint(&encoded, max_window), None);
+
+        // Headers that decoding rejects declare nothing: a reserved bit, a dictionary, a window
+        // over the limit, and a size the rest of the body cannot decompress to.
+        let reserved = zstd_header(0xe8, &(1u64 << 20).to_le_bytes(), 1000);
+        let dict = zstd_header(
+            0xe1,
+            &[&[42][..], &(1u64 << 20).to_le_bytes()].concat(),
+            1000,
+        );
+        let wide = zstd_header(
+            0xc0,
+            &[&[0x78][..], &(1u64 << 20).to_le_bytes()].concat(),
+            1000,
+        );
+        // Not single-segment, whose window would be its 64 MiB content size, over the window
+        // limit: FHD 0xc0 with an 8-byte content size and a 1 MiB window.
+        let forged = zstd_header(
+            0xc0,
+            &[&[0x50][..], &(64u64 << 20).to_le_bytes()].concat(),
+            10,
+        );
+        for (name, body) in [
+            ("reserved", reserved),
+            ("dict", dict),
+            ("wide", wide),
+            ("forged", forged),
+        ] {
+            assert_eq!(zstd_content_len_hint(&body, max_window), None, "{name}");
+        }
+        // Each 4 bytes after the header decompress to at most one 128 KiB block.
+        let most = zstd_header(0xe0, &(128u64 << 10).to_le_bytes(), 4);
+        assert_eq!(zstd_content_len_hint(&most, max_window), Some(128 << 10));
+        let one_more = zstd_header(0xe0, &((128u64 << 10) + 1).to_le_bytes(), 4);
+        assert_eq!(zstd_content_len_hint(&one_more, max_window), None);
+
+        assert_eq!(zstd_content_len_hint(&[0x28, 0xb5], max_window), None);
+        assert_eq!(zstd_content_len_hint(b"not zstd", max_window), None);
+    }
+
+    #[test]
+    fn zstd_rejects_content_sizes_the_body_cannot_hold() {
+        let mut dec = Decompressor::new();
+        // Declares 64 MiB in a body of a few bytes: rejected as malformed, not as too large, so
+        // that a caller does not retry it with a larger limit. Not single-segment, whose window
+        // would be its content size, over the window limit: a 1 MiB window.
+        let forged = zstd_header(
+            0xc0,
+            &[&[0x50][..], &(64u64 << 20).to_le_bytes()].concat(),
+            10,
+        );
+        let err = dec
+            .decompress(
+                Compression::Zstd,
+                &forged,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+            )
+            .unwrap_err();
+        assert!(matches!(err, IngestError::Decompress(_)), "got: {err}");
+        assert!(err.to_string().contains("declares"), "got: {err}");
+    }
+
     #[test]
     fn zstd_preparses_header_rejects_dict_and_releases_oversized_window() {
         let mut dec = Decompressor::new();
@@ -1061,6 +1244,19 @@ mod tests {
             0x29, 0x00, 0x00, // Last raw block of length 5: (5 << 3) | 1
         ];
         big_win_frame.extend_from_slice(b"hello");
+        // The window does not count against the limit on decompressed bytes.
+        assert_eq!(
+            Decompressor::new()
+                .decompress(
+                    Compression::Zstd,
+                    &big_win_frame,
+                    DEFAULT_MAX_BODY_BYTES,
+                    5,
+                    DEFAULT_MAX_ZSTD_WINDOW_BYTES,
+                )
+                .unwrap(),
+            b"hello"
+        );
         assert_eq!(
             dec.decompress(
                 Compression::Zstd,
@@ -1469,9 +1665,10 @@ mod tests {
         assert!(matches!(err, IngestError::Decompress(_)), "got: {err:?}");
         assert!(err.to_string().contains("checksum"), "got: {err}");
 
-        // Header-only frame declaring 10 MiB FCS under DEFAULT_MAX_BODY_BYTES (32 MiB) reaches the
-        // speculative reserve cap, fails on truncated blocks with 400 Decompress, and never
-        // preallocates multi-MiB capacity.
+        // A frame declaring 10 MiB FCS under DEFAULT_MAX_BODY_BYTES (32 MiB), followed by enough
+        // zero bytes for 10 MiB of blocks, so that the content-size check lets it through, but not
+        // valid ones, reaches the speculative reserve cap, fails on truncated blocks with 400
+        // Decompress, and never preallocates multi-MiB capacity.
         let mut fresh_dec = Decompressor::new();
         let mut forged_fcs = vec![
             0x28, 0xb5, 0x2f, 0xfd, // Zstd magic
@@ -1479,6 +1676,7 @@ mod tests {
             0x00, // Window_Descriptor: 1 KiB
         ];
         forged_fcs.extend_from_slice(&(10u32 * 1024 * 1024).to_le_bytes());
+        forged_fcs.resize(forged_fcs.len() + 320, 0);
         let err = fresh_dec
             .decompress(
                 Compression::Zstd,
@@ -1489,6 +1687,8 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, IngestError::Decompress(_)), "got: {err:?}");
-        assert!(fresh_dec.buf.capacity() <= 1024);
+        assert!(!err.to_string().contains("declares"), "got: {err}");
+        // At most 16 bytes per compressed byte after the header.
+        assert!(fresh_dec.buf.capacity() <= 320 * 16);
     }
 }
