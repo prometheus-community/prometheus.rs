@@ -1,0 +1,835 @@
+{
+  "prometheus_module": "github.com/prometheus/prometheus@v0.317.0",
+  "promote_resource_attributes": [
+    "env"
+  ],
+  "promote_scope_metadata": true,
+  "metrics": [
+    {
+      "name": "rpc_duration_seconds",
+      "resource_attrs": {
+        "env": "staging",
+        "service.instance.id": "pod-1",
+        "service.name": "api",
+        "service.namespace": "prod",
+        "unpromoted": "ignored"
+      },
+      "data_points": [
+        {
+          "timestamp_ns": 1700000000000000000,
+          "count": 42,
+          "sum_bits": 4623226492472524800,
+          "flags": 0,
+          "attrs": {
+            "method": "GET"
+          },
+          "quantiles": []
+        }
+      ]
+    },
+    {
+      "name": "empty_summary",
+      "data_points": [
+        {
+          "timestamp_ns": 1700000001000000000,
+          "count": 0,
+          "sum_bits": 0,
+          "flags": 0,
+          "quantiles": []
+        }
+      ]
+    },
+    {
+      "name": "http_request_duration_seconds",
+      "resource_attrs": {
+        "service.name": "gateway"
+      },
+      "scope_name": "my.scope",
+      "scope_version": "1.2.3",
+      "scope_schema_url": "https://opentelemetry.io/schemas/1.26.0",
+      "scope_attrs": {
+        "team": "core"
+      },
+      "data_points": [
+        {
+          "timestamp_ns": 1700000005000000000,
+          "count": 100,
+          "sum_bits": 4616414798036126925,
+          "flags": 0,
+          "attrs": {
+            "route": "/health"
+          },
+          "quantiles": [
+            {
+              "quantile_bits": 4602678819172646912,
+              "value_bits": 4586213658934980379
+            }
+          ]
+        },
+        {
+          "timestamp_ns": 1700000020000000000,
+          "count": 150,
+          "sum_bits": 4618779187840496435,
+          "flags": 0,
+          "attrs": {
+            "route": "/health"
+          },
+          "quantiles": [
+            {
+              "quantile_bits": 4602678819172646912,
+              "value_bits": 4588087156379966505
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "query.latency.seconds",
+      "resource_attrs": {
+        "service.name": "querier"
+      },
+      "data_points": [
+        {
+          "timestamp_ns": 1700000010000000000,
+          "count": 1000,
+          "sum_bits": 4638387860618067575,
+          "flags": 0,
+          "attrs": {
+            "engine": "promql",
+            "quantile": "from_dp_attr"
+          },
+          "quantiles": [
+            {
+              "quantile_bits": 0,
+              "value_bits": 4562254508917369340
+            },
+            {
+              "quantile_bits": 4602678819172646912,
+              "value_bits": 4587366580439587226
+            },
+            {
+              "quantile_bits": 4606281698874543309,
+              "value_bits": 4593311331947716280
+            },
+            {
+              "quantile_bits": 4606732058837280358,
+              "value_bits": 4598175219545276416
+            },
+            {
+              "quantile_bits": 4607092346807469998,
+              "value_bits": 4602678819172646912
+            },
+            {
+              "quantile_bits": 4607173411600762667,
+              "value_bits": 4608308318706860032
+            },
+            {
+              "quantile_bits": 4607182418800017408,
+              "value_bits": 4612811918334230528
+            },
+            {
+              "quantile_bits": 4502148214488346440,
+              "value_bits": 4547007122018943789
+            },
+            {
+              "quantile_bits": 4599676419421066581,
+              "value_bits": 4584304132692975288
+            },
+            {
+              "quantile_bits": 9223372036854775808,
+              "value_bits": 0
+            },
+            {
+              "quantile_bits": 4602678887892123648,
+              "value_bits": 4592590756007337001
+            },
+            {
+              "quantile_bits": 13826050924746899456,
+              "value_bits": 4593311331947716280
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "scope_clear_summary",
+      "scope_name": "svc",
+      "data_points": [
+        {
+          "timestamp_ns": 1700000012000000000,
+          "count": 2,
+          "sum_bits": 4609434218613702656,
+          "flags": 0,
+          "attrs": {
+            "otel_scope_schema_url": "dp_schema",
+            "otel_scope_version": "dp_override",
+            "route": "/health"
+          },
+          "quantiles": [
+            {
+              "quantile_bits": 4602678819172646912,
+              "value_bits": 4604930618986332160
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "special_float_summary",
+      "data_points": [
+        {
+          "timestamp_ns": 1700000015000000000,
+          "count": 9007199254740993,
+          "sum_bits": 9218868437227405312,
+          "flags": 0,
+          "attrs": {
+            "case": "inf_and_nan_vals"
+          },
+          "quantiles": [
+            {
+              "quantile_bits": 4602678819172646912,
+              "value_bits": 18442240474082181120
+            },
+            {
+              "quantile_bits": 4606281698874543309,
+              "value_bits": 9218868437227405312
+            },
+            {
+              "quantile_bits": 4607092346807469998,
+              "value_bits": 9221120237041090561
+            },
+            {
+              "quantile_bits": 4607182418800017408,
+              "value_bits": 9223372036854775808
+            }
+          ]
+        },
+        {
+          "timestamp_ns": 1700000020000000000,
+          "count": 7,
+          "sum_bits": 18442240474082181120,
+          "flags": 0,
+          "attrs": {
+            "case": "special_quantile_labels"
+          },
+          "quantiles": [
+            {
+              "quantile_bits": 9221120237041090561,
+              "value_bits": 4609434218613702656
+            },
+            {
+              "quantile_bits": 9218868437227405312,
+              "value_bits": 4612811918334230528
+            },
+            {
+              "quantile_bits": 18442240474082181120,
+              "value_bits": 13838435755002691584
+            }
+          ]
+        },
+        {
+          "timestamp_ns": 1700000025000000000,
+          "count": 3,
+          "sum_bits": 9221120237041090561,
+          "flags": 0,
+          "attrs": {
+            "case": "nan_sum"
+          },
+          "quantiles": [
+            {
+              "quantile_bits": 4602678819172646912,
+              "value_bits": 13846598529327300608
+            }
+          ]
+        },
+        {
+          "timestamp_ns": 1700000030000000000,
+          "count": 0,
+          "sum_bits": 9223372036854775808,
+          "flags": 0,
+          "attrs": {
+            "case": "neg_zero_sum"
+          },
+          "quantiles": []
+        }
+      ]
+    },
+    {
+      "name": "stale_summary",
+      "resource_attrs": {
+        "service.name": "worker"
+      },
+      "data_points": [
+        {
+          "timestamp_ns": 1700000035000000000,
+          "count": 50,
+          "sum_bits": 4636666922610458624,
+          "flags": 1,
+          "attrs": {
+            "case": "stale_zero_quantiles"
+          },
+          "quantiles": []
+        },
+        {
+          "timestamp_ns": 1700000040000000000,
+          "count": 10,
+          "sum_bits": 4638355772470722560,
+          "flags": 1,
+          "attrs": {
+            "case": "stale_multi_quantiles"
+          },
+          "quantiles": [
+            {
+              "quantile_bits": 4602678819172646912,
+              "value_bits": 4607182418800017408
+            },
+            {
+              "quantile_bits": 4606281698874543309,
+              "value_bits": 4611686018427387904
+            },
+            {
+              "quantile_bits": 4607092346807469998,
+              "value_bits": 4613937818241073152
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "expected_rows": [
+    {
+      "name": "rpc_duration_seconds_sum",
+      "timestamp_ms": 1700000000000,
+      "value_bits": 4623226492472524800,
+      "stale_nan": false,
+      "labels": {
+        "env": "staging",
+        "instance": "pod-1",
+        "job": "prod/api",
+        "method": "GET"
+      }
+    },
+    {
+      "name": "rpc_duration_seconds_count",
+      "timestamp_ms": 1700000000000,
+      "value_bits": 4631107791820423168,
+      "stale_nan": false,
+      "labels": {
+        "env": "staging",
+        "instance": "pod-1",
+        "job": "prod/api",
+        "method": "GET"
+      }
+    },
+    {
+      "name": "empty_summary_sum",
+      "timestamp_ms": 1700000001000,
+      "value_bits": 0,
+      "stale_nan": false,
+      "labels": {}
+    },
+    {
+      "name": "empty_summary_count",
+      "timestamp_ms": 1700000001000,
+      "value_bits": 0,
+      "stale_nan": false,
+      "labels": {}
+    },
+    {
+      "name": "http_request_duration_seconds_sum",
+      "timestamp_ms": 1700000005000,
+      "value_bits": 4616414798036126925,
+      "stale_nan": false,
+      "labels": {
+        "job": "gateway",
+        "otel_scope_name": "my.scope",
+        "otel_scope_schema_url": "https://opentelemetry.io/schemas/1.26.0",
+        "otel_scope_team": "core",
+        "otel_scope_version": "1.2.3",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "http_request_duration_seconds_count",
+      "timestamp_ms": 1700000005000,
+      "value_bits": 4636737291354636288,
+      "stale_nan": false,
+      "labels": {
+        "job": "gateway",
+        "otel_scope_name": "my.scope",
+        "otel_scope_schema_url": "https://opentelemetry.io/schemas/1.26.0",
+        "otel_scope_team": "core",
+        "otel_scope_version": "1.2.3",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "http_request_duration_seconds",
+      "timestamp_ms": 1700000005000,
+      "value_bits": 4586213658934980379,
+      "stale_nan": false,
+      "labels": {
+        "job": "gateway",
+        "otel_scope_name": "my.scope",
+        "otel_scope_schema_url": "https://opentelemetry.io/schemas/1.26.0",
+        "otel_scope_team": "core",
+        "otel_scope_version": "1.2.3",
+        "quantile": "0.5",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "http_request_duration_seconds_sum",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 4618779187840496435,
+      "stale_nan": false,
+      "labels": {
+        "job": "gateway",
+        "otel_scope_name": "my.scope",
+        "otel_scope_schema_url": "https://opentelemetry.io/schemas/1.26.0",
+        "otel_scope_team": "core",
+        "otel_scope_version": "1.2.3",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "http_request_duration_seconds_count",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 4639481672377565184,
+      "stale_nan": false,
+      "labels": {
+        "job": "gateway",
+        "otel_scope_name": "my.scope",
+        "otel_scope_schema_url": "https://opentelemetry.io/schemas/1.26.0",
+        "otel_scope_team": "core",
+        "otel_scope_version": "1.2.3",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "http_request_duration_seconds",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 4588087156379966505,
+      "stale_nan": false,
+      "labels": {
+        "job": "gateway",
+        "otel_scope_name": "my.scope",
+        "otel_scope_schema_url": "https://opentelemetry.io/schemas/1.26.0",
+        "otel_scope_team": "core",
+        "otel_scope_version": "1.2.3",
+        "quantile": "0.5",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "query.latency.seconds_sum",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4638387860618067575,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "from_dp_attr"
+      }
+    },
+    {
+      "name": "query.latency.seconds_count",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4652007308841189376,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "from_dp_attr"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4562254508917369340,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "0"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4587366580439587226,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "0.5"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4593311331947716280,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "0.9"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4598175219545276416,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "0.95"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4602678819172646912,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "0.99"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4608308318706860032,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "0.999"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4612811918334230528,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "1"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4547007122018943789,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "0.0000001"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4584304132692975288,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "0.3333333333333333"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 0,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "-0"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4592590756007337001,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "0.5000076293945312"
+      }
+    },
+    {
+      "name": "query.latency.seconds",
+      "timestamp_ms": 1700000010000,
+      "value_bits": 4593311331947716280,
+      "stale_nan": false,
+      "labels": {
+        "engine": "promql",
+        "job": "querier",
+        "quantile": "-0.5000076293945312"
+      }
+    },
+    {
+      "name": "scope_clear_summary_sum",
+      "timestamp_ms": 1700000012000,
+      "value_bits": 4609434218613702656,
+      "stale_nan": false,
+      "labels": {
+        "otel_scope_name": "svc",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "scope_clear_summary_count",
+      "timestamp_ms": 1700000012000,
+      "value_bits": 4611686018427387904,
+      "stale_nan": false,
+      "labels": {
+        "otel_scope_name": "svc",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "scope_clear_summary",
+      "timestamp_ms": 1700000012000,
+      "value_bits": 4604930618986332160,
+      "stale_nan": false,
+      "labels": {
+        "otel_scope_name": "svc",
+        "quantile": "0.5",
+        "route": "/health"
+      }
+    },
+    {
+      "name": "special_float_summary_sum",
+      "timestamp_ms": 1700000015000,
+      "value_bits": 9218868437227405312,
+      "stale_nan": false,
+      "labels": {
+        "case": "inf_and_nan_vals"
+      }
+    },
+    {
+      "name": "special_float_summary_count",
+      "timestamp_ms": 1700000015000,
+      "value_bits": 4845873199050653696,
+      "stale_nan": false,
+      "labels": {
+        "case": "inf_and_nan_vals"
+      }
+    },
+    {
+      "name": "special_float_summary",
+      "timestamp_ms": 1700000015000,
+      "value_bits": 18442240474082181120,
+      "stale_nan": false,
+      "labels": {
+        "case": "inf_and_nan_vals",
+        "quantile": "0.5"
+      }
+    },
+    {
+      "name": "special_float_summary",
+      "timestamp_ms": 1700000015000,
+      "value_bits": 9218868437227405312,
+      "stale_nan": false,
+      "labels": {
+        "case": "inf_and_nan_vals",
+        "quantile": "0.9"
+      }
+    },
+    {
+      "name": "special_float_summary",
+      "timestamp_ms": 1700000015000,
+      "value_bits": 9221120237041090561,
+      "stale_nan": false,
+      "labels": {
+        "case": "inf_and_nan_vals",
+        "quantile": "0.99"
+      }
+    },
+    {
+      "name": "special_float_summary",
+      "timestamp_ms": 1700000015000,
+      "value_bits": 9223372036854775808,
+      "stale_nan": false,
+      "labels": {
+        "case": "inf_and_nan_vals",
+        "quantile": "1"
+      }
+    },
+    {
+      "name": "special_float_summary_sum",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 18442240474082181120,
+      "stale_nan": false,
+      "labels": {
+        "case": "special_quantile_labels"
+      }
+    },
+    {
+      "name": "special_float_summary_count",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 4619567317775286272,
+      "stale_nan": false,
+      "labels": {
+        "case": "special_quantile_labels"
+      }
+    },
+    {
+      "name": "special_float_summary",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 4609434218613702656,
+      "stale_nan": false,
+      "labels": {
+        "case": "special_quantile_labels",
+        "quantile": "NaN"
+      }
+    },
+    {
+      "name": "special_float_summary",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 4612811918334230528,
+      "stale_nan": false,
+      "labels": {
+        "case": "special_quantile_labels",
+        "quantile": "+Inf"
+      }
+    },
+    {
+      "name": "special_float_summary",
+      "timestamp_ms": 1700000020000,
+      "value_bits": 13838435755002691584,
+      "stale_nan": false,
+      "labels": {
+        "case": "special_quantile_labels",
+        "quantile": "-Inf"
+      }
+    },
+    {
+      "name": "special_float_summary_sum",
+      "timestamp_ms": 1700000025000,
+      "value_bits": 9221120237041090561,
+      "stale_nan": false,
+      "labels": {
+        "case": "nan_sum"
+      }
+    },
+    {
+      "name": "special_float_summary_count",
+      "timestamp_ms": 1700000025000,
+      "value_bits": 4613937818241073152,
+      "stale_nan": false,
+      "labels": {
+        "case": "nan_sum"
+      }
+    },
+    {
+      "name": "special_float_summary",
+      "timestamp_ms": 1700000025000,
+      "value_bits": 13846598529327300608,
+      "stale_nan": false,
+      "labels": {
+        "case": "nan_sum",
+        "quantile": "0.5"
+      }
+    },
+    {
+      "name": "special_float_summary_sum",
+      "timestamp_ms": 1700000030000,
+      "value_bits": 9223372036854775808,
+      "stale_nan": false,
+      "labels": {
+        "case": "neg_zero_sum"
+      }
+    },
+    {
+      "name": "special_float_summary_count",
+      "timestamp_ms": 1700000030000,
+      "value_bits": 0,
+      "stale_nan": false,
+      "labels": {
+        "case": "neg_zero_sum"
+      }
+    },
+    {
+      "name": "stale_summary_sum",
+      "timestamp_ms": 1700000035000,
+      "value_bits": 9218868437227405314,
+      "stale_nan": true,
+      "labels": {
+        "case": "stale_zero_quantiles",
+        "job": "worker"
+      }
+    },
+    {
+      "name": "stale_summary_count",
+      "timestamp_ms": 1700000035000,
+      "value_bits": 9218868437227405314,
+      "stale_nan": true,
+      "labels": {
+        "case": "stale_zero_quantiles",
+        "job": "worker"
+      }
+    },
+    {
+      "name": "stale_summary_sum",
+      "timestamp_ms": 1700000040000,
+      "value_bits": 9218868437227405314,
+      "stale_nan": true,
+      "labels": {
+        "case": "stale_multi_quantiles",
+        "job": "worker"
+      }
+    },
+    {
+      "name": "stale_summary_count",
+      "timestamp_ms": 1700000040000,
+      "value_bits": 9218868437227405314,
+      "stale_nan": true,
+      "labels": {
+        "case": "stale_multi_quantiles",
+        "job": "worker"
+      }
+    },
+    {
+      "name": "stale_summary",
+      "timestamp_ms": 1700000040000,
+      "value_bits": 9218868437227405314,
+      "stale_nan": true,
+      "labels": {
+        "case": "stale_multi_quantiles",
+        "job": "worker",
+        "quantile": "0.5"
+      }
+    },
+    {
+      "name": "stale_summary",
+      "timestamp_ms": 1700000040000,
+      "value_bits": 9218868437227405314,
+      "stale_nan": true,
+      "labels": {
+        "case": "stale_multi_quantiles",
+        "job": "worker",
+        "quantile": "0.9"
+      }
+    },
+    {
+      "name": "stale_summary",
+      "timestamp_ms": 1700000040000,
+      "value_bits": 9218868437227405314,
+      "stale_nan": true,
+      "labels": {
+        "case": "stale_multi_quantiles",
+        "job": "worker",
+        "quantile": "0.99"
+      }
+    }
+  ]
+}
