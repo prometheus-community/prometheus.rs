@@ -480,7 +480,6 @@ fn otap_summaries_match_go_fixture_across_encodings() {
     ] {
         let otap = build_otap_batch(&fixture, enc);
         let (out, stats) = norm.normalize(&otap).unwrap();
-        assert_eq!(stats.skipped_summaries, 0);
         assert_eq!(stats.written_samples, expected.len() as u64);
 
         let (mut actual, distinct_ids) = extract_rows(&out);
@@ -519,7 +518,6 @@ fn otap_summaries_flight_ipc_roundtrip_matches_go_fixture() {
 
     let mut norm = OtapNormalizer::new(otap_config_for(&fixture));
     let (out, stats) = norm.normalize(&decoded).unwrap();
-    assert_eq!(stats.skipped_summaries, 0);
     assert_eq!(stats.written_samples, expected.len() as u64);
 
     let (mut actual, distinct_ids) = extract_rows(&out);

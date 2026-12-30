@@ -5096,10 +5096,9 @@ mod tests {
         let (out, stats) = norm.normalize(&otap).unwrap();
         assert_eq!(stats.written_samples, 3);
         assert_eq!(stats.skipped_exemplars, 2);
-        assert_eq!(stats.skipped_summaries, 0);
         assert_eq!(out.batch.num_rows(), 3);
 
-        // Summary-only batch converts summaries into `_sum` and `_count` with `skipped_summaries == 0`
+        // Summary-only batch converts summaries into `_sum` and `_count`
         // (consecutive points with identical `(metric_id, attrs, ts=0)` coalesce into 2 series).
         let summaries = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
@@ -5117,7 +5116,6 @@ mod tests {
         let (sum_out, sum_stats) = norm.normalize(&summary_only).unwrap();
         assert_eq!(sum_out.batch.num_rows(), 2);
         assert_eq!(sum_stats.written_samples, 2);
-        assert_eq!(sum_stats.skipped_summaries, 0);
 
         // Default config preserves `replica` labels, and `NO_RECORDED_VALUE` overrides `99.0`.
         let samples = out.batch.column(5).as_list::<i32>();
@@ -5658,7 +5656,6 @@ mod tests {
 
         let (out, stats) = OtapNormalizer::new(cfg).normalize(&otap).unwrap();
         // 1 number sample + row0 (2) + coalesced rows 1+2 (2+2 sum/count, 2 q=0, 1 q=0.5 = 7) + row3 (3) = 13 samples across 10 series.
-        assert_eq!(stats.skipped_summaries, 0);
         assert_eq!(stats.skipped_delta_samples, 0);
         assert_eq!(stats.written_samples, 13);
         assert_eq!(stats.series, 10);
@@ -5921,7 +5918,6 @@ mod tests {
             .normalize(&overwrite_batch)
             .unwrap();
         assert_eq!(stats.written_samples, 5);
-        assert_eq!(stats.skipped_summaries, 0);
 
         // 9. `max_expanded_label_bytes` enforced across summary series.
         let limited_bytes = OtapConfig::default()
@@ -6014,10 +6010,9 @@ mod tests {
             .with_replica_labels(["quantile"])
             .unwrap();
         let strip_cfg = OtapConfig::default().with_ingest(strip_ingest).unwrap();
-        let (stripped_out, stripped_stats) = OtapNormalizer::new(strip_cfg)
+        let (stripped_out, _) = OtapNormalizer::new(strip_cfg)
             .normalize(&fanout_batch)
             .unwrap();
-        assert_eq!(stripped_stats.skipped_summaries, 0);
         // `_sum`, `_count`, and all 3 quantiles collapsed into 1 bare `rpc_latency` row (same ts=0).
         assert_eq!(stripped_out.batch.num_rows(), 3);
         let hot_labels = validate_schema(stripped_out.batch.schema().as_ref()).unwrap();
@@ -6085,7 +6080,6 @@ mod tests {
         assert_eq!(multi_out.batch.num_rows(), 5);
         assert_eq!(multi_stats.series, 5);
         assert_eq!(multi_stats.written_samples, 15);
-        assert_eq!(multi_stats.skipped_summaries, 0);
     }
 
     #[test]
