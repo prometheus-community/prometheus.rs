@@ -22,19 +22,50 @@
 use std::future::Future;
 use std::hint::black_box;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
 
 use arrow_array::RecordBatch;
-use benchfmt::{ProcessAlloc, Suite};
+use benchfmt::{AllocSnapshot, AllocTracker, CountingAlloc, Suite};
 use prometheus_router::{
     ForwardError, Peer, RendezvousRouter, Router, ShardByLabels, ShardForwarder, StaticDiscovery,
 };
 use prometheus_schema::{ChunkBatchBuilder, Sample, SchemaConfig};
-use tokio::sync::Barrier;
 
-// Counts allocations across all worker threads for the concurrent `RouteBatchParallel` cases.
 #[global_allocator]
-static ALLOC: ProcessAlloc = ProcessAlloc::new();
+static ALLOC: CountingAlloc = CountingAlloc::new();
+static TOTAL_ALLOC: TotalAlloc = TotalAlloc {
+    allocs: AtomicU64::new(0),
+    bytes: AtomicU64::new(0),
+};
+
+/// Allocations of the benchmark thread and of the threads it has joined.
+///
+/// `ProcessAlloc` counts them too, but its shared counters are updated on each allocation. With
+/// about 1200 allocations per batch, `RouteBatchParallel` would mostly measure that contention.
+struct TotalAlloc {
+    allocs: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl TotalAlloc {
+    /// Adds the allocations of the calling thread. Threads call it once, before they end.
+    fn add_thread(&self) {
+        let AllocSnapshot { allocs, bytes } = ALLOC.snapshot();
+        self.allocs.fetch_add(allocs, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+impl AllocTracker for TotalAlloc {
+    fn snapshot(&self) -> AllocSnapshot {
+        let own = ALLOC.snapshot();
+        AllocSnapshot {
+            allocs: own.allocs + self.allocs.load(Ordering::Relaxed),
+            bytes: own.bytes + self.bytes.load(Ordering::Relaxed),
+        }
+    }
+}
 
 const PEERS: usize = 8;
 const PARALLEL_BATCHES: usize = 64;
@@ -96,7 +127,7 @@ fn make_router() -> Arc<Router> {
 }
 
 fn main() {
-    let mut suite = Suite::from_env("prometheus-router").with_alloc(&ALLOC);
+    let mut suite = Suite::from_env("prometheus-router").with_alloc(&TOTAL_ALLOC);
 
     for (num_series, samples_per_series) in [(16usize, 1usize), (100, 1), (1_000, 10)] {
         let batch = build_batch(num_series, samples_per_series);
@@ -126,51 +157,53 @@ fn main() {
         );
     }
 
-    // Concurrent fan-out across identical total work (`PARALLEL_BATCHES` per op) exposes lock
-    // contention on per-ingester metrics across thread counts.
+    // Identical total work (`PARALLEL_BATCHES` per op) split over OS threads, so that the time falls
+    // with the number of threads unless they wait for each other. A multi-thread Tokio runtime does
+    // not do that here: `route_batch` never yields with `NoopForwarder`, and a task woken by another
+    // one stays in the LIFO slot of that worker, where no idle worker can steal it.
+    //
+    // Each thread has its own copy of the batch, so that the router and its metrics are the only
+    // state they share.
     for threads in [1usize, 2, 4] {
-        let batch = Arc::new(build_batch(16, 1));
-        let total_bytes = (batch.get_array_memory_size() * PARALLEL_BATCHES) as u64;
+        let batches: Vec<_> = (0..threads).map(|_| build_batch(16, 1)).collect();
+        let total_bytes = (batches[0].get_array_memory_size() * PARALLEL_BATCHES) as u64;
         let router = make_router();
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(threads)
-            .build()
-            .expect("build multi-thread runtime");
+        let runtimes: Vec<_> = (0..threads)
+            .map(|_| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("build current-thread runtime")
+            })
+            .collect();
 
         suite = suite.bench(
             format!(
                 "RouteBatchParallel/peers={PEERS}/series=16/batches={PARALLEL_BATCHES}/threads={threads}"
             ),
             move |b| {
-                let warm = rt
-                    .block_on(router.route_batch(TENANT_ID, black_box(batch.as_ref())))
+                let warm = runtimes[0]
+                    .block_on(router.route_batch(TENANT_ID, black_box(&batches[0])))
                     .expect("route warm");
                 assert_eq!(warm.written_samples, 16);
                 b.set_bytes(total_bytes);
                 b.report_allocs();
                 b.reset_timer();
-                let per_task = PARALLEL_BATCHES / threads;
+                let per_thread = PARALLEL_BATCHES / threads;
                 while b.keep_running() {
-                    rt.block_on(async {
-                        let start = Arc::new(Barrier::new(threads));
-                        let mut handles = Vec::with_capacity(threads);
-                        for _ in 0..threads {
-                            let router = Arc::clone(&router);
-                            let batch = Arc::clone(&batch);
-                            let start = Arc::clone(&start);
-                            handles.push(tokio::spawn(async move {
-                                start.wait().await;
-                                for _ in 0..per_task {
-                                    let out = router
-                                        .route_batch(TENANT_ID, black_box(batch.as_ref()))
-                                        .await
+                    let start = Barrier::new(threads);
+                    std::thread::scope(|scope| {
+                        for (rt, batch) in runtimes.iter().zip(&batches) {
+                            let (router, start) = (&router, &start);
+                            scope.spawn(move || {
+                                start.wait();
+                                for _ in 0..per_thread {
+                                    let out = rt
+                                        .block_on(router.route_batch(TENANT_ID, black_box(batch)))
                                         .expect("route");
                                     black_box(out);
                                 }
-                            }));
-                        }
-                        for h in handles {
-                            h.await.expect("worker task");
+                                TOTAL_ALLOC.add_thread();
+                            });
                         }
                     });
                 }
