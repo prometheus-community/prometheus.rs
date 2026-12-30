@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,6 +58,8 @@ struct MockIngester {
     fail_mode: Mutex<Option<FailFn>>,
     fail_after: Mutex<Option<(usize, FailFn)>>,
     hang: AtomicBool,
+    hung_count: AtomicUsize,
+    hung_notify: tokio::sync::Notify,
 }
 
 impl MockIngester {
@@ -67,11 +69,23 @@ impl MockIngester {
             fail_mode: Mutex::new(None),
             fail_after: Mutex::new(None),
             hang: AtomicBool::new(false),
+            hung_count: AtomicUsize::new(0),
+            hung_notify: tokio::sync::Notify::new(),
         }
     }
 
     fn set_hang(&self, hang: bool) {
         self.hang.store(hang, Ordering::Release);
+    }
+
+    async fn wait_hung(&self, expected: usize) {
+        loop {
+            let notified = self.hung_notify.notified();
+            if self.hung_count.load(Ordering::Acquire) >= expected {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn set_fail(&self, f: Option<FailFn>) {
@@ -137,6 +151,8 @@ impl IngestSink for MockIngester {
     ) -> Pin<Box<dyn Future<Output = Result<u64, IngestError>> + Send + '_>> {
         Box::pin(async move {
             if self.hang.load(Ordering::Acquire) {
+                self.hung_count.fetch_add(1, Ordering::Release);
+                self.hung_notify.notify_waiters();
                 std::future::pending::<()>().await;
             }
             if let Some(f) = *self.fail_mode.lock().unwrap() {
@@ -797,6 +813,214 @@ async fn target_sharding_with_stateless_sub_shard_splits_whale_target_across_ing
     h2.abort();
 }
 
+async fn scrape(app: &axum::Router) -> String {
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()[header::CONTENT_TYPE],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[track_caller]
+fn assert_metrics(text: &str, expected: &[&str]) {
+    for line in expected {
+        assert!(
+            text.lines().any(|l| l == *line),
+            "missing {line} in\n{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn metrics_cover_remote_write_requests_and_ingesters() {
+    let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
+    let discovery = Arc::new(StaticDiscovery::new(vec![p0.clone()]));
+    let router = Arc::new(Router::new(
+        Arc::clone(&discovery) as Arc<dyn prometheus_router::PeerDiscovery>
+    ));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+    let write = |body: Vec<u8>| {
+        app.clone().oneshot(
+            Request::post("/api/v1/write")
+                .header(header::CONTENT_TYPE, RW2_CONTENT_TYPE)
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    let valid = encode_rw2_snappy(&[("up", "api", "pod-1", &[(1_000, 1.0), (2_000, 1.0)])]);
+
+    assert_metrics(
+        &scrape(&app).await,
+        &[
+            "prometheus_router_ingesters 1",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"error\"} 0",
+            "prometheus_router_received_samples_total{protocol=\"remote_write\"} 0",
+        ],
+    );
+
+    assert_eq!(write(valid.clone()).await.unwrap().status(), 204);
+    assert_eq!(write(b"garbage".to_vec()).await.unwrap().status(), 400);
+    ing0.set_fail(Some(|| IngestError::Unavailable("restarting".to_owned())));
+    assert_eq!(write(valid.clone()).await.unwrap().status(), 503);
+    ing0.set_fail(None);
+    // The client goes away while the ingester hangs.
+    ing0.set_hang(true);
+    {
+        let mut write_fut = Box::pin(write(valid));
+        tokio::select! {
+            resp = &mut write_fut => panic!("write finished while ingester-0 hangs: {resp:?}"),
+            () = async {
+                tokio::time::timeout(Duration::from_secs(5), ing0.wait_hung(1))
+                    .await
+                    .expect("timed out waiting for ingester-0 to receive hanging forward");
+            } => {}
+        }
+        drop(write_fut);
+    }
+
+    let text = scrape(&app).await;
+    assert_metrics(
+        &text,
+        &[
+            "prometheus_router_remote_write_requests_total{code=\"204\"} 1",
+            "prometheus_router_remote_write_requests_total{code=\"400\"} 1",
+            "prometheus_router_remote_write_requests_total{code=\"503\"} 1",
+            "prometheus_router_remote_write_requests_total{code=\"canceled\"} 1",
+            "prometheus_router_remote_write_request_duration_seconds_count 4",
+            "prometheus_router_received_samples_total{protocol=\"remote_write\"} 6",
+            "prometheus_router_written_samples_total{protocol=\"remote_write\"} 2",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"success\"} 1",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"error\"} 1",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"canceled\"} 1",
+            "prometheus_router_ingester_forward_duration_seconds_count{ingester=\"ingester-0\"} 3",
+        ],
+    );
+
+    // One ingester acknowledges its shard while the other one hangs until the client goes away.
+    let (p1, ing1, h1) = spawn_mock_ingester("ingester-1").await;
+    discovery.update(vec![p0.clone(), p1]);
+    let names: Vec<String> = (0..50).map(|i| format!("m{i}")).collect();
+    let series: Vec<Rw2Series<'_>> = names
+        .iter()
+        .map(|n| (n.as_str(), "api", "pod-1", &[(1_000, 1.0)][..]))
+        .collect();
+    let on_ing1 = {
+        let mut write_fut = Box::pin(write(encode_rw2_snappy(&series)));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let on_ing1 = loop {
+            let on_ing1 = ing1.total_samples();
+            if on_ing1 > 0 && ing0.hung_count.load(Ordering::Acquire) >= 2 {
+                let written = format!(
+                    "prometheus_router_written_samples_total{{protocol=\"remote_write\"}} {}",
+                    2 + on_ing1
+                );
+                if scrape(&app).await.lines().any(|l| l == written) {
+                    break on_ing1;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for ingester-1 ack and ingester-0 hang (on_ing1={on_ing1}, metrics=\n{})",
+                scrape(&app).await
+            );
+            tokio::select! {
+                resp = &mut write_fut => panic!("write finished while ingester-0 hangs: {resp:?}"),
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        };
+        drop(write_fut);
+        on_ing1
+    };
+    assert!(on_ing1 > 0 && on_ing1 < 50, "{on_ing1}");
+    let written = format!(
+        "prometheus_router_written_samples_total{{protocol=\"remote_write\"}} {}",
+        2 + on_ing1
+    );
+    assert_metrics(
+        &scrape(&app).await,
+        &[
+            &written,
+            "prometheus_router_remote_write_requests_total{code=\"canceled\"} 2",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-1\",result=\"success\"} 1",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"canceled\"} 2",
+        ],
+    );
+    h1.abort();
+
+    discovery.update(Vec::new());
+    let text = scrape(&app).await;
+    assert_metrics(&text, &["prometheus_router_ingesters 0"]);
+    assert!(!text.contains("ingester-0"), "{text}");
+
+    // When discovery recovers from a transient empty snapshot, existing counters are preserved.
+    discovery.update(vec![p0]);
+    let text = scrape(&app).await;
+    assert_metrics(
+        &text,
+        &[
+            "prometheus_router_ingesters 1",
+            "prometheus_router_ingester_forwards_total{ingester=\"ingester-0\",result=\"success\"} 1",
+        ],
+    );
+    h0.abort();
+}
+
+#[tokio::test]
+async fn client_that_goes_away_in_the_middle_of_the_body_counts_as_canceled() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let router = Arc::new(Router::new(Arc::new(StaticDiscovery::default())));
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, served).await });
+
+    // Sends `request`, closes the sending side, and waits until the router closes the connection.
+    let send = |request: String| async move {
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(request.as_bytes()).await.unwrap();
+        conn.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut resp))
+            .await
+            .expect("timed out waiting for the router to close the connection")
+            .unwrap();
+    };
+    let head = format!(
+        "POST /api/v1/write HTTP/1.1\r\nHost: router\r\nContent-Type: {RW2_CONTENT_TYPE}\r\n"
+    );
+
+    // Less than the announced length, then the end of the connection.
+    let partial = "x".repeat(100);
+    send(format!("{head}Content-Length: 5000\r\n\r\n{partial}")).await;
+    // A chunk size that is not a number is the fault of the client.
+    send(format!(
+        "{head}Transfer-Encoding: chunked\r\n\r\nnot-a-size\r\n"
+    ))
+    .await;
+
+    assert_metrics(
+        &scrape(&app).await,
+        &[
+            "prometheus_router_remote_write_requests_total{code=\"canceled\"} 1",
+            "prometheus_router_remote_write_requests_total{code=\"400\"} 1",
+            "prometheus_router_remote_write_request_duration_seconds_count 2",
+        ],
+    );
+    server.abort();
+}
+
 #[tokio::test]
 async fn rw2_rejects_non_ascii_tenant_header_without_falling_back_to_default() {
     let (p0, ing0, h0) = spawn_mock_ingester("ingester-0").await;
@@ -932,6 +1156,60 @@ async fn otap_flight_honors_x_scope_orgid_metadata_and_rejects_invalid_values() 
         .filter(|(t, _)| t == prometheus_ingest::DEFAULT_TENANT_ID)
         .count();
     assert_eq!(default_total, metrics.len());
+
+    // An empty flush is acknowledged, but it is not a batch.
+    let flush = arrow_flight::FlightData {
+        app_metadata: prometheus_ingest::OTAP_FLUSH_APP_METADATA.to_vec().into(),
+        ..Default::default()
+    };
+    let mut acks = client
+        .do_put(futures_util::stream::iter([flush]))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(acks.message().await.unwrap().is_some());
+
+    // A stream that fails to decode never reaches the sink, but counts as well.
+    let garbage = arrow_flight::FlightData {
+        data_header: vec![1, 2, 3].into(),
+        ..Default::default()
+    };
+    let mut acks = client
+        .do_put(futures_util::stream::iter([garbage]))
+        .await
+        .unwrap()
+        .into_inner();
+    let decode_code = acks.message().await.unwrap_err().code();
+
+    // A batch that an ingester refuses counts once, with the code the client gets.
+    for sink in sinks {
+        sink.set_fail(Some(|| IngestError::Unavailable("restarting".to_owned())));
+    }
+    let frames = encode_otap_flight_data(&sample_otap_batch(&metrics)).unwrap();
+    let mut acks = client
+        .do_put(futures_util::stream::iter(frames))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        acks.message().await.unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+
+    let app = http_router(Arc::new(HttpState::new(router, Rw2Config::default())));
+    assert_eq!(decode_code, tonic::Code::InvalidArgument);
+    assert_metrics(
+        &scrape(&app).await,
+        &[
+            "prometheus_router_otap_batches_total{code=\"OK\"} 2",
+            "prometheus_router_otap_batches_total{code=\"InvalidArgument\"} 2",
+            "prometheus_router_otap_batches_total{code=\"Unavailable\"} 1",
+            "prometheus_router_otap_batches_total{code=\"Internal\"} 0",
+            "prometheus_router_otap_batch_duration_seconds_count 3",
+            "prometheus_router_received_samples_total{protocol=\"otap\"} 15",
+            "prometheus_router_written_samples_total{protocol=\"otap\"} 10",
+        ],
+    );
 
     flight_handle.abort();
     h0.abort();
@@ -1543,6 +1821,16 @@ async fn forwarder_preserves_partial_written_samples_when_later_split_chunk_fail
     let actually_written = ing0.total_samples();
     assert!(actually_written > 0 && actually_written < 20);
     assert_eq!(reported, actually_written);
+    // The samples acknowledged before the failure are counted as written.
+    assert_metrics(
+        &scrape(&app).await,
+        &[
+            &format!(
+                "prometheus_router_written_samples_total{{protocol=\"remote_write\"}} {reported}"
+            ),
+            "prometheus_router_remote_write_requests_total{code=\"429\"} 1",
+        ],
+    );
 
     // 2. Chunk 1 succeeds and is acked, then chunk 2 is rejected with PayloadTooLarge (smaller
     //    limit that cannot fit a single 8 KiB series) -> 413 must still report chunk 1's samples.

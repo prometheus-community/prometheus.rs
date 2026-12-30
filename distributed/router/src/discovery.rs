@@ -13,7 +13,7 @@
 
 //! Peer discovery for `prom-ingester` pods (static lists and headless DNS polling).
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
@@ -24,6 +24,29 @@ use crate::Peer;
 pub trait PeerDiscovery: Send + Sync {
     /// Returns a snapshot of currently known healthy peers.
     fn peers(&self) -> Vec<Peer>;
+
+    /// Returns how many lookups were done so far, or `None` if this discovery does none.
+    fn lookups(&self) -> Option<DiscoveryLookups> {
+        None
+    }
+}
+
+/// Number of lookups done by a [`PeerDiscovery`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DiscoveryLookups {
+    /// All lookups, including the failed ones.
+    pub total: u64,
+    /// Lookups that failed and left the peers unchanged.
+    pub failures: u64,
+}
+
+impl DiscoveryLookups {
+    /// Creates [`DiscoveryLookups`] from the number of all lookups and of those that failed.
+    #[must_use]
+    pub fn new(total: u64, failures: u64) -> Self {
+        Self { total, failures }
+    }
 }
 
 /// Mutable static peer list backed by a [`RwLock`], supporting live updates for reloads and tests.
@@ -72,6 +95,7 @@ impl PeerDiscovery for StaticDiscovery {
 pub struct DnsDiscovery {
     target: String,
     peers: Arc<RwLock<Vec<Peer>>>,
+    lookups: Mutex<DiscoveryLookups>,
 }
 
 impl DnsDiscovery {
@@ -82,12 +106,19 @@ impl DnsDiscovery {
         Self {
             target: host_port.into(),
             peers: Arc::new(RwLock::new(Vec::new())),
+            lookups: Mutex::default(),
         }
     }
 
     /// Resolves DNS once immediately and updates the cached peer list.
     pub async fn resolve_once(&self) -> std::io::Result<Vec<Peer>> {
-        let resolved = resolve_dns_peers(&self.target).await?;
+        let result = resolve_dns_peers(&self.target).await;
+        {
+            let mut lookups = self.lookups.lock().unwrap_or_else(PoisonError::into_inner);
+            lookups.total += 1;
+            lookups.failures += u64::from(result.is_err());
+        }
+        let resolved = result?;
         *self.peers.write().unwrap_or_else(PoisonError::into_inner) = resolved.clone();
         Ok(resolved)
     }
@@ -115,6 +146,10 @@ impl PeerDiscovery for DnsDiscovery {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn lookups(&self) -> Option<DiscoveryLookups> {
+        Some(*self.lookups.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -206,5 +241,13 @@ mod tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0], Peer::new("127.0.0.1", "http://127.0.0.1:9095"));
         assert_eq!(disc.peers(), peers);
+        let lookups = |total, failures| Some(DiscoveryLookups { total, failures });
+        assert_eq!(disc.lookups(), lookups(1, 0));
+
+        // Invalid port, so that it fails without a DNS query.
+        let broken = DnsDiscovery::new("127.0.0.1:port");
+        assert!(broken.resolve_once().await.is_err());
+        assert_eq!(broken.lookups(), lookups(1, 1));
+        assert_eq!(StaticDiscovery::default().lookups(), None);
     }
 }

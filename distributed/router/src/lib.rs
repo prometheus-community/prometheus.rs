@@ -20,17 +20,17 @@
 
 mod discovery;
 mod forward;
+mod metrics;
 mod server;
 mod shard;
 
-pub use discovery::{DnsDiscovery, PeerDiscovery, StaticDiscovery};
+pub use discovery::{DiscoveryLookups, DnsDiscovery, PeerDiscovery, StaticDiscovery};
 pub use forward::{
     DEFAULT_FORWARD_TIMEOUT, FlightForwarder, ForwardError, ShardForwarder,
     validate_ingester_endpoint,
 };
 pub use server::{
-    DEFAULT_BODY_READ_TIMEOUT, HttpState, RouterOtapFlightService, RouterOtapSink, http_router,
-    otap_flight_service,
+    DEFAULT_BODY_READ_TIMEOUT, HttpState, RouterOtapFlightService, http_router, otap_flight_service,
 };
 pub use shard::{
     Peer, RendezvousRouter, ShardByLabels, ShardKey, ShardRouter, SubShardRule,
@@ -43,6 +43,8 @@ use arrow_array::RecordBatch;
 use futures_util::future::join_all;
 use prometheus_ingest::IngestError;
 use thiserror::Error;
+
+use crate::metrics::{ForwardInFlight, Metrics};
 
 /// Failure details for one target `prom-ingester` shard during fan-out.
 #[derive(Debug)]
@@ -204,6 +206,7 @@ pub struct Router {
     shard_router: Arc<dyn ShardRouter>,
     forwarder: Arc<dyn ShardForwarder>,
     shard_by_labels: ShardByLabels,
+    metrics: Metrics,
 }
 
 impl Router {
@@ -237,11 +240,16 @@ impl Router {
         shard_by_labels: ShardByLabels,
     ) -> Self {
         Self {
+            metrics: Metrics::new(Arc::clone(&discovery)),
             discovery,
             shard_router,
             forwarder,
             shard_by_labels,
         }
+    }
+
+    pub(crate) fn metrics(&self) -> &Metrics {
+        &self.metrics
     }
 
     /// Returns the configured [`ShardByLabels`].
@@ -263,6 +271,18 @@ impl Router {
         &self,
         tenant_id: &str,
         batch: &RecordBatch,
+    ) -> Result<RouteOutcome, RouterError> {
+        self.route_batch_counting(tenant_id, batch, |_| ()).await
+    }
+
+    /// Like [`Self::route_batch`], and calls `on_written` with the acknowledged samples of each
+    /// shard as soon as it is done. The caller would otherwise miss them if it is dropped while
+    /// another shard is pending.
+    pub(crate) async fn route_batch_counting(
+        &self,
+        tenant_id: &str,
+        batch: &RecordBatch,
+        on_written: impl Fn(u64),
     ) -> Result<RouteOutcome, RouterError> {
         let peers = self.discovery.peers();
         if peers.is_empty() {
@@ -289,15 +309,29 @@ impl Router {
         }
 
         let shards_sent = partitions.len();
-        let futs = partitions.into_iter().map(|(peer_idx, shard_batch)| {
-            let peer = peers[peer_idx].clone();
-            let forwarder = Arc::clone(&self.forwarder);
-            let tenant = tenant_id.to_owned();
-            async move {
-                let res = forwarder.forward(&peer, &tenant, shard_batch).await;
-                (peer, res)
-            }
-        });
+        let shard_metrics = self
+            .metrics
+            .ingesters_for(&peers, partitions.iter().map(|(peer_idx, _)| *peer_idx));
+        let futs =
+            partitions
+                .into_iter()
+                .zip(shard_metrics)
+                .map(|((peer_idx, shard_batch), forwards)| {
+                    let peer = peers[peer_idx].clone();
+                    let forwarder = Arc::clone(&self.forwarder);
+                    let tenant = tenant_id.to_owned();
+                    let on_written = &on_written;
+                    async move {
+                        let in_flight = ForwardInFlight::start(forwards);
+                        let res = forwarder.forward(&peer, &tenant, shard_batch).await;
+                        in_flight.finish(res.is_ok());
+                        on_written(match &res {
+                            Ok(written) => *written,
+                            Err(err) => err.written_samples,
+                        });
+                        (peer, res)
+                    }
+                });
 
         let results = join_all(futs).await;
         let mut written_samples = 0u64;

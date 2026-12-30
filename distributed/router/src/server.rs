@@ -13,7 +13,9 @@
 
 //! HTTP (RW 2.0 + health) and OTAP Arrow Flight ingress wiring for `prom-router`.
 
+use std::error::Error;
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,16 +23,16 @@ use std::time::Duration;
 
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
 use arrow_flight::{
-    Action, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo, HandshakeRequest, PollInfo,
-    SchemaResult, Ticket,
+    Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
+    HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
 };
-use axum::Router as AxumRouter;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use futures_util::StreamExt;
+use axum::{Extension, Router as AxumRouter};
+use futures_util::{Stream, StreamExt};
 use prometheus_ingest::{
     DEFAULT_TENANT_ID, IngestError, IngestStats, OtapBatchSink, OtapConfig, OtapFlightService,
     PromBatch, Rw2Config, Rw2Decoder, Rw2ResponseHeaders, TENANT_HEADER,
@@ -38,6 +40,7 @@ use prometheus_ingest::{
 use tonic::metadata::MetadataMap;
 use tonic::{Request as TonicRequest, Response as TonicResponse, Status, Streaming};
 
+use crate::metrics;
 use crate::{Router, RouterError};
 
 /// Default deadline for reading a complete compressed Remote Write 2.0 HTTP request body.
@@ -82,13 +85,23 @@ impl HttpState {
     }
 }
 
-/// Builds the `axum` HTTP router exposing `/api/v1/write`, `/-/healthy`, and `/-/ready`.
+/// Builds the `axum` HTTP router exposing `/api/v1/write`, `/metrics`, `/-/healthy`, and
+/// `/-/ready`.
 pub fn http_router(state: Arc<HttpState>) -> AxumRouter {
     AxumRouter::new()
         .route("/api/v1/write", post(rw2_write_handler))
+        .route("/metrics", get(metrics_handler))
         .route("/-/healthy", get(healthy_handler))
         .route("/-/ready", get(ready_handler))
         .with_state(state)
+}
+
+async fn metrics_handler(State(state): State<Arc<HttpState>>) -> Response {
+    (
+        [(header::CONTENT_TYPE, metrics::CONTENT_TYPE)],
+        state.router.metrics().render(),
+    )
+        .into_response()
 }
 
 async fn healthy_handler() -> StatusCode {
@@ -117,11 +130,31 @@ async fn ready_handler(State(state): State<Arc<HttpState>>) -> Response {
     (StatusCode::OK, "ready\n").into_response()
 }
 
+/// Response extension that marks a client that went away while the body was read. The status is only
+/// seen by a client that closed nothing but its sending side.
+#[derive(Clone, Copy, Debug)]
+struct ClientGone;
+
 async fn rw2_write_handler(
     State(state): State<Arc<HttpState>>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let metrics = &state.router.metrics().remote_write;
+    let in_flight = metrics.start();
+    let resp = handle_rw2_write(&state, &headers, body).await;
+    if resp.extensions().get::<ClientGone>().is_some() {
+        // Dropping it counts the request as canceled.
+        drop(in_flight);
+    } else if resp.status() == StatusCode::NO_CONTENT {
+        in_flight.finish_ok();
+    } else {
+        in_flight.finish_code(metrics::http_code(resp.status()));
+    }
+    resp
+}
+
+async fn handle_rw2_write(state: &HttpState, headers: &HeaderMap, body: Body) -> Response {
     if !state.ready.load(Ordering::Acquire) {
         return (StatusCode::SERVICE_UNAVAILABLE, "router is stopping").into_response();
     }
@@ -135,7 +168,7 @@ async fn rw2_write_handler(
         .iter()
         .filter_map(|v| v.to_str().ok())
         .collect();
-    let tenant_id = match extract_http_tenant(&headers) {
+    let tenant_id = match extract_http_tenant(headers) {
         Ok(id) => id,
         Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
     };
@@ -145,13 +178,13 @@ async fn rw2_write_handler(
     let max_bytes = state.rw2_config.max_compressed_bytes();
     let raw_body = match read_bounded_body(body, max_bytes, state.body_read_timeout).await {
         Ok(bytes) => bytes,
-        Err((status, msg)) => return (status, msg).into_response(),
+        Err(err) => return err.into_response(),
     };
 
     // TODO(bwplotka): #102 Reuse `Rw2Decoder` scratch buffers via a thread-local or bounded pool
     // and offload decompression and decoding off Tokio workers with `benchfmt` benchmarks.
     let mut decoder = Rw2Decoder::new(state.rw2_config.clone());
-    let (decoded, _) = match decoder.decode_http(content_type, encodings, &raw_body) {
+    let (decoded, stats) = match decoder.decode_http(content_type, encodings, &raw_body) {
         Ok(out) => out,
         Err(err) => {
             let status = StatusCode::from_u16(err.http_status_code())
@@ -160,7 +193,16 @@ async fn rw2_write_handler(
         }
     };
 
-    match state.router.route_batch(tenant_id, &decoded.batch).await {
+    let metrics = &state.router.metrics().remote_write;
+    metrics.received.inc_by(stats.written_samples);
+    let on_written = |samples| {
+        metrics.written.inc_by(samples);
+    };
+    match state
+        .router
+        .route_batch_counting(tenant_id, &decoded.batch, on_written)
+        .await
+    {
         Ok(outcome) => {
             let rw2_headers = Rw2ResponseHeaders {
                 written_samples: outcome.written_samples,
@@ -195,15 +237,41 @@ async fn rw2_write_handler(
     }
 }
 
+/// Response to a request whose body could not be read.
+type BodyError = (StatusCode, Option<Extension<ClientGone>>, String);
+
+/// Returns whether reading a body failed because the connection ended, and not because the client
+/// sent something invalid, such as a malformed chunk.
+///
+/// This works for HTTP/1 only: the errors of HTTP/2 do not expose their cause.
+fn is_client_gone(err: &axum::Error) -> bool {
+    let mut cause = err.source();
+    while let Some(err) = cause {
+        if let Some(err) = err.downcast_ref::<io::Error>() {
+            return matches!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::TimedOut
+            );
+        }
+        cause = err.source();
+    }
+    false
+}
+
 async fn read_bounded_body(
     body: Body,
     max_bytes: usize,
     timeout: Duration,
-) -> Result<Bytes, (StatusCode, String)> {
+) -> Result<Bytes, BodyError> {
     // Reject bodies whose known lower bound already exceeds the limit before reading frames.
     if body.size_hint().lower() > max_bytes as u64 {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
+            None,
             format!("request body exceeds maximum compressed size of {max_bytes} bytes"),
         ));
     }
@@ -215,6 +283,7 @@ async fn read_bounded_body(
             let chunk = chunk.map_err(|err| {
                 (
                     StatusCode::BAD_REQUEST,
+                    is_client_gone(&err).then_some(Extension(ClientGone)),
                     format!("failed reading request body: {err}"),
                 )
             })?;
@@ -225,6 +294,7 @@ async fn read_bounded_body(
             if current_len.saturating_add(chunk.len()) > max_bytes {
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
+                    None,
                     format!("request body exceeds maximum compressed size of {max_bytes} bytes"),
                 ));
             }
@@ -244,6 +314,7 @@ async fn read_bounded_body(
     .map_err(|_| {
         (
             StatusCode::REQUEST_TIMEOUT,
+            None,
             format!("timed out reading request body after {timeout:?}"),
         )
     })?
@@ -319,16 +390,17 @@ fn attach_rw2_headers(headers: &mut HeaderMap, rw2: Rw2ResponseHeaders) {
     }
 }
 
-/// [`OtapBatchSink`] adapter that forwards normalized OTAP batches through [`Router`].
-pub struct RouterOtapSink {
+// [`OtapBatchSink`] adapter that forwards normalized OTAP batches through [`Router`].
+// Kept private to this module because `RouterOtapFlightService` owns both tenant extraction and
+// error counting (including decode errors that never reach the sink).
+struct RouterOtapSink {
     router: Arc<Router>,
     tenant_id: String,
 }
 
 impl RouterOtapSink {
-    /// Creates an OTAP sink routing incoming batches under `tenant_id`.
     #[must_use]
-    pub fn new(router: Arc<Router>, tenant_id: impl Into<String>) -> Self {
+    fn new(router: Arc<Router>, tenant_id: impl Into<String>) -> Self {
         Self {
             router,
             tenant_id: tenant_id.into(),
@@ -340,17 +412,28 @@ impl OtapBatchSink for RouterOtapSink {
     fn ingest(
         &self,
         batch: PromBatch,
-        _stats: IngestStats,
+        stats: IngestStats,
     ) -> Pin<Box<dyn Future<Output = Result<(), IngestError>> + Send + '_>> {
         Box::pin(async move {
-            self.router
-                .route_batch(&self.tenant_id, &batch.batch)
-                .await
-                .map(|_| ())
-                .map_err(|err| {
-                    log_router_failure("otap", &self.tenant_id, &err);
-                    err.into_ingest_error()
+            let otap = &self.router.metrics().otap;
+            otap.received.inc_by(stats.written_samples);
+            let in_flight = otap.start();
+            let result = self
+                .router
+                .route_batch_counting(&self.tenant_id, &batch.batch, |samples| {
+                    otap.written.inc_by(samples);
                 })
+                .await;
+            match &result {
+                Ok(_) => in_flight.finish_ok(),
+                // `RouterOtapFlightService` counts all errors, because batches that fail to decode
+                // do not get here.
+                Err(_) => in_flight.finish_uncounted(),
+            }
+            result.map(|_| ()).map_err(|err| {
+                log_router_failure("otap", &self.tenant_id, &err);
+                err.into_ingest_error()
+            })
         })
     }
 }
@@ -401,17 +484,42 @@ impl RouterOtapFlightService {
         let max_msg_bytes = self.otap_config.max_batch_bytes();
         FlightServiceServer::new(self).max_decoding_message_size(max_msg_bytes)
     }
+
+    async fn do_put_for_tenant(
+        &self,
+        request: TonicRequest<Streaming<FlightData>>,
+    ) -> Result<TonicResponse<<Self as FlightService>::DoPutStream>, Status> {
+        let override_tenant = {
+            let tenant = extract_grpc_tenant(request.metadata(), &self.default_tenant)?;
+            (tenant != self.default_tenant).then(|| tenant.to_owned())
+        };
+        match override_tenant {
+            None => self.default_inner.do_put(request).await,
+            Some(tenant) => {
+                // `OtapFlightService::do_put` already builds per-stream normalizer state, so
+                // binding the validated tenant on a stream-scoped sink avoids cross-tenant mixing
+                // without changing the core `OtapBatchSink` trait.
+                let inner = OtapFlightService::new(
+                    self.otap_config.clone(),
+                    Arc::new(RouterOtapSink::new(Arc::clone(&self.router), tenant)),
+                );
+                inner.do_put(request).await
+            }
+        }
+    }
 }
+
+type BoxedStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
 #[tonic::async_trait]
 impl FlightService for RouterOtapFlightService {
-    type HandshakeStream = <InnerFlight as FlightService>::HandshakeStream;
-    type ListFlightsStream = <InnerFlight as FlightService>::ListFlightsStream;
-    type DoGetStream = <InnerFlight as FlightService>::DoGetStream;
-    type DoPutStream = <InnerFlight as FlightService>::DoPutStream;
-    type DoActionStream = <InnerFlight as FlightService>::DoActionStream;
-    type ListActionsStream = <InnerFlight as FlightService>::ListActionsStream;
-    type DoExchangeStream = <InnerFlight as FlightService>::DoExchangeStream;
+    type HandshakeStream = BoxedStream<HandshakeResponse>;
+    type ListFlightsStream = BoxedStream<FlightInfo>;
+    type DoGetStream = BoxedStream<FlightData>;
+    type DoPutStream = BoxedStream<PutResult>;
+    type DoActionStream = BoxedStream<arrow_flight::Result>;
+    type ListActionsStream = BoxedStream<ActionType>;
+    type DoExchangeStream = BoxedStream<FlightData>;
 
     async fn handshake(
         &self,
@@ -461,21 +569,26 @@ impl FlightService for RouterOtapFlightService {
     ) -> Result<TonicResponse<Self::DoPutStream>, Status> {
         // TODO(bwplotka): #97 Hold a cross-connection stream permit inside the returned
         // `DoPutStream` so long-lived OTAP streams stay bounded across connections.
-        let override_tenant = {
-            let tenant = extract_grpc_tenant(request.metadata(), &self.default_tenant)?;
-            (tenant != self.default_tenant).then(|| tenant.to_owned())
+        let router = Arc::clone(&self.router);
+        // Successful batches are counted by `RouterOtapSink`, because empty flushes are
+        // acknowledged as well.
+        let count_error = move |status: &Status| {
+            router
+                .metrics()
+                .otap
+                .inc_code(metrics::grpc_code(status.code()));
         };
-        match override_tenant {
-            None => self.default_inner.do_put(request).await,
-            Some(tenant) => {
-                // `OtapFlightService::do_put` already builds per-stream normalizer state, so
-                // binding the validated tenant on a stream-scoped sink avoids cross-tenant mixing
-                // without changing the core `OtapBatchSink` trait.
-                let inner = OtapFlightService::new(
-                    self.otap_config.clone(),
-                    Arc::new(RouterOtapSink::new(Arc::clone(&self.router), tenant)),
-                );
-                inner.do_put(request).await
+        match self.do_put_for_tenant(request).await {
+            Ok(resp) => Ok(resp.map(|acks| -> Self::DoPutStream {
+                Box::pin(acks.inspect(move |ack| {
+                    if let Err(status) = ack {
+                        count_error(status);
+                    }
+                }))
+            })),
+            Err(status) => {
+                count_error(&status);
+                Err(status)
             }
         }
     }
@@ -568,16 +681,18 @@ mod tests {
         );
 
         // Fixed-length and streamed oversized bodies return 413 Payload Too Large.
-        let (status, _) = read_bounded_body(Body::from("too big"), 4, DEFAULT_BODY_READ_TIMEOUT)
-            .await
-            .unwrap_err();
+        let (status, gone, _) =
+            read_bounded_body(Body::from("too big"), 4, DEFAULT_BODY_READ_TIMEOUT)
+                .await
+                .unwrap_err();
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(gone.is_none());
 
         let oversized_stream = futures_util::stream::iter(vec![
             Ok::<Bytes, std::io::Error>(Bytes::from_static(b"abc")),
             Ok(Bytes::from_static(b"de")),
         ]);
-        let (status, _) = read_bounded_body(
+        let (status, gone, _) = read_bounded_body(
             Body::from_stream(oversized_stream),
             4,
             DEFAULT_BODY_READ_TIMEOUT,
@@ -585,24 +700,30 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(gone.is_none());
 
-        // Stream/transport read failures return 400 Bad Request, not 413.
-        let broken_stream = futures_util::stream::iter(vec![
-            Ok::<Bytes, std::io::Error>(Bytes::from_static(b"ab")),
-            Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "malformed chunked body",
-            )),
-        ]);
-        let (status, msg) = read_bounded_body(
-            Body::from_stream(broken_stream),
-            1024,
-            DEFAULT_BODY_READ_TIMEOUT,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(msg.contains("malformed chunked body"), "got: {msg}");
+        // Stream/transport read failures return 400 Bad Request, not 413. Only the end of the
+        // connection means that the client is gone.
+        for (kind, client_gone) in [
+            (io::ErrorKind::InvalidInput, false),
+            (io::ErrorKind::UnexpectedEof, true),
+            (io::ErrorKind::ConnectionReset, true),
+        ] {
+            let broken_stream = futures_util::stream::iter(vec![
+                Ok::<Bytes, io::Error>(Bytes::from_static(b"ab")),
+                Err(io::Error::new(kind, "malformed chunked body")),
+            ]);
+            let (status, gone, msg) = read_bounded_body(
+                Body::from_stream(broken_stream),
+                1024,
+                DEFAULT_BODY_READ_TIMEOUT,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(gone.is_some(), client_gone, "{kind:?}");
+            assert!(msg.contains("malformed chunked body"), "got: {msg}");
+        }
     }
 
     #[tokio::test]
@@ -618,7 +739,7 @@ mod tests {
         ));
 
         let state = Arc::new(
-            HttpState::new(router, Rw2Config::default())
+            HttpState::new(Arc::clone(&router), Rw2Config::default())
                 .with_body_read_timeout(Duration::from_millis(50))
                 .unwrap(),
         );
@@ -636,5 +757,10 @@ mod tests {
             .expect("stalled body handler should time out")
             .unwrap();
         assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        let text = router.metrics().render();
+        assert!(
+            text.contains("remote_write_requests_total{code=\"408\"} 1\n"),
+            "{text}"
+        );
     }
 }
