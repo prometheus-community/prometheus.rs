@@ -20,7 +20,8 @@
 //! ```
 
 use std::hint::black_box;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
@@ -329,5 +330,73 @@ fn main() {
         });
     }
 
+    // A table with many series that are not idle, so that eviction scans them all and evicts none.
+    let many_series = || {
+        let table = new_table_with(
+            Limits::new(64 << 20, 2 << 20, 1 << 30)
+                .with_series_idle_timeout(Duration::from_secs(900)),
+        );
+        let ids: Vec<String> = (0..EVICT_SERIES).map(|i| format!("{i:07}")).collect();
+        for id in &ids {
+            table
+                .register("up", [("id", id.as_str())])
+                .expect("register series");
+        }
+        (table, ids)
+    };
+    // One op is one eviction scan: a `rotate` with nothing to seal.
+    suite = suite.bench("Evict/series=1m", move |b| {
+        let (table, _ids) = many_series();
+        b.report_allocs();
+        b.reset_timer();
+        while b.keep_running() {
+            black_box(table.rotate());
+        }
+    });
+    // One op is registering an existing series, as every Remote Write row does, while another
+    // thread keeps evicting.
+    suite = suite.bench("RegisterDuringEvict/series=1m", move |b| {
+        let (table, ids) = many_series();
+        let stop = AtomicBool::new(false);
+        let started = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                started.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    black_box(table.rotate());
+                }
+            });
+            // Stops the evicting thread even if registering panics, so that the scope can join it.
+            let _stop = StopOnDrop(&stop);
+            // Start timing once the thread is up, so that short runs overlap with evictions and do
+            // not count its startup allocations.
+            started.wait();
+            b.report_allocs();
+            b.reset_timer();
+            let mut i = 0;
+            while b.keep_running() {
+                let id = ids[i % ids.len()].as_str();
+                black_box(table.register("up", [("id", id)]).expect("register series"));
+                i = i.wrapping_add(7_919);
+            }
+        });
+    });
+
     suite.run();
+}
+
+/// Sets a flag when dropped, also while unwinding.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Series of the eviction benchmarks.
+const EVICT_SERIES: usize = 1_000_000;
+
+fn new_table_with(limits: Limits) -> MemTable {
+    MemTable::new(SchemaConfig::default(), limits)
 }

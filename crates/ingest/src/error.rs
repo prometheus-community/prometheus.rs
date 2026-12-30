@@ -15,6 +15,8 @@
 
 use thiserror::Error;
 
+use crate::rw2::DecodeLimit;
+
 /// gRPC metadata header carrying the exceeded byte limit for [`IngestError::PayloadTooLarge`].
 ///
 /// Both `PayloadTooLarge` and `RateLimited` map to `RESOURCE_EXHAUSTED` on the wire so `IngestAPI`
@@ -38,6 +40,19 @@ pub enum IngestError {
     #[error("payload exceeds maximum size of {limit} bytes")]
     PayloadTooLarge {
         /// Configured byte limit that was exceeded.
+        limit: usize,
+    },
+
+    /// Decoding needed more than a limit that the caller tightened for this request, below the
+    /// configured one, allows. See [`DecodeLimits`](crate::DecodeLimits).
+    ///
+    /// The request may fit once the caller allows more, so this maps to a retryable 429, unlike
+    /// [`PayloadTooLarge`](Self::PayloadTooLarge).
+    #[error("{kind} exceeds the limit of {limit} bytes for this request")]
+    DecodeLimitExceeded {
+        /// The limit that was exceeded.
+        kind: DecodeLimit,
+        /// Its value for this request.
         limit: usize,
     },
 
@@ -81,7 +96,7 @@ impl IngestError {
         match self {
             Self::UnsupportedContentType(_) | Self::UnsupportedContentEncoding(_) => 415,
             Self::PayloadTooLarge { .. } => 413,
-            Self::RateLimited(_) => 429,
+            Self::RateLimited(_) | Self::DecodeLimitExceeded { .. } => 429,
             Self::Unavailable(_) => 503,
             Self::Decompress(_) | Self::ProtoDecode(_) | Self::InvalidRequest(_) => 400,
             Self::Schema(prometheus_schema::Error::InvalidData(_)) => 400,
@@ -103,7 +118,9 @@ impl IngestError {
                 );
                 status
             }
-            Self::RateLimited(_) => tonic::Status::resource_exhausted(self.to_string()),
+            Self::RateLimited(_) | Self::DecodeLimitExceeded { .. } => {
+                tonic::Status::resource_exhausted(self.to_string())
+            }
             Self::Unavailable(_) => tonic::Status::unavailable(self.to_string()),
             Self::UnsupportedContentType(_)
             | Self::UnsupportedContentEncoding(_)
@@ -133,6 +150,13 @@ mod tests {
             ),
             (IngestError::UnsupportedContentEncoding("br".into()), 415),
             (IngestError::PayloadTooLarge { limit: 128 }, 413),
+            (
+                IngestError::DecodeLimitExceeded {
+                    kind: DecodeLimit::DecodedBytes,
+                    limit: 128,
+                },
+                429,
+            ),
             (IngestError::Decompress("corrupt".into()), 400),
             (IngestError::ProtoDecode("bad wire".into()), 400),
             (IngestError::InvalidRequest("missing __name__".into()), 400),
@@ -174,6 +198,13 @@ mod tests {
             ),
             (
                 IngestError::PayloadTooLarge { limit: 128 },
+                Code::ResourceExhausted,
+            ),
+            (
+                IngestError::DecodeLimitExceeded {
+                    kind: DecodeLimit::ExpandedLabelBytes,
+                    limit: 128,
+                },
                 Code::ResourceExhausted,
             ),
             (
@@ -226,12 +257,16 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("128")
         );
-        assert!(
-            IngestError::RateLimited("busy".into())
-                .grpc_status()
-                .metadata()
-                .get(GRPC_PAYLOAD_LIMIT_HEADER)
-                .is_none()
-        );
+        // Clients read a status without the header as retryable.
+        for retryable in [
+            IngestError::RateLimited("busy".into()),
+            IngestError::DecodeLimitExceeded {
+                kind: DecodeLimit::DecodedBytes,
+                limit: 128,
+            },
+        ] {
+            let status = retryable.grpc_status();
+            assert!(status.metadata().get(GRPC_PAYLOAD_LIMIT_HEADER).is_none());
+        }
     }
 }
