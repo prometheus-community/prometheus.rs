@@ -2634,9 +2634,11 @@ impl<'a> DpLabelContext<'a, '_> {
                 .and_then(|sc_id| self.scope_attrs.get(&sc_id))
                 .map(Vec::as_slice);
             let has_scope_attrs = sc_attrs.is_some_and(|a| !a.is_empty());
-            // Match Go `setScopeContext` / `createAttributes`: when scope metadata is active,
-            // reserved `otel_scope_*` fields always overwrite conflicting data-point or resource
-            // attributes, and an empty value deletes any colliding label.
+            // Match Go `setScopeContext` / `createAttributes`: for a named scope, reserved
+            // `otel_scope_*` fields always overwrite conflicting data-point or resource attributes,
+            // and an empty value deletes any colliding label. Go promotes nothing for an unnamed
+            // scope; attributes attached to one are still promoted here, but its missing fields
+            // must not delete labels.
             if metric.scope_name.is_some() || has_scope_attrs {
                 if let Some(attrs) = sc_attrs {
                     for (k, v) in attrs {
@@ -2659,6 +2661,9 @@ impl<'a> DpLabelContext<'a, '_> {
                 ] {
                     if !self.config.ingest.is_replica_label(label_name) {
                         if val.is_empty() {
+                            if metric.scope_name.is_none() {
+                                continue;
+                            }
                             has_empty_override = true;
                         }
                         push_label(
@@ -6204,6 +6209,107 @@ mod tests {
         assert_eq!(multi_stats.series, 5);
         assert_eq!(multi_stats.written_samples, 15);
         assert_eq!(multi_stats.skipped_summaries, 0);
+    }
+
+    #[test]
+    fn unnamed_scope_with_attributes_keeps_reserved_scope_labels_of_data_points() {
+        let scope_fields = Fields::from(vec![
+            Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+        ]);
+        let metrics = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("scope", DataType::Struct(scope_fields.clone()), false),
+                Field::new("name", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16, 1])),
+                Arc::new(StructArray::new(
+                    scope_fields,
+                    vec![Arc::new(UInt16Array::from(vec![0u16, 0])) as ArrayRef],
+                    None,
+                )),
+                Arc::new(StringArray::from(vec!["queue_size", "latency"])),
+            ],
+        )
+        .unwrap();
+        let attrs = |pid_type: DataType, rows: &[(&str, &str)]| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("parent_id", pid_type.clone(), false).with_metadata(plain_meta()),
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("type", DataType::UInt8, false),
+                    Field::new("str", DataType::Utf8, true),
+                ])),
+                vec![
+                    if pid_type == DataType::UInt16 {
+                        Arc::new(UInt16Array::from(vec![0u16; rows.len()])) as ArrayRef
+                    } else {
+                        Arc::new(UInt32Array::from(vec![0u32; rows.len()]))
+                    },
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.0))),
+                    Arc::new(UInt8Array::from(vec![ATTR_TYPE_STR; rows.len()])),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+                ],
+            )
+            .unwrap()
+        };
+        let dp_attrs = attrs(
+            DataType::UInt32,
+            &[
+                ("otel_scope_name", "dp"),
+                ("otel_scope_schema_url", "dp"),
+                ("otel_scope_version", "dp"),
+            ],
+        );
+        let q_list = build_quantile_list(&[Some(&[Some((Some(0.5), Some(1.0)))])]);
+        let summary_dp = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::UInt32, false).with_metadata(plain_meta()),
+                Field::new("parent_id", DataType::UInt16, false).with_metadata(plain_meta()),
+                Field::new("quantile", q_list.data_type().clone(), false),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from(vec![0u32])),
+                Arc::new(UInt16Array::from(vec![1u16])),
+                Arc::new(q_list),
+            ],
+        )
+        .unwrap();
+        let otap = OtapMetricBatch::default()
+            .with_table(OtapPayloadType::UnivariateMetrics, metrics)
+            .with_table(
+                OtapPayloadType::ScopeAttrs,
+                attrs(DataType::UInt16, &[("team", "core")]),
+            )
+            .with_table(
+                OtapPayloadType::NumberDataPoints,
+                simple_dp(&[0], &[0], &[1_000_000_000], &[1.0]),
+            )
+            .with_table(OtapPayloadType::NumberDpAttrs, dp_attrs.clone())
+            .with_table(OtapPayloadType::SummaryDataPoints, summary_dp)
+            .with_table(OtapPayloadType::SummaryDpAttrs, dp_attrs);
+
+        let cfg = OtapConfig::default().with_promote_scope_metadata(true);
+        let (out, _) = OtapNormalizer::new(cfg).normalize(&otap).unwrap();
+        // The gauge, `latency_sum`, `latency_count` and `latency{quantile="0.5"}`.
+        assert_eq!(out.batch.num_rows(), 4);
+        let hot_labels = validate_schema(out.batch.schema().as_ref()).unwrap();
+        for row in 0..4 {
+            let labels = decode_labels(&out.batch, &hot_labels, row);
+            for (name, want) in [
+                ("otel_scope_name", "dp"),
+                ("otel_scope_schema_url", "dp"),
+                ("otel_scope_version", "dp"),
+                ("otel_scope_team", "core"),
+            ] {
+                assert_eq!(
+                    labels.get(name).map(String::as_str),
+                    Some(want),
+                    "label {name} of row {row}"
+                );
+            }
+        }
     }
 
     #[test]
