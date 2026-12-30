@@ -52,4 +52,6 @@ mise run test -p prometheus-storage
 mise run test -p prometheus-storage -- -- --nocapture
 ```
 
+CI also checks `Cargo.lock` for security advisories with [cargo-deny](https://embarkstudios.github.io/cargo-deny/), when dependencies change and once a week. Run `cargo deny --all-features --locked check advisories` to do the same locally. [`deny.toml`](deny.toml) lists the accepted advisories. The crates we take from Git are not covered, only their dependencies from crates.io are.
+
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for contribution rules, AI accountability expectations, and how to become a maintainer, and [AGENTS.md](./AGENTS.md) for coding agent instructions.

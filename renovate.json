@@ -1,0 +1,48 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":gitSignOff"],
+  "schedule": ["* * 7,21 * *"],
+  "timezone": "UTC",
+  "lockFileMaintenance": {
+    "description": "Also update the crates that only Cargo.lock names",
+    "enabled": true,
+    "schedule": ["* * 7 * *"]
+  },
+  "prConcurrentLimit": 20,
+  "prHourlyLimit": 5,
+  "semanticCommits": "disabled",
+  "commitMessagePrefix": "deps:",
+  "packageRules": [
+    {
+      "description": "Arrow and Parquet crates share types, so their versions must match",
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["/^arrow(-|$)/", "/^parquet(-|$)/"],
+      "groupName": "arrow"
+    },
+    {
+      "description": "The promql-rs crates must come from one revision, and DataFusion must match the version they use",
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["/^promql-/", "datafusion"],
+      "groupName": "promql"
+    },
+    {
+      "description": "The Vortex crates must come from one revision",
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["/^vortex(-|$)/"],
+      "groupName": "vortex"
+    },
+    {
+      "description": "Everything must use one Arrow major version, and Renovate puts majors and new Git revisions in separate PRs, so a human starts these majors from the Dependency Dashboard",
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["/^arrow(-|$)/", "/^parquet(-|$)/", "datafusion"],
+      "matchUpdateTypes": ["major"],
+      "groupName": "arrow and datafusion",
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Changing these versions requires running `mise lock`",
+      "matchManagers": ["mise", "rust-toolchain"],
+      "enabled": false
+    }
+  ]
+}

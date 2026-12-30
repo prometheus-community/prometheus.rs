@@ -1,0 +1,33 @@
+name: Advisories
+
+on:
+  pull_request:
+    paths:
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - deny.toml
+      - .github/workflows/advisories.yml
+  push:
+    branches: [main]
+  # Advisories are published at any time, not only when dependencies change.
+  schedule:
+    - cron: "33 2 * * 3"
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: Security advisories
+    # Do not run the schedule in forks.
+    if: github.repository_owner == 'prometheus-community'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
+          # Check the committed Cargo.lock instead of a newly resolved one.
+          arguments: --all-features --locked
