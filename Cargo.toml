@@ -7,6 +7,7 @@ members = [
     "crates/vortex",
     "distributed/catalog",
     "distributed/cli",
+    "distributed/ingester",
     "distributed/router",
     "monolith",
 ]
@@ -23,7 +24,7 @@ prometheus-ingest = { version = "0.1.0", path = "crates/ingest" }
 prometheus-router = { version = "0.1.0", path = "distributed/router" }
 prometheus-schema = { version = "0.1.0", path = "crates/schema" }
 prometheus-storage = { version = "0.1.0", path = "crates/storage" }
-prometheus-vortex = { version = "0.1.0", path = "crates/vortex" }
+prometheus-vortex = { version = "0.1.0", path = "crates/vortex", default-features = false }
 # promql-rs is not on crates.io yet. Both crates must come from the same
 # revision so the `promql_parser` types in `SeriesSource::select` match.
 promql-engine = { git = "https://github.com/prometheus-community/promql-rs", rev = "22b9a2ed04fa392d4a80c31d32812abe76006c74" }
