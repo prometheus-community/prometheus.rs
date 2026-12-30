@@ -27,8 +27,9 @@ use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload,
+    ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult,
 };
 use prometheus_catalog::{
     CatalogError, CatalogReader, CatalogRefreshConfig, CatalogView, CatalogWriter, CommitRequest,
@@ -733,6 +734,8 @@ struct Faults {
     downgrade_create_to_overwrite: bool,
     /// Optional path prefix for which `get_opts` fails with a generic store error.
     fail_get_prefix: Option<String>,
+    /// Optional path prefix for which `get_opts` succeeds but reading the body fails.
+    fail_get_body_prefix: Option<String>,
     /// One-shot gate pausing the next `get_opts` matching a prefix before reading.
     gate_get_prefix_once: Option<(String, Gate)>,
 }
@@ -984,7 +987,24 @@ impl ObjectStore for FaultStore {
                 .unwrap()
                 .push((location.as_ref().to_owned(), options.range.clone()));
         }
-        self.inner.get_opts(location, options).await
+        let mut res = self.inner.get_opts(location, options).await?;
+        let fail_body = self
+            .faults
+            .lock()
+            .unwrap()
+            .fail_get_body_prefix
+            .as_deref()
+            .is_some_and(|p| location.as_ref().starts_with(p));
+        if fail_body {
+            res.payload = GetResultPayload::Stream(
+                stream::once(future::ready(Err(object_store::Error::Generic {
+                    store: "FaultStore",
+                    source: Box::new(std::io::Error::other("body was read")),
+                })))
+                .boxed(),
+            );
+        }
+        Ok(res)
     }
 
     fn delete_stream(
@@ -1657,17 +1677,302 @@ async fn sync_reloads_newer_checkpoint_when_commits_pruned() {
     );
 }
 
+fn limited_config(max_object_bytes: u64) -> ObjectStoreCatalogConfig {
+    ObjectStoreCatalogConfig {
+        max_object_bytes,
+        ..fast_config(0)
+    }
+}
+
+async fn register_files(writer: &ObjectStoreCatalogWriter, ids: std::ops::RangeInclusive<i64>) {
+    for i in ids {
+        let file = descriptor(&format!("f{i}"), "t1", 0, i * 100, i * 100 + 50, &["up"]);
+        writer
+            .commit(CommitRequest::RegisterL0(vec![file]))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn oversized_objects_are_rejected_before_reading_the_body() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), fast_config(0)).unwrap();
+    register_files(&writer, 1..=3).await;
+
+    // Without a checkpoint, a cold reader starts at commit 1. With one, it reads the pointer, then
+    // the checkpoint. The pointer is smaller than any limit that lets the checkpoint be reached.
+    for (path, checkpoint) in [
+        ("v1/catalog/commits/00000000000000000001.commit.json", false),
+        (
+            "v1/catalog/checkpoints/00000000000000000003.checkpoint.json",
+            true,
+        ),
+        ("v1/catalog/_last_checkpoint", true),
+    ] {
+        if checkpoint {
+            writer.write_checkpoint().await.unwrap();
+        }
+        let size = store.head(&ObjectPath::from(path)).await.unwrap().size;
+
+        // The body of the oversized object fails when read, so this error proves that it was not.
+        let unreadable = Arc::new(FaultStore::new(
+            Arc::clone(&store),
+            Faults {
+                fail_get_body_prefix: Some(path.to_owned()),
+                ..Faults::default()
+            },
+        ));
+        let reader = ObjectStoreCatalogReader::new(unreadable, limited_config(size - 1)).unwrap();
+        match reader.latest_version().await {
+            Err(CatalogError::ObjectTooLarge {
+                path: p,
+                size: s,
+                limit,
+            }) => assert_eq!((p.as_str(), s, limit), (path, size, size - 1)),
+            other => panic!("{path}: expected ObjectTooLarge, got {other:?}"),
+        }
+    }
+
+    // An object of exactly the limit is accepted: the checkpoint is the largest object.
+    let cp = ObjectPath::from("v1/catalog/checkpoints/00000000000000000003.checkpoint.json");
+    let size = store.head(&cp).await.unwrap().size;
+    let reader = ObjectStoreCatalogReader::new(store, limited_config(size)).unwrap();
+    assert_eq!(reader.latest_version().await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn oversized_commits_are_rejected_without_writing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), limited_config(1024)).unwrap();
+    register_files(&writer, 1..=1).await;
+
+    let long_name = "m".repeat(1024);
+    let l0 = CommitRequest::RegisterL0(vec![descriptor("big", "t1", 0, 100, 200, &[&long_name])]);
+    let compact = CommitRequest::Compact(CompactionCommit {
+        expected_active_inputs: vec!["f1".to_owned()],
+        new_outputs: vec![descriptor("big", "t1", 1, 100, 200, &[&long_name])],
+        retired_at_ms: 5_000,
+    });
+    for request in [l0, compact] {
+        match writer.commit(request).await {
+            Err(CatalogError::InvalidInput(msg)) => {
+                assert!(msg.contains("max_object_bytes"), "{msg}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    // The log is still usable, by the same writer and by readers with the same limit.
+    register_files(&writer, 2..=2).await;
+    let reader = ObjectStoreCatalogReader::new(store, limited_config(1024)).unwrap();
+    assert_eq!(reader.latest_version().await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn oversized_checkpoint_is_not_written_and_commits_stay_readable() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), limited_config(1024)).unwrap();
+    register_files(&writer, 1..=5).await;
+
+    assert!(matches!(
+        writer.write_checkpoint().await,
+        Err(CatalogError::ObjectTooLarge { limit: 1024, .. })
+    ));
+    for prefix in ["v1/catalog/checkpoints", "v1/catalog/_last_checkpoint"] {
+        let found = store
+            .list(None)
+            .filter(|m| {
+                let path = m.as_ref().unwrap().location.to_string();
+                future::ready(path.starts_with(prefix))
+            })
+            .count()
+            .await;
+        assert_eq!(found, 0, "{prefix}");
+    }
+    let reader = ObjectStoreCatalogReader::new(store, limited_config(1024)).unwrap();
+    assert_eq!(reader.latest_version().await.unwrap(), 5);
+}
+
+#[tokio::test]
+async fn write_limit_is_exact_for_commits_and_checkpoints() {
+    const COMMIT: &str = "v1/catalog/commits/00000000000000000002.commit.json";
+    const CHECKPOINT: &str = "v1/catalog/checkpoints/00000000000000000002.checkpoint.json";
+
+    // Writes commit 1, then a larger commit 2, then a checkpoint, and returns the two results.
+    // The same requests encode to the same sizes on every store: commit ids have a fixed width.
+    async fn write(
+        store: &Arc<dyn ObjectStore>,
+        limit: u64,
+    ) -> (
+        prometheus_catalog::Result<u64>,
+        prometheus_catalog::Result<u64>,
+    ) {
+        let writer = ObjectStoreCatalogWriter::new(Arc::clone(store), limited_config(limit));
+        let writer = writer.unwrap();
+        register_files(&writer, 1..=1).await;
+        let big = descriptor("big", "t1", 0, 100, 200, &["a_longer_metric_name"]);
+        let commit = writer.commit(CommitRequest::RegisterL0(vec![big])).await;
+        (commit, writer.write_checkpoint().await)
+    }
+    async fn size(store: &Arc<dyn ObjectStore>, path: &str) -> u64 {
+        store.head(&ObjectPath::from(path)).await.unwrap().size
+    }
+
+    let reference: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (commit, checkpoint) = write(&reference, u64::MAX).await;
+    assert_eq!((commit.unwrap(), checkpoint.unwrap()), (2, 2));
+    let commit_size = size(&reference, COMMIT).await;
+    let checkpoint_size = size(&reference, CHECKPOINT).await;
+    assert!(commit_size < checkpoint_size);
+
+    // A commit of exactly the limit is written, one byte above it is not.
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (commit, _) = write(&store, commit_size).await;
+    assert_eq!(commit.unwrap(), 2);
+    assert_eq!(size(&store, COMMIT).await, commit_size);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (commit, _) = write(&store, commit_size - 1).await;
+    assert!(
+        matches!(commit, Err(CatalogError::InvalidInput(_))),
+        "{commit:?}"
+    );
+
+    // The same for a checkpoint.
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (_, checkpoint) = write(&store, checkpoint_size).await;
+    assert_eq!(checkpoint.unwrap(), 2);
+    assert_eq!(size(&store, CHECKPOINT).await, checkpoint_size);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (_, checkpoint) = write(&store, checkpoint_size - 1).await;
+    match checkpoint {
+        Err(CatalogError::ObjectTooLarge { size, limit, .. }) => {
+            assert_eq!((size, limit), (checkpoint_size, checkpoint_size - 1));
+        }
+        other => panic!("expected ObjectTooLarge, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn oversized_checkpoint_is_retried_once_per_interval() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let config = ObjectStoreCatalogConfig {
+        max_object_bytes: 4096,
+        ..fast_config(2)
+    };
+    let writer = ObjectStoreCatalogWriter::new(Arc::clone(&store), config).unwrap();
+    let long_name = "m".repeat(1024);
+    for i in 1..=6 {
+        let file = descriptor(&format!("f{i}"), "t1", 0, 100, 200, &[&long_name]);
+        writer
+            .commit(CommitRequest::RegisterL0(vec![file]))
+            .await
+            .unwrap();
+    }
+
+    // Compactions 7 to 9 keep six long descriptors active, above the limit. Compaction 10 replaces
+    // them with a short one, which brings the snapshot below the limit again.
+    let steps: [(&[&str], &str, &str, u64); 5] = [
+        (&["f1"], "c7", &long_name, 1),
+        (&["f2"], "c8", &long_name, 1),
+        (&["f3"], "c9", &long_name, 2),
+        (&["f4", "f5", "f6", "c7", "c8", "c9"], "c10", "up", 2),
+        (&["c10"], "c11", "up", 2),
+    ];
+    for (version, (inputs, output, metric, failures)) in (7..).zip(steps) {
+        let commit = CompactionCommit {
+            expected_active_inputs: inputs.iter().map(|id| (*id).to_owned()).collect(),
+            new_outputs: vec![descriptor(output, "t1", 1, 100, 200, &[metric])],
+            retired_at_ms: 5_000,
+        };
+        let committed = writer.commit(CommitRequest::Compact(commit)).await.unwrap();
+        assert_eq!(committed, version);
+        assert_eq!(writer.checkpoint_failures(), failures, "version {version}");
+    }
+
+    // The next attempt, one interval after version 9, succeeds.
+    let checkpoints: Vec<String> = store
+        .list(Some(&ObjectPath::from("v1/catalog/checkpoints")))
+        .map(|m| m.unwrap().location.to_string())
+        .collect()
+        .await;
+    assert_eq!(
+        checkpoints,
+        ["v1/catalog/checkpoints/00000000000000000011.checkpoint.json"]
+    );
+}
+
+#[tokio::test]
+async fn oversized_checkpoint_retry_waits_from_the_serialized_version() {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let config = ObjectStoreCatalogConfig {
+        max_object_bytes: 2048,
+        ..fast_config(3)
+    };
+    let faulty = Arc::new(FaultStore::new(Arc::clone(&inner), Faults::default()));
+    let compactor =
+        ObjectStoreCatalogWriter::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, config.clone())
+            .unwrap();
+    let ingester = ObjectStoreCatalogWriter::new(inner, config).unwrap();
+    let long_name = "m".repeat(1024);
+    let register = |id: &str| {
+        let file = descriptor(id, "t1", 0, 100, 200, &[&long_name]);
+        ingester.commit(CommitRequest::RegisterL0(vec![file]))
+    };
+    let compact = |input: &str, output: &str| {
+        compactor.commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec![input.to_owned()],
+            new_outputs: vec![descriptor(output, "t1", 1, 100, 200, &[&long_name])],
+            retired_at_ms: 5_000,
+        }))
+    };
+
+    // Compaction 2 is below the interval. It only loads the snapshot of the compactor.
+    register("f1").await.unwrap();
+    assert_eq!(compact("f1", "c2").await.unwrap(), 2);
+    register("f3").await.unwrap();
+
+    // Commits 5 to 7 land between compaction 4 and its checkpoint, which then covers version 7.
+    let (gate, entered, release) = Gate::new();
+    faulty.faults.lock().unwrap().gate_get_prefix_once =
+        Some(("v1/catalog/_last_checkpoint".to_owned(), gate));
+    let (v4, ()) = tokio::join!(compact("f3", "c4"), async {
+        entered.notified().await;
+        for id in ["f5", "f6", "f7"] {
+            register(id).await.unwrap();
+        }
+        release.notify_one();
+    });
+    assert_eq!(v4.unwrap(), 4);
+    assert_eq!(compactor.checkpoint_failures(), 1);
+
+    // The next attempt is due at version 10, not at version 7.
+    for (input, output, failures) in [("c4", "c8", 1), ("c8", "c9", 1), ("c9", "c10", 2)] {
+        compact(input, output).await.unwrap();
+        assert_eq!(compactor.checkpoint_failures(), failures, "{output}");
+    }
+}
+
+#[test]
+fn zero_max_object_bytes_is_invalid() {
+    assert!(matches!(
+        limited_config(0).validate(),
+        Err(CatalogError::InvalidInput(_))
+    ));
+}
+
 #[tokio::test]
 async fn automatic_checkpoint_failure_is_counted_without_failing_commit() {
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let store: Arc<dyn ObjectStore> = Arc::new(FaultStore::new(
-        inner,
+    let faulty = Arc::new(FaultStore::new(
+        Arc::clone(&inner),
         Faults {
             fail_put_prefix: Some("v1/catalog/checkpoints/".to_owned()),
             ..Faults::default()
         },
     ));
-    let writer = ObjectStoreCatalogWriter::new(store, fast_config(1)).unwrap();
+    let store = Arc::clone(&faulty) as Arc<dyn ObjectStore>;
+    let writer = ObjectStoreCatalogWriter::new(store, fast_config(2)).unwrap();
 
     assert_eq!(writer.checkpoint_failures(), 0);
     let v1 = writer
@@ -1694,6 +1999,21 @@ async fn automatic_checkpoint_failure_is_counted_without_failing_commit() {
         .unwrap();
     assert_eq!(v2, 2);
     assert_eq!(writer.checkpoint_failures(), 1);
+
+    // A store error is tried again on the next compaction, without waiting for another interval.
+    faulty.faults.lock().unwrap().fail_put_prefix = None;
+    let v3 = writer
+        .commit(CommitRequest::Compact(CompactionCommit {
+            expected_active_inputs: vec!["l1".to_owned()],
+            new_outputs: vec![descriptor("l2", "t1", 2, 100, 200, &["up"])],
+            retired_at_ms: 6_000,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(v3, 3);
+    assert_eq!(writer.checkpoint_failures(), 1);
+    let cp = ObjectPath::from("v1/catalog/checkpoints/00000000000000000003.checkpoint.json");
+    assert!(inner.head(&cp).await.is_ok());
 }
 
 #[tokio::test]
