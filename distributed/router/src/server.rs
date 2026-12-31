@@ -151,23 +151,35 @@ async fn rw2_write_handler(
     // TODO(bwplotka): #102 Reuse `Rw2Decoder` scratch buffers via a thread-local or bounded pool
     // and offload decompression and decoding off Tokio workers with `benchfmt` benchmarks.
     let mut decoder = Rw2Decoder::new(state.rw2_config.clone());
-    let (decoded, _) = match decoder.decode_http(content_type, encodings, &raw_body) {
+    let decoded = match decoder.decode_http_partial(content_type, encodings, &raw_body) {
         Ok(out) => out,
-        Err(err) => {
-            let status = StatusCode::from_u16(err.http_status_code())
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            return (status, err.to_string()).into_response();
-        }
+        Err(err) => return ingest_error_response(&err),
     };
+    if let Some(err) = &decoded.error
+        && decoded.batch.batch.num_rows() == 0
+    {
+        // Nothing to forward, so do not report missing peers for a request that is never valid.
+        let mut resp = ingest_error_response(err);
+        attach_rw2_headers(resp.headers_mut(), Rw2ResponseHeaders::default());
+        return resp;
+    }
 
-    match state.router.route_batch(tenant_id, &decoded.batch).await {
+    match state
+        .router
+        .route_batch(tenant_id, &decoded.batch.batch)
+        .await
+    {
         Ok(outcome) => {
             let rw2_headers = Rw2ResponseHeaders {
                 written_samples: outcome.written_samples,
                 written_histograms: 0,
                 written_exemplars: 0,
             };
-            let mut resp = StatusCode::NO_CONTENT.into_response();
+            // The valid series are written. Report the invalid ones, as Go does.
+            let mut resp = match &decoded.error {
+                Some(err) => ingest_error_response(err),
+                None => StatusCode::NO_CONTENT.into_response(),
+            };
             attach_rw2_headers(resp.headers_mut(), rw2_headers);
             resp
         }
@@ -181,7 +193,16 @@ async fn rw2_write_handler(
                 } => *written_samples,
                 _ => 0,
             };
-            let mut resp = (status, err.to_string()).into_response();
+            let mut msg = err.to_string();
+            // Senders do not retry a 4xx (a 429 only if configured to), so this can be the only
+            // chance to report the invalid series.
+            if status.is_client_error()
+                && let Some(decode_err) = &decoded.error
+            {
+                msg.push_str("; ");
+                msg.push_str(&decode_err.to_string());
+            }
+            let mut resp = (status, msg).into_response();
             attach_rw2_headers(
                 resp.headers_mut(),
                 Rw2ResponseHeaders {
@@ -193,6 +214,12 @@ async fn rw2_write_handler(
             resp
         }
     }
+}
+
+fn ingest_error_response(err: &IngestError) -> Response {
+    let status =
+        StatusCode::from_u16(err.http_status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, err.to_string()).into_response()
 }
 
 async fn read_bounded_body(
