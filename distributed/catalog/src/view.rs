@@ -84,6 +84,10 @@ struct ViewState {
     /// Bumped whenever a fresh observation is installed so concurrent `refresh` callers coalesce
     /// without accepting an already-expired `publish` result.
     generation: u64,
+    /// Bumped whenever a sync ends, so that `refresh` callers waiting for it use `last_sync`
+    /// instead of repeating it.
+    syncs: u64,
+    last_sync: Option<Result<CatalogObservation>>,
 }
 
 /// Bounded-staleness [`CatalogReader`] for query paths (such as `prom-querier` and `prom-ruler`),
@@ -92,8 +96,8 @@ struct ViewState {
 /// Wraps an [`ObjectStoreCatalogReader`] and serves reads within `max_staleness` directly from the
 /// cached `Arc` without issuing object-store I/O or blocking on an in-flight refresh or
 /// [`Self::observe`]. When the cached observation is missing or older than `max_staleness`,
-/// concurrent callers coalesce onto a single sync; cancelled or failed leaders release leadership
-/// so waiting callers take over cleanly.
+/// concurrent callers coalesce onto a single sync and share its result or its error. A cancelled
+/// leader has neither, so a waiting caller takes over.
 #[derive(Debug)]
 pub struct CatalogView {
     reader: ObjectStoreCatalogReader,
@@ -158,39 +162,61 @@ impl CatalogView {
         self.prewarm_failures.fetch_add(1, Ordering::Relaxed);
     }
 
-    // TODO(bwplotka): #94 Coalesce failed refresh errors across queued waiters instead of retrying
-    // serially.
     /// Refreshes and publishes a snapshot observation, coalescing concurrent callers onto a single
     /// object-store listing.
     ///
-    /// Because a caller joining an already in-flight refresh receives that leader's observation,
-    /// `refresh` is not guaranteed to include commits that landed after the leader started listing.
+    /// Callers that waited for a sync, including one started by [`Self::observe`], use its result
+    /// instead of repeating it. If it failed, they return the same error, unless a new observation
+    /// was published while they waited. Later callers start a new sync.
+    ///
+    /// Because a caller joining an already in-flight sync receives that sync's observation,
+    /// `refresh` is not guaranteed to include commits that landed after the sync started listing.
     /// Callers that need a strictly fresh view after a known commit should use
     /// [`ObjectStoreCatalogReader`] directly.
     pub async fn refresh(&self) -> Result<CatalogObservation> {
-        let seen_gen = self
-            .state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .generation;
+        let (seen_gen, seen_syncs) = {
+            let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            (state.generation, state.syncs)
+        };
         let _guard = self.refresh_mu.lock().await;
-        {
+        let waited_for = {
             let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
             if state.generation != seen_gen
                 && let Some(obs) = &state.current
             {
                 return Ok(obs.clone());
             }
-        }
+            if state.syncs != seen_syncs {
+                state.last_sync.clone()
+            } else {
+                None
+            }
+        };
 
-        // Capture `fetched_at` before listing so staleness is bounded from when sync began.
-        let fetched_at = Instant::now();
-        let snapshot = self.reader.sync_latest().await?;
-        let obs = CatalogObservation {
-            snapshot,
-            fetched_at,
+        let obs = match waited_for {
+            Some(result) => result?,
+            None => self.sync().await?,
         };
         Ok(self.publish_inner(obs, true).0)
+    }
+
+    /// Fetches the latest observation and records the result for the callers waiting on
+    /// `refresh_mu`, which the caller must hold.
+    async fn sync(&self) -> Result<CatalogObservation> {
+        // Capture `fetched_at` before listing so staleness is bounded from when sync began.
+        let fetched_at = Instant::now();
+        let result = self
+            .reader
+            .sync_latest()
+            .await
+            .map(|snapshot| CatalogObservation {
+                snapshot,
+                fetched_at,
+            });
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.syncs = state.syncs.wrapping_add(1);
+        state.last_sync = Some(result.clone());
+        result
     }
 
     /// Fetches the latest observation without publishing it to [`CatalogReader`] callers.
@@ -199,12 +225,7 @@ impl CatalogView {
     /// reading the previous observation while new files are warmed.
     pub async fn observe(&self) -> Result<CatalogObservation> {
         let _guard = self.refresh_mu.lock().await;
-        let fetched_at = Instant::now();
-        let snapshot = self.reader.sync_latest().await?;
-        Ok(CatalogObservation {
-            snapshot,
-            fetched_at,
-        })
+        self.sync().await
     }
 
     /// Publishes `observation` only if its `(version, fetched_at)` is strictly newer than the

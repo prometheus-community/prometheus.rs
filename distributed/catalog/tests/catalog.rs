@@ -1980,7 +1980,7 @@ async fn catalog_view_cancelled_and_failed_refreshes_release_leadership() {
     r1.abort();
     assert_eq!(r2.await.unwrap().unwrap().version(), 2);
 
-    // Failed leader hands off cleanly without leaving `generation` bumped.
+    // Failed leader shares its error with the waiting caller, and the next call tries again.
     writer
         .commit(CommitRequest::RegisterL0(vec![descriptor(
             "f3",
@@ -2023,18 +2023,139 @@ async fn catalog_view_cancelled_and_failed_refreshes_release_leadership() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     release.notify_one();
 
-    let err = leader.await.unwrap().unwrap_err();
-    assert!(
-        matches!(
-            err,
-            CatalogError::MissingCommit {
-                expected: 3,
-                found: 4
-            }
-        ),
-        "expected MissingCommit(3, 4), got {err:?}"
-    );
-    assert_eq!(waiter.await.unwrap().unwrap().version(), 4);
+    for caller in [leader, waiter] {
+        let err = caller.await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CatalogError::MissingCommit {
+                    expected: 3,
+                    found: 4
+                }
+            ),
+            "expected MissingCommit(3, 4), got {err:?}"
+        );
+    }
+    assert_eq!(view.refresh().await.unwrap().version(), 4);
+}
+
+#[tokio::test]
+async fn catalog_view_waiters_share_a_failed_sync() {
+    // The sync that fails is either a refresh, or an `observe` of the background loop.
+    for observe in [false, true] {
+        let (gate, entered, release) = Gate::new();
+        let faulty = Arc::new(FaultStore::new(
+            Arc::new(InMemory::new()),
+            Faults {
+                fail_list: true,
+                gate_list_once: Some(gate),
+                ..Faults::default()
+            },
+        ));
+        let reader = ObjectStoreCatalogReader::new(
+            Arc::clone(&faulty) as Arc<dyn ObjectStore>,
+            fast_config(10),
+        )
+        .unwrap();
+        let view = Arc::new(CatalogView::new(reader, Duration::from_secs(30)));
+
+        let leader = {
+            let v = Arc::clone(&view);
+            tokio::spawn(async move {
+                if observe {
+                    v.observe().await
+                } else {
+                    v.refresh().await
+                }
+            })
+        };
+        entered.notified().await;
+        let mut callers = vec![leader];
+        for _ in 0..8 {
+            let v = Arc::clone(&view);
+            callers.push(tokio::spawn(async move { v.refresh().await }));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_one();
+
+        for caller in callers {
+            let err = caller.await.unwrap().unwrap_err();
+            assert!(matches!(err, CatalogError::ObjectStore(_)), "got {err:?}");
+        }
+        assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 1);
+
+        // A later caller does not get the old error.
+        faulty.faults.lock().unwrap().fail_list = false;
+        assert_eq!(view.refresh().await.unwrap().version(), 0);
+        assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn catalog_view_waiter_uses_the_result_of_a_successful_observe() {
+    let (gate, entered, release) = Gate::new();
+    let faulty = Arc::new(FaultStore::new(
+        Arc::new(InMemory::new()),
+        Faults {
+            gate_list_once: Some(gate),
+            ..Faults::default()
+        },
+    ));
+    let reader =
+        ObjectStoreCatalogReader::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap();
+    let view = Arc::new(CatalogView::new(reader, Duration::from_secs(30)));
+
+    let observer = {
+        let v = Arc::clone(&view);
+        tokio::spawn(async move { v.observe().await })
+    };
+    entered.notified().await;
+    let waiter = {
+        let v = Arc::clone(&view);
+        tokio::spawn(async move { v.refresh().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    release.notify_one();
+
+    let observed = observer.await.unwrap().unwrap();
+    let refreshed = waiter.await.unwrap().unwrap();
+    assert_eq!(refreshed.fetched_at(), observed.fetched_at());
+    assert_eq!(faulty.list_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(view.current().unwrap().fetched_at(), observed.fetched_at());
+}
+
+#[tokio::test]
+async fn catalog_view_waiter_prefers_a_published_observation_over_a_failed_refresh() {
+    let faulty = Arc::new(FaultStore::new(
+        Arc::new(InMemory::new()),
+        Faults::default(),
+    ));
+    let reader =
+        ObjectStoreCatalogReader::new(Arc::clone(&faulty) as Arc<dyn ObjectStore>, fast_config(10))
+            .unwrap();
+    let view = Arc::new(CatalogView::new(reader, Duration::from_secs(30)));
+    let observed = view.observe().await.unwrap();
+
+    let (gate, entered, release) = Gate::new();
+    {
+        let mut f = faulty.faults.lock().unwrap();
+        f.fail_list = true;
+        f.gate_list_once = Some(gate);
+    }
+    let refresh = || {
+        let v = Arc::clone(&view);
+        tokio::spawn(async move { v.refresh().await })
+    };
+    let leader = refresh();
+    entered.notified().await;
+    let waiter = refresh();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(view.publish(observed));
+    release.notify_one();
+
+    assert!(leader.await.unwrap().is_err());
+    assert_eq!(waiter.await.unwrap().unwrap().version(), 0);
 }
 
 #[tokio::test]
