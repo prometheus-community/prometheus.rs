@@ -22,6 +22,8 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 #[cfg(feature = "router")]
+mod http_server;
+#[cfg(feature = "router")]
 mod route;
 
 const BIN: &str = "prometheus-distributed";

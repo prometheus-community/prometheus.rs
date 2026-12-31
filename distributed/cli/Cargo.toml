@@ -16,6 +16,7 @@ router = [
     "dep:arrow-flight",
     "dep:axum",
     "dep:futures-util",
+    "dep:hyper-util",
     "dep:prometheus-ingest",
     "dep:prometheus-router",
     "dep:prometheus-schema",
@@ -33,11 +34,21 @@ compactor = []
 arrow-flight = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
 prometheus-ingest = { workspace = true, features = ["flight"], optional = true }
 prometheus-router = { workspace = true, optional = true }
 prometheus-schema = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
 tonic = { workspace = true, optional = true }
+
+[dev-dependencies]
+benchfmt.workspace = true
+tokio = { workspace = true, features = ["io-util", "test-util"] }
+
+[[bench]]
+name = "route_http"
+harness = false
+required-features = ["router"]
 
 [lints]
 workspace = true

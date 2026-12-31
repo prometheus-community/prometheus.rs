@@ -3167,7 +3167,9 @@ version = "0.1.0"
 dependencies = [
  "arrow-flight",
  "axum",
+ "benchfmt",
  "futures-util",
+ "hyper-util",
  "prometheus-ingest",
  "prometheus-router",
  "prometheus-schema",

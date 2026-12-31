@@ -22,13 +22,24 @@ use arrow_flight::flight_service_server::FlightServiceServer;
 use futures_util::Stream;
 use prometheus_ingest::{DEFAULT_TENANT_ID, IngestConfig, OtapConfig, Rw2Config};
 use prometheus_router::{
-    DnsDiscovery, HttpState, Peer, PeerDiscovery, Router, RouterOtapFlightService, ShardByLabels,
-    StaticDiscovery, http_router, otap_flight_service, validate_ingester_endpoint,
+    DEFAULT_BODY_READ_TIMEOUT, DnsDiscovery, HttpState, Peer, PeerDiscovery, Router,
+    RouterOtapFlightService, ShardByLabels, StaticDiscovery, http_router, otap_flight_service,
+    validate_ingester_endpoint,
 };
 use prometheus_schema::SchemaConfig;
 use tonic::transport::Server as TonicServer;
 
+use crate::http_server;
+
 const DEFAULT_WEB_LISTEN: &str = "0.0.0.0:9090";
+/// The time a connection may stay idle. It is hyper's header read timeout, which a connection
+/// also runs out of when it sends the headers of a request too slowly. Prometheus closes idle
+/// connections after 5 minutes, as a server (`--web.read-timeout`) and as a client. The router
+/// waits 30 seconds longer, so that such a client closes its connection first and does not send
+/// a request on one that the router is closing.
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(330);
+/// As long as a client has for the body of a request.
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_FLIGHT_LISTEN: &str = "0.0.0.0:9095";
 const DEFAULT_DNS_POLL_SECS: u64 = 10;
 const DEFAULT_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(15);
@@ -44,6 +55,13 @@ chunk_hot_variant_v1 batches over Arrow Flight to ingester pods.
 
 flags:
   --web.listen-address=<host:port>      HTTP listen address (default 0.0.0.0:9090)
+  --web.idle-timeout-secs=<n>           Seconds a connection may stay idle. The complete headers of its next
+                                        request have to arrive within them. Keep it longer than senders
+                                        keep their idle connections (default 330)
+  --web.body-read-timeout-secs=<n>      Seconds a client has to send a request body before the router
+                                        answers 408 (default 30)
+  --web.write-timeout-secs=<n>          Seconds a response may wait once the connection is full of
+                                        responses that the client has not read (default 30)
   --flight.listen-address=<host:port>   OTAP Flight address, or \"none\" to disable (default 0.0.0.0:9095)
   --ingester.endpoints=<url,url,...>    Comma-separated static ingester Flight http:// URLs
   --ingester.dns-name=<host:port>       Headless DNS name polled for ingester Flight peers
@@ -59,6 +77,9 @@ flags:
 #[derive(Debug, PartialEq, Eq)]
 struct CliConfig {
     web_listen: String,
+    idle_timeout: Duration,
+    body_read_timeout: Duration,
+    write_timeout: Duration,
     flight_listen: Option<String>,
     endpoints: Vec<String>,
     dns_name: Option<String>,
@@ -74,6 +95,9 @@ impl Default for CliConfig {
     fn default() -> Self {
         Self {
             web_listen: DEFAULT_WEB_LISTEN.to_owned(),
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
             flight_listen: Some(DEFAULT_FLIGHT_LISTEN.to_owned()),
             endpoints: Vec::new(),
             dns_name: None,
@@ -155,6 +179,16 @@ fn parse_sub_shard_spec(spec: &str) -> Result<(String, String, u32), String> {
     Ok((label.to_owned(), value.to_owned(), buckets))
 }
 
+/// Parses a timeout in whole seconds. A `u32` is small enough to add to an `Instant`, which hyper
+/// does with the idle timeout and which panics on overflow.
+fn parse_timeout_secs(flag: &str, val: &str) -> Result<Duration, String> {
+    let secs: u32 = val.parse().map_err(|_| format!("invalid {flag} {val:?}"))?;
+    if secs == 0 {
+        return Err(format!("{flag} must be > 0"));
+    }
+    Ok(Duration::from_secs(secs.into()))
+}
+
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliConfig>, String> {
     let mut cfg = CliConfig::default();
     while let Some(arg) = args.next() {
@@ -172,6 +206,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliConfig
         };
         match flag.as_str() {
             "--web.listen-address" => cfg.web_listen = val,
+            "--web.idle-timeout-secs" => {
+                cfg.idle_timeout = parse_timeout_secs(&flag, &val)?;
+            }
+            "--web.body-read-timeout-secs" => {
+                cfg.body_read_timeout = parse_timeout_secs(&flag, &val)?;
+            }
+            "--web.write-timeout-secs" => {
+                cfg.write_timeout = parse_timeout_secs(&flag, &val)?;
+            }
             "--flight.listen-address" => {
                 cfg.flight_listen = if val.eq_ignore_ascii_case("none") || val.is_empty() {
                     None
@@ -280,7 +323,11 @@ async fn run(cli: CliConfig) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     let router = Arc::new(Router::new(discovery).with_shard_by_labels(shard_by_labels));
-    let http_state = Arc::new(HttpState::new(Arc::clone(&router), rw2_config));
+    let http_state = Arc::new(
+        HttpState::new(Arc::clone(&router), rw2_config)
+            .with_body_read_timeout(cli.body_read_timeout)
+            .map_err(|e| e.to_string())?,
+    );
     let http_listener = tokio::net::TcpListener::bind(&cli.web_listen)
         .await
         .map_err(|e| format!("binding HTTP {}: {e}", cli.web_listen))?;
@@ -306,6 +353,8 @@ async fn run(cli: CliConfig) -> Result<(), String> {
     let res = serve_servers(
         http_listener,
         http_state,
+        cli.idle_timeout,
+        cli.write_timeout,
         flight_server,
         shutdown_signal(),
         DEFAULT_SHUTDOWN_GRACE_PERIOD,
@@ -391,6 +440,8 @@ async fn drain_task<E: std::fmt::Display>(
 async fn serve_servers(
     http_listener: tokio::net::TcpListener,
     http_state: Arc<HttpState>,
+    idle_timeout: Duration,
+    write_timeout: Duration,
     flight: Option<(
         tokio::net::TcpListener,
         FlightServiceServer<RouterOtapFlightService>,
@@ -402,11 +453,15 @@ async fn serve_servers(
     let http_state_for_serve = Arc::clone(&http_state);
     let mut http_rx = shutdown_rx.clone();
     let mut http_handle = Some(tokio::spawn(async move {
-        // TODO(bwplotka): #101 Add an HTTP/1 `header_read_timeout` via a `hyper-util` accept loop
-        // and expose CLI flags for HTTP header-read and body-read timeouts.
-        axum::serve(http_listener, http_router(http_state_for_serve))
-            .with_graceful_shutdown(async move { wait_shutdown(&mut http_rx).await })
-            .await
+        http_server::serve(
+            http_listener,
+            http_router(http_state_for_serve),
+            idle_timeout,
+            write_timeout,
+            async move { wait_shutdown(&mut http_rx).await },
+        )
+        .await;
+        Ok::<(), std::convert::Infallible>(())
     }));
 
     let mut flight_handle = flight.map(|(listener, svc)| {
@@ -563,6 +618,75 @@ mod tests {
         assert!(parse(&["--ingester.endpoints=http://127.0.0.1:9095,127.0.0.1:9096"]).is_err());
     }
 
+    #[test]
+    fn parses_web_timeout_flags() {
+        let endpoints = "--ingester.endpoints=http://a:9095";
+
+        // The numbers that the help text and the README give.
+        let cfg = parse(&[endpoints]).unwrap().unwrap();
+        assert_eq!(cfg.idle_timeout, Duration::from_secs(330));
+        assert_eq!(cfg.body_read_timeout, Duration::from_secs(30));
+        assert_eq!(cfg.write_timeout, Duration::from_secs(30));
+
+        // Each flag sets its own timeout only.
+        let cfg = parse(&[endpoints, "--web.idle-timeout-secs=4294967295"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.idle_timeout, Duration::from_secs(u32::MAX.into()));
+        assert_eq!(cfg.body_read_timeout, DEFAULT_BODY_READ_TIMEOUT);
+        assert_eq!(cfg.write_timeout, DEFAULT_WRITE_TIMEOUT);
+
+        let cfg = parse(&[endpoints, "--web.body-read-timeout-secs", "7"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.idle_timeout, DEFAULT_IDLE_TIMEOUT);
+        assert_eq!(cfg.body_read_timeout, Duration::from_secs(7));
+        assert_eq!(cfg.write_timeout, DEFAULT_WRITE_TIMEOUT);
+
+        let cfg = parse(&[endpoints, "--web.write-timeout-secs=9"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.idle_timeout, DEFAULT_IDLE_TIMEOUT);
+        assert_eq!(cfg.body_read_timeout, DEFAULT_BODY_READ_TIMEOUT);
+        assert_eq!(cfg.write_timeout, Duration::from_secs(9));
+
+        for flag in [
+            "--web.idle-timeout-secs",
+            "--web.body-read-timeout-secs",
+            "--web.write-timeout-secs",
+        ] {
+            assert_eq!(
+                parse(&[endpoints, &format!("{flag}=0")]),
+                Err(format!("{flag} must be > 0"))
+            );
+            for bad in ["", "-1", "1.5", "5s", "4294967296"] {
+                assert_eq!(
+                    parse(&[endpoints, &format!("{flag}={bad}")]),
+                    Err(format!("invalid {flag} {bad:?}"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn help_gives_each_web_timeout_flag_with_its_default() {
+        let cfg = CliConfig::default();
+        for (flag, default) in [
+            ("--web.idle-timeout-secs", cfg.idle_timeout),
+            ("--web.body-read-timeout-secs", cfg.body_read_timeout),
+            ("--web.write-timeout-secs", cfg.write_timeout),
+        ] {
+            let (_, rest) = USAGE
+                .split_once(&format!("\n  {flag}=<n> "))
+                .unwrap_or_else(|| panic!("{flag} is not in the help"));
+            let (entry, _) = rest.split_once("\n  -").unwrap();
+            assert!(
+                entry.ends_with(&format!("(default {})", default.as_secs())),
+                "{flag}: {entry}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn run_returns_error_when_flight_port_is_in_use() {
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -597,6 +721,8 @@ mod tests {
         let server_task = tokio::spawn(serve_servers(
             http_listener,
             http_state,
+            DEFAULT_IDLE_TIMEOUT,
+            DEFAULT_WRITE_TIMEOUT,
             Some((flight_listener, flight_svc)),
             async move {
                 let _ = shutdown_rx.await;
@@ -620,6 +746,50 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(3), server_task)
             .await
             .expect("shutdown hung with an idle OTAP stream open")
+            .unwrap();
+        assert_eq!(res, Ok(()));
+    }
+
+    /// The HTTP server gets the shutdown: it drains well inside the grace period instead of being
+    /// aborted at its end.
+    #[tokio::test]
+    async fn serve_servers_drains_the_http_server_on_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let discovery = Arc::new(StaticDiscovery::new(vec![Peer::from_endpoint(
+            "http://127.0.0.1:19999",
+        )]));
+        let router = Arc::new(Router::new(discovery));
+        let http_state = Arc::new(HttpState::new(router, Rw2Config::default()));
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_servers(
+            http_listener,
+            http_state,
+            DEFAULT_IDLE_TIMEOUT,
+            DEFAULT_WRITE_TIMEOUT,
+            None,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(60),
+        ));
+        // An idle keep-alive connection, which only a graceful shutdown closes.
+        let mut client = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        client
+            .write_all(b"GET /-/healthy HTTP/1.1\r\nhost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0; 1024];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(buf[..n].starts_with(b"HTTP/1.1 200 OK"));
+
+        let _ = shutdown_tx.send(());
+
+        let res = tokio::time::timeout(Duration::from_secs(10), server_task)
+            .await
+            .expect("the HTTP server did not drain")
             .unwrap();
         assert_eq!(res, Ok(()));
     }

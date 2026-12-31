@@ -48,6 +48,10 @@ arrow-schema = "60.2.0"
 arrow-select = "60.2.0"
 benchfmt = { git = "https://github.com/bwplotka/benchfmt.rs", tag = "v0.1.0" }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# Already in the tree through `axum`, with these features. `prometheus-distributed` needs it by name
+# for hyper's HTTP/1 connection options, which `axum::serve` does not expose. Its tokio timer
+# follows tokio's paused clock since 0.1.18, which the tests of that server loop rely on.
+hyper-util = { version = "0.1.18", default-features = false, features = ["http1", "server", "service", "tokio"] }
 parquet-variant = "60.2.0"
 parquet-variant-compute = "60.2.0"
 ruzstd = "0.9"
