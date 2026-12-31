@@ -41,7 +41,9 @@ use thiserror::Error;
 // TODO(bwplotka): Add is_retryable() and outcome() helpers once prom-ingester (#23) and
 // prom-compactor (#25) wire up retry loops.
 /// Errors returned by `CatalogAPI` implementations.
-#[derive(Debug, Error)]
+///
+/// Cloneable, so that [`CatalogView`] can return one failed refresh to every waiting caller.
+#[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum CatalogError {
     /// Input descriptor, compaction request, or configuration violated catalog invariants; the
@@ -114,11 +116,23 @@ pub enum CatalogError {
 
     /// Underlying `object_store` I/O failure.
     #[error("object store error: {0}")]
-    ObjectStore(#[from] object_store::Error),
+    ObjectStore(#[source] Arc<object_store::Error>),
 
     /// JSON serialization or deserialization failure in commit log or checkpoint files.
     #[error("catalog codec error: {0}")]
-    Codec(#[from] serde_json::Error),
+    Codec(#[source] Arc<serde_json::Error>),
+}
+
+impl From<object_store::Error> for CatalogError {
+    fn from(err: object_store::Error) -> Self {
+        Self::ObjectStore(Arc::new(err))
+    }
+}
+
+impl From<serde_json::Error> for CatalogError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Codec(Arc::new(err))
+    }
 }
 
 /// Convenience result alias for [`CatalogError`].
