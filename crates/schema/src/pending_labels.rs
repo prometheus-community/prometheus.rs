@@ -199,7 +199,7 @@ impl<'a> LabelSet<'a> {
     }
 
     /// Iterates over the keys in order.
-    pub(crate) fn names(self) -> impl Iterator<Item = &'a str> {
+    pub(crate) fn names(self) -> impl ExactSizeIterator<Item = &'a str> + Clone {
         self.labels.iter().map(move |label| label.key(self.text))
     }
 
