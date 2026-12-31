@@ -166,7 +166,8 @@ pub struct Rw2Config {
     max_decoded_bytes: usize,
     /// Maximum allowed zstd decoder window size in bytes.
     max_zstd_window_bytes: u64,
-    /// Maximum total expanded label bytes across all emitted chunks in a single request.
+    /// Maximum total expanded label bytes across all emitted chunks in a single request, and
+    /// separately, maximum total label name bytes compared while validating its series.
     max_expanded_label_bytes: usize,
 }
 
@@ -271,6 +272,8 @@ impl Rw2Config {
     }
 
     /// Sets the maximum allowed total expanded label bytes across emitted chunks in one request.
+    ///
+    /// The label names compared while validating the series have a separate limit of the same size.
     pub fn with_max_expanded_label_bytes(mut self, max_bytes: usize) -> Result<Self, IngestError> {
         if max_bytes == 0 {
             return Err(IngestError::InvalidConfig(
@@ -367,6 +370,9 @@ impl Rw2Scratch {
         let mut builder = ChunkBatchBuilder::new(ingest.schema().clone());
         let chunk_cap = ingest.schema().max_samples_per_chunk();
         let mut expanded_label_bytes = 0usize;
+        // Validation compares the label names of every series, also of those that are not written.
+        // They have their own budget, so that they do not use up the one of the written labels.
+        let mut name_budget = max_expanded_label_bytes;
         let mut rejected_series = 0u64;
         let mut errors = RequestErrors::default();
 
@@ -379,17 +385,12 @@ impl Rw2Scratch {
                 &mut self.samples,
             )?;
 
-            // Validation compares label names, so they count towards the fan-out limit below, whether
-            // or not the series ends up in the batch.
-            let budget = max_expanded_label_bytes.saturating_sub(expanded_label_bytes);
-            let mut name_budget = budget;
             let valid = self.validate_series(ingest, &parsed, &mut name_budget);
             if matches!(valid, Err(SeriesError::LabelNamesTooLong)) {
                 return Err(IngestError::PayloadTooLarge {
                     limit: max_expanded_label_bytes,
                 });
             }
-            let name_bytes = budget - name_budget;
             if let Some(err) = valid.as_ref().err().copied().or(parsed.exemplar_err) {
                 if on_invalid == OnInvalidSeries::Fail {
                     return Err(IngestError::InvalidRequest(
@@ -405,7 +406,6 @@ impl Rw2Scratch {
                 Ok(valid) => valid,
                 Err(_) => {
                     rejected_series += 1;
-                    expanded_label_bytes = expanded_label_bytes.saturating_add(name_bytes);
                     continue;
                 }
             };
@@ -413,16 +413,14 @@ impl Rw2Scratch {
             stats.skipped_exemplars += parsed.exemplars;
 
             if self.samples.is_empty() {
-                expanded_label_bytes = expanded_label_bytes.saturating_add(name_bytes);
                 continue;
             }
 
             // Guard against quadratic symbol-table fan-out where one large symbol is referenced by
-            // many series (or split across many chunks). The compared names only count when they
-            // are longer than the labels written, for example long names with empty values.
+            // many series (or split across many chunks).
             let chunks = chunk_cap.map_or(1, |cap| self.samples.len().div_ceil(cap));
-            expanded_label_bytes = expanded_label_bytes
-                .saturating_add(series_label_bytes.saturating_mul(chunks).max(name_bytes));
+            expanded_label_bytes =
+                expanded_label_bytes.saturating_add(series_label_bytes.saturating_mul(chunks));
             if expanded_label_bytes > max_expanded_label_bytes {
                 return Err(IngestError::PayloadTooLarge {
                     limit: max_expanded_label_bytes,
@@ -1611,6 +1609,30 @@ mod tests {
         };
         assert_eq!(decode(2700).unwrap().stats.written_samples, 100);
         assert_eq!(decode(2699).unwrap_err().http_status_code(), 413);
+    }
+
+    #[test]
+    fn series_that_are_not_written_do_not_use_the_limit_of_written_labels() {
+        let histogram_only = || TestTimeSeries {
+            labels_refs: vec![1, 2, 3, 4],
+            histograms: vec![TestHistogram::default()],
+            ..Default::default()
+        };
+        // Rejected for the duplicate, after its label names were compared.
+        let rejected = || up_series(&[1, 2, 3, 4, 3, 4], 1);
+        let not_written: [&dyn Fn() -> TestTimeSeries; 2] = [&histogram_only, &rejected];
+        for other in not_written {
+            // The ten written series have 130 bytes of labels. All series together compare at most
+            // 152 bytes of label names. Together this is over the limit, but each part is not.
+            let mut series: Vec<_> = (0..3).map(|_| other()).collect();
+            series.extend((0..10).map(|_| up_series(&[1, 2, 3, 4], 1)));
+            let req = make_req(&["", "__name__", "up", "job", "checkout"], series);
+            let config = Rw2Config::default()
+                .with_max_expanded_label_bytes(155)
+                .unwrap();
+            let out = decode_partial(&mut Rw2Decoder::new(config), &req).unwrap();
+            assert_eq!(out.stats.written_samples, 10);
+        }
     }
 
     #[test]
