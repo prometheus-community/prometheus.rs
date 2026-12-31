@@ -498,12 +498,14 @@ mod tests {
             labels(&[("v", &s70k)]),
             labels(&[(&k255, "1")]),
             labels(&[(&k256, "2")]),
+            labels(&[(&s70k, "3"), ("z", "4")]),
         ];
         let hot = ["job".to_owned()];
-        assert_eq!(
-            build(&hot, &sets).as_struct(),
-            &encode_then_shred(&hot, &sets)
-        );
+        let shredded = build(&hot, &sets);
+        assert_eq!(shredded.as_struct(), &encode_then_shred(&hot, &sets));
+        // Confirm the 70k label-name row uses 3-byte metadata offsets (`offset_size - 1 == 2`).
+        let metadata = shredded.as_struct().column(0).as_binary_view();
+        assert_eq!(metadata.value(sets.len() - 1)[0] >> 6, 2);
         assert_eq!(
             build(&[], &sets).as_struct(),
             &encode_then_shred(&[], &sets)
